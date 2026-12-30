@@ -9,8 +9,8 @@ use super::community_proto::{
 };
 use super::files::{handle_download, handle_upload};
 use super::protocol::{
-    AccountGroupRecord, AuthLoginRequest, AuthProfileRequest, AuthRegisterRequest, AuthResponse,
-    CreateGroupRequest, CreateGroupResponse, JoinRequest,
+    AccountGroupRecord, AuthDeleteAccountRequest, AuthLoginRequest, AuthProfileRequest,
+    AuthRegisterRequest, AuthResponse, CreateGroupRequest, CreateGroupResponse, JoinRequest,
 };
 use super::server::{handle_join_with_prefix, handle_sync, handle_ws, HubState, SyncQuery, WsQuery};
 use super::store::valid_profile;
@@ -299,6 +299,7 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route("/api/auth/groups", get(handle_auth_groups))
         .route("/api/auth/profile", post(handle_auth_profile))
         .route("/api/auth/logout", post(handle_auth_logout))
+        .route("/api/auth/delete-account", post(handle_auth_delete_account))
         .route("/api/community/verification", post(handle_verification))
         .route("/api/community/profile", get(handle_community_profile))
         .route("/api/auth/edu/send-code", post(handle_edu_send_code))
@@ -736,6 +737,62 @@ async fn handle_auth_logout(State(cloud): State<CloudState>, headers: HeaderMap)
         let _ = inner
             .accounts_db
             .execute("DELETE FROM sessions WHERE token = ?1", [token.trim()]);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn handle_auth_delete_account(
+    State(cloud): State<CloudState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AuthDeleteAccountRequest>,
+) -> Response {
+    if req.password.is_empty() {
+        return (StatusCode::BAD_REQUEST, "请输入登录密码以确认注销账号。").into_response();
+    }
+    let acc = {
+        let mut inner = cloud.inner.lock().unwrap();
+        if is_rate_limited(&mut inner.auth_attempts, addr.ip(), 15) {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+            return (StatusCode::UNAUTHORIZED, "登录会话已失效，请重新登录。").into_response();
+        };
+        acc
+    };
+
+    let salt = acc.password_salt.clone();
+    let pw = req.password.clone();
+    let Ok(computed) = tokio::task::spawn_blocking(move || hash_password(&pw, &salt)).await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let mut inner = cloud.inner.lock().unwrap();
+    if !constant_time_eq(&computed, &acc.password_hash) {
+        record_rate_attempt(&mut inner.auth_attempts, addr.ip());
+        return (StatusCode::UNAUTHORIZED, "登录密码不正确，无法注销账号。").into_response();
+    }
+
+    let uid = acc.user_id.clone();
+    let res = (|| -> rusqlite::Result<()> {
+        let tx = inner.accounts_db.transaction()?;
+        tx.execute("DELETE FROM developer_binding WHERE user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM verification_requests WHERE user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM edu_otp_codes WHERE user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM endorse_codes WHERE creator_user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM blog_likes WHERE user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM blog_comments WHERE author_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM blog_posts WHERE author_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM public_pool_papers WHERE contributor_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM public_pools WHERE owner_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM user_verification WHERE user_id = ?1", [&uid])?;
+        tx.execute("DELETE FROM accounts WHERE user_id = ?1", [&uid])?;
+        tx.commit()
+    })();
+    if let Err(err) = res {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("注销账号失败：{err}")).into_response();
     }
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -1380,6 +1437,7 @@ async fn handle_list_pools(State(cloud): State<CloudState>, headers: HeaderMap) 
                 owner_id: r.get(7)?,
                 owner_name: r.get(8)?,
                 owner_edu_verified: r.get::<_, i64>(9)? != 0,
+                bg_image_path: String::new(),
                 created_at: r.get(10)?,
                 paper_count: r.get::<_, i64>(11)?.max(0) as usize,
             })
@@ -1460,6 +1518,7 @@ async fn handle_create_pool(
         owner_id: acc.user_id,
         owner_name: acc.display_name,
         owner_edu_verified: prof.edu_verified,
+        bg_image_path: String::new(),
         paper_count: 0,
         created_at: ts,
     })

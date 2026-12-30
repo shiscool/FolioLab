@@ -81,6 +81,69 @@ pub(crate) fn is_ime_composing() -> bool {
             .is_some_and(|until| Instant::now() < until)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayAction {
+    Show,
+    Quit,
+}
+
+/// Query whether FolioLab is registered to launch automatically on Windows sign-in.
+pub(crate) fn is_auto_start_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::is_auto_start_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Enable or disable Windows auto-start via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub(crate) fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::set_auto_start_enabled(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("仅支持在 Windows 上设置开机自启动".into())
+    }
+}
+
+/// Ensure the native tray icon visibility matches `enabled` (when the main window HWND is known).
+pub(crate) fn sync_tray_icon(enabled: bool) {
+    #[cfg(windows)]
+    win_impl::sync_tray_icon(enabled);
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
+/// Hide the main window into the Windows notification tray (ensuring the tray icon is visible).
+pub(crate) fn hide_main_window_to_tray() {
+    #[cfg(windows)]
+    win_impl::hide_main_window_to_tray();
+}
+
+/// Remove the system tray icon cleanly (e.g., on app exit).
+pub(crate) fn remove_tray_icon() {
+    #[cfg(windows)]
+    win_impl::remove_tray_icon();
+}
+
+/// Take the latest pending action triggered from the system tray icon/menu, if any.
+pub(crate) fn take_tray_action() -> Option<TrayAction> {
+    #[cfg(windows)]
+    {
+        win_impl::take_tray_action()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Apply native rounded corners + install `Win + .` surrogate & IME hooks on any newly created FolioLab HWND,
 /// flush completed surrogate emojis, and sanitize spurious IME-Enter events before any `TextEdit` runs.
 pub(crate) fn sync_window_and_flush_emojis(ctx: &egui::Context) {
@@ -151,37 +214,212 @@ pub(crate) fn paste_clipboard_image_to_dir(media_dir: &Path) -> Option<PathBuf> 
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{feed_utf16_unit, surrogate_state};
+    use super::{feed_utf16_unit, surrogate_state, TrayAction};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
     use windows_sys::Win32::UI::Shell::{
-        DefSubclassProc, DragQueryFileW, RemoveWindowSubclass, SetWindowSubclass, HDROP,
+        DefSubclassProc, DragQueryFileW, RemoveWindowSubclass, SetWindowSubclass,
+        Shell_NotifyIconW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetClassNameW, IsWindowVisible, PostMessageW, WM_CHAR,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GetClassNameW, GetCursorPos,
+        GetWindowTextW, IsWindowVisible, LoadIconW, PostMessageW, SetForegroundWindow, ShowWindow,
+        TrackPopupMenu, IDI_APPLICATION, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
         WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-        WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT,
+        WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_PAINT,
+        WM_RBUTTONUP,
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_ROUND: u32 = 2;
     const SUBCLASS_UID: usize = 0xF011_01AB;
+    const WM_TRAYICON: u32 = WM_APP + 0x42;
+    const TRAY_UID: u32 = 0xF011_0001;
+    const CMD_TRAY_SHOW: usize = 1001;
+    const CMD_TRAY_QUIT: usize = 1002;
     const CF_DIB: u32 = 8;
     const CF_HDROP: u32 = 15;
     const VK_PROCESSKEY: usize = 0xE5;
     const SCANCODE_ENTER: usize = 0x1C;
+
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static TRAY_VISIBLE: AtomicBool = AtomicBool::new(false);
+    static PENDING_TRAY_ACTION: OnceLock<Mutex<Option<TrayAction>>> = OnceLock::new();
+
+    fn tray_action_slot() -> &'static Mutex<Option<TrayAction>> {
+        PENDING_TRAY_ACTION.get_or_init(|| Mutex::new(None))
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn take_tray_action() -> Option<TrayAction> {
+        tray_action_slot().lock().ok()?.take()
+    }
+
+    fn make_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+            nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAYICON;
+            let hinst = GetModuleHandleW(core::ptr::null());
+            let mut hicon = LoadIconW(hinst, 1usize as *const u16);
+            if hicon.is_null() {
+                hicon = LoadIconW(core::ptr::null_mut(), IDI_APPLICATION);
+            }
+            nid.hIcon = hicon;
+            let tip = "FolioLab";
+            for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+                *dst = src;
+            }
+            nid
+        }
+    }
+
+    pub(super) fn sync_tray_icon(enabled: bool) {
+        let raw = MAIN_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = raw as HWND;
+        let currently = TRAY_VISIBLE.load(Ordering::Acquire);
+        if enabled && !currently {
+            let nid = make_nid(hwnd);
+            if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
+                TRAY_VISIBLE.store(true, Ordering::Release);
+            }
+        } else if !enabled && currently {
+            let nid = make_nid(hwnd);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            TRAY_VISIBLE.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn remove_tray_icon() {
+        sync_tray_icon(false);
+    }
+
+    pub(super) fn hide_main_window_to_tray() {
+        sync_tray_icon(true);
+        let raw = MAIN_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = ShowWindow(raw as HWND, SW_HIDE);
+            }
+        }
+    }
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE_NAME: &str = "FolioLab";
+
+    pub(super) fn is_auto_start_enabled() -> bool {
+        unsafe {
+            let subkey = to_wide(RUN_SUBKEY);
+            let value_name = to_wide(RUN_VALUE_NAME);
+            let mut hkey: HKEY = core::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != 0
+            {
+                return false;
+            }
+            let mut ty = 0u32;
+            let mut size = 0u32;
+            let status = RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                core::ptr::null_mut(),
+                &mut ty,
+                core::ptr::null_mut(),
+                &mut size,
+            );
+            let _ = RegCloseKey(hkey);
+            status == 0 && size > 2
+        }
+    }
+
+    pub(super) fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
+        unsafe {
+            let subkey = to_wide(RUN_SUBKEY);
+            let value_name = to_wide(RUN_VALUE_NAME);
+            let mut hkey: HKEY = core::ptr::null_mut();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                core::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                core::ptr::null(),
+                &mut hkey,
+                core::ptr::null_mut(),
+            );
+            if status != 0 {
+                return Err(format!("无法访问开机自启动注册表项（错误码 {status}）"));
+            }
+            let result = if enabled {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("无法获取程序路径：{e}"))?;
+                let cmd = format!("\"{}\"", exe.display());
+                let wide = to_wide(&cmd);
+                let byte_len = (wide.len() * core::mem::size_of::<u16>()) as u32;
+                let st = RegSetValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr() as *const u8,
+                    byte_len,
+                );
+                if st == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("写入开机自启动项失败（错误码 {st}）"))
+                }
+            } else {
+                let st = RegDeleteValueW(hkey, value_name.as_ptr());
+                // ERROR_FILE_NOT_FOUND (2) means already removed
+                if st == 0 || st == 2 {
+                    Ok(())
+                } else {
+                    Err(format!("取消开机自启动项失败（错误码 {st}）"))
+                }
+            };
+            let _ = RegCloseKey(hkey);
+            result
+        }
+    }
 
     struct HookRegistry {
         hooked: HashSet<isize>,
@@ -240,6 +478,23 @@ mod win_impl {
             reg.hooked.insert(key)
         };
         if should_hook {
+            if MAIN_HWND.load(Ordering::Acquire) == 0 {
+                let mut title_buf = [0u16; 128];
+                let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+                let title = if tlen > 0 {
+                    String::from_utf16_lossy(&title_buf[..tlen as usize])
+                } else {
+                    String::new()
+                };
+                if !title.contains("公开文库") && !title.contains("Public Library") && !title.contains("个人主页") {
+                    let _ = MAIN_HWND.compare_exchange(
+                        0,
+                        key,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
             // 1. Native Windows 11 smooth rounded corners on every frameless viewport
             let pref: u32 = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -263,7 +518,57 @@ mod win_impl {
         _ref_data: usize,
     ) -> LRESULT {
         let key = hwnd as isize;
-        if msg == WM_IME_STARTCOMPOSITION {
+        if msg == WM_TRAYICON {
+            let ev = (lparam as usize & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
+                if let Ok(mut slot) = tray_action_slot().lock() {
+                    *slot = Some(TrayAction::Show);
+                }
+                return 0;
+            } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                let hmenu = CreatePopupMenu();
+                if !hmenu.is_null() {
+                    let show_txt = to_wide("显示 FolioLab");
+                    let quit_txt = to_wide("退出 FolioLab");
+                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_TRAY_SHOW, show_txt.as_ptr());
+                    let _ = AppendMenuW(hmenu, MF_STRING, CMD_TRAY_QUIT, quit_txt.as_ptr());
+                    let _ = SetForegroundWindow(hwnd);
+                    let mut pt = POINT { x: 0, y: 0 };
+                    let _ = GetCursorPos(&mut pt);
+                    let cmd = TrackPopupMenu(
+                        hmenu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        core::ptr::null(),
+                    ) as usize;
+                    let _ = DestroyMenu(hmenu);
+                    let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+                    if cmd == CMD_TRAY_SHOW {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
+                        if let Ok(mut slot) = tray_action_slot().lock() {
+                            *slot = Some(TrayAction::Show);
+                        }
+                    } else if cmd == CMD_TRAY_QUIT {
+                        if let Ok(mut slot) = tray_action_slot().lock() {
+                            *slot = Some(TrayAction::Quit);
+                        }
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
+                return 0;
+            }
+        } else if msg == WM_IME_STARTCOMPOSITION {
             if let Ok(mut st) = surrogate_state().lock() {
                 st.ime_composing.insert(key);
             }
@@ -327,6 +632,10 @@ mod win_impl {
                 let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
             }
         } else if msg == WM_NCDESTROY {
+            if MAIN_HWND.load(Ordering::Acquire) == key {
+                remove_tray_icon();
+                MAIN_HWND.store(0, Ordering::Release);
+            }
             let _ = RemoveWindowSubclass(hwnd, Some(surrogate_subclass_proc), uid_subclass);
             if let Ok(mut reg) = hook_reg().lock() {
                 reg.hooked.remove(&key);

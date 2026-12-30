@@ -27,6 +27,8 @@ pub(crate) struct MarkdownEditorState {
     redo_stack: Vec<Snapshot>,
     last_observed: String,
     initialized: bool,
+    pending_files_rx:
+        Option<std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<PathBuf>>>>>,
 }
 
 impl Default for MarkdownEditorState {
@@ -37,11 +39,55 @@ impl Default for MarkdownEditorState {
             redo_stack: Vec::new(),
             last_observed: String::new(),
             initialized: false,
+            pending_files_rx: None,
         }
     }
 }
 
 impl MarkdownEditorState {
+    fn spawn_file_pick(&mut self, images_only: bool) {
+        if self.pending_files_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_files_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new();
+            if images_only {
+                dlg = dlg
+                    .set_title("选择图片 / GIF")
+                    .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp"]);
+            } else {
+                dlg = dlg.set_title("选择附件");
+            }
+            let files = dlg.pick_files().unwrap_or_default();
+            let _ = tx.send(files);
+        });
+    }
+
+    fn poll_file_pick(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {
+        let Some(rx_arc) = self.pending_files_rx.clone() else {
+            return Vec::new();
+        };
+        let status = rx_arc
+            .lock()
+            .ok()
+            .map(|rx| rx.try_recv());
+        match status {
+            Some(Ok(files)) => {
+                self.pending_files_rx = None;
+                files
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                Vec::new()
+            }
+            _ => {
+                self.pending_files_rx = None;
+                Vec::new()
+            }
+        }
+    }
     pub fn reset(&mut self, text: &str) {
         let len = text.chars().count();
         self.last_cursor = (len, len);
@@ -291,6 +337,13 @@ pub(crate) fn show_markdown_editor(
         inserted_media: Vec::new(),
     };
     let mut pending_cursor: Option<(usize, usize)> = None;
+    for f in state.poll_file_pick(ctx) {
+        let saved = copy_media_into_dir(&f, media_dir);
+        let pos = state.insert_media_at_cursor(text, &saved);
+        pending_cursor = Some((pos, pos));
+        res.inserted_media.push(saved);
+        res.changed = true;
+    }
 
     // 1. Responsive Word/Markdown toolbar (folds formatting into compact menu in narrow split panes — fixes D12!)
     let toolbar_avail = ui.available_width();
@@ -404,32 +457,13 @@ pub(crate) fn show_markdown_editor(
             .on_hover_text("在光标位置插入图片或 GIF 动图（也支持 Ctrl+V 直接粘贴截图）")
             .clicked()
         {
-            if let Some(files) = rfd::FileDialog::new()
-                .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp"])
-                .pick_files()
-            {
-                for f in files {
-                    let saved = copy_media_into_dir(&f, media_dir);
-                    let pos = state.insert_media_at_cursor(text, &saved);
-                    pending_cursor = Some((pos, pos));
-                    res.inserted_media.push(saved);
-                    res.changed = true;
-                }
-            }
+            state.spawn_file_pick(true);
         }
         if compact_button(ui, p, if narrow { "附件" } else { "插附件" })
             .on_hover_text("在光标位置插入 PDF / 文档 / 代码附件")
             .clicked()
         {
-            if let Some(files) = rfd::FileDialog::new().pick_files() {
-                for f in files {
-                    let saved = copy_media_into_dir(&f, media_dir);
-                    let pos = state.insert_media_at_cursor(text, &saved);
-                    pending_cursor = Some((pos, pos));
-                    res.inserted_media.push(saved);
-                    res.changed = true;
-                }
-            }
+            state.spawn_file_pick(false);
         }
         if compact_button(ui, p, "↶")
             .on_hover_text("撤销 (Ctrl+Z)")
@@ -686,18 +720,7 @@ pub(crate) fn show_markdown_editor(
         }
         ctx_menu_sep(ui, p);
         if ctx_menu_item(ui, p, "在光标处插图/GIF…", None, true).clicked() {
-            if let Some(files) = rfd::FileDialog::new()
-                .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp"])
-                .pick_files()
-            {
-                for f in files {
-                    let saved = copy_media_into_dir(&f, media_dir);
-                    let pos = state.insert_media_at_cursor(text, &saved);
-                    pending_cursor = Some((pos, pos));
-                    res.inserted_media.push(saved);
-                    res.changed = true;
-                }
-            }
+            state.spawn_file_pick(true);
             ui.close_menu();
         }
     });

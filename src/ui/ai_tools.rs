@@ -51,21 +51,20 @@ impl PaperApp {
             let config = &mut self.ai.client.config;
             let field_w = ui.available_width().clamp(260., 460.);
 
-            ui.label(
-                egui::RichText::new(if zh {
+            crate::theme::field_label_strong(
+                ui,
+                p,
+                if zh {
                     "API Base URL（接口地址）"
                 } else {
                     "API Base URL"
-                })
-                .size(TEXT_SM)
-                .strong()
-                .color(p.ink),
+                },
+                true,
             );
             let response = ui.add_sized(
                 [field_w, ROW_H],
                 egui::TextEdit::singleline(&mut config.base_url)
-                    .vertical_align(egui::Align::Center)
-                    .hint_text("https://api.deepseek.com/v1"),
+                    .vertical_align(egui::Align::Center),
             );
             if response.changed() {
                 config.provider = Provider::Custom;
@@ -74,15 +73,15 @@ impl PaperApp {
             }
 
             ui.add_space(6.);
-            ui.label(
-                egui::RichText::new(if zh {
+            crate::theme::field_label_strong(
+                ui,
+                p,
+                if zh {
                     "模型名称（Model ID）"
                 } else {
                     "Model ID"
-                })
-                .size(TEXT_SM)
-                .strong()
-                .color(p.ink),
+                },
+                true,
             );
             ui.allocate_ui_with_layout(
                 egui::vec2(field_w, ROW_H),
@@ -161,19 +160,13 @@ impl PaperApp {
             );
 
             ui.add_space(6.);
-            ui.label(
-                egui::RichText::new("API Key")
-                    .size(TEXT_SM)
-                    .strong()
-                    .color(p.ink),
-            );
+            crate::theme::field_label_strong(ui, p, "API Key", true);
             if ui
                 .add_sized(
                     [field_w, ROW_H],
                     egui::TextEdit::singleline(&mut config.api_key)
                         .password(true)
-                        .vertical_align(egui::Align::Center)
-                        .hint_text("sk-..."),
+                        .vertical_align(egui::Align::Center),
                 )
                 .changed()
             {

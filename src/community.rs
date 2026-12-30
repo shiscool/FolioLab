@@ -613,6 +613,32 @@ pub(crate) fn university_emblem_path(theme: Option<&UniversityTheme>) -> Option<
     }
 }
 
+pub(crate) fn pool_image_wallpaper(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    image_path: &str,
+    media_cache: &mut MediaCache,
+    p: &ThemePalette,
+    dark: bool,
+    active: bool,
+) -> Option<egui::Shape> {
+    if image_path.trim().is_empty() {
+        return None;
+    }
+    let (texture, size) = media_cache.texture_and_size(ctx, image_path)?;
+    let radius = egui::CornerRadius::same(crate::theme::RADIUS_MD);
+    let tint = egui::Color32::WHITE.gamma_multiply(if dark { 0.36 } else { 0.43 });
+    let wallpaper = egui::epaint::RectShape::filled(rect, radius, tint)
+        .with_texture(texture, cover_uv(rect.size(), size));
+    let border = egui::epaint::RectShape::stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0_f32, if active { p.primary } else { p.hairline_soft }),
+        egui::StrokeKind::Inside,
+    );
+    Some(egui::Shape::Vec(vec![wallpaper.into(), border.into()]))
+}
+
 pub(crate) fn pool_card_wallpaper(
     ctx: &egui::Context,
     rect: egui::Rect,
@@ -623,17 +649,7 @@ pub(crate) fn pool_card_wallpaper(
     active: bool,
 ) -> Option<egui::Shape> {
     let th = theme.filter(|theme| theme.mode == "custom_image")?;
-    let (texture, size) = media_cache.texture_and_size(ctx, &th.image_path)?;
-    let radius = egui::CornerRadius::same(crate::theme::RADIUS_MD);
-    let tint = egui::Color32::WHITE.gamma_multiply(if dark { 0.36 } else { 0.43 });
-    let wallpaper = egui::epaint::RectShape::filled(rect, radius, tint)
-        .with_texture(texture, cover_uv(rect.size(), size));
-    let border = egui::epaint::RectShape::stroke(
-        rect, radius,
-        egui::Stroke::new(1.0_f32, if active { p.primary } else { p.hairline_soft }),
-        egui::StrokeKind::Inside,
-    );
-    Some(egui::Shape::Vec(vec![wallpaper.into(), border.into()]))
+    pool_image_wallpaper(ctx, rect, &th.image_path, media_cache, p, dark, active)
 }
 
 pub(crate) fn paint_pool_emblem(
@@ -1029,12 +1045,62 @@ pub(crate) struct DetachedProfileTarget {
     pub open_frames: u8,
 }
 
-pub(crate) struct GitHubImportResult {
-    pub readme: String,
-    pub bio: String,
-    pub location: String,
-    pub website: String,
-    pub err: Option<String>,
+#[derive(Clone, Debug)]
+pub(crate) enum FilePickTarget {
+    UniversityEmblem {
+        university: String,
+        user_id: String,
+    },
+    UniversityThemeImage,
+    PoolBackgroundImage {
+        pool_id: String,
+    },
+    PoolPdfs {
+        pool_id: String,
+        user_id: String,
+        user_name: String,
+    },
+    LocalReadme,
+    PoolCommentMedia,
+    BlogCommentMedia,
+    DmMedia,
+    PreviewReplyMedia,
+}
+
+pub(crate) struct FilePickResult {
+    pub target: FilePickTarget,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Pure helper computing visible UV rectangle `(u_min..u_max, v_min..v_max)` for interactive
+/// pan + zoom cropping onto a crop frame of aspect `crop_aspect = crop_w / crop_h`.
+/// Returns `(uv_rect, clamped_focus_x, clamped_focus_y)`.
+pub(crate) fn compute_crop_uv(
+    src_size: egui::Vec2,
+    crop_size: egui::Vec2,
+    zoom: f32,
+    focus_x: f32,
+    focus_y: f32,
+) -> (egui::Rect, f32, f32) {
+    let sw = if src_size.x.is_finite() { src_size.x.max(1.0) } else { 1.0 };
+    let sh = if src_size.y.is_finite() { src_size.y.max(1.0) } else { 1.0 };
+    let cw = if crop_size.x.is_finite() { crop_size.x.max(1.0) } else { 1.0 };
+    let ch = if crop_size.y.is_finite() { crop_size.y.max(1.0) } else { 1.0 };
+    let z = if zoom.is_finite() { zoom.clamp(1.0, 4.0) } else { 1.0 };
+    let fx_in = if focus_x.is_finite() { focus_x } else { 0.5 };
+    let fy_in = if focus_y.is_finite() { focus_y } else { 0.5 };
+    let base_scale = (cw / sw).max(ch / sh);
+    let disp_w = sw * base_scale * z;
+    let disp_h = sh * base_scale * z;
+    let uv_w = (cw / disp_w).clamp(0.01, 1.0);
+    let uv_h = (ch / disp_h).clamp(0.01, 1.0);
+    let fx = fx_in.clamp(uv_w * 0.5, 1.0 - uv_w * 0.5);
+    let fy = fy_in.clamp(uv_h * 0.5, 1.0 - uv_h * 0.5);
+    let uv = egui::Rect::from_min_size(
+        egui::pos2((fx - uv_w * 0.5).clamp(0.0, 1.0 - uv_w), (fy - uv_h * 0.5).clamp(0.0, 1.0 - uv_h)),
+        egui::vec2(uv_w, uv_h),
+    );
+    (uv, fx, fy)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1189,6 +1255,21 @@ pub(crate) struct CommunityState {
     pub theme_vote_duration_hours: u32,
     pub theme_vote_focus_x: f32,
     pub theme_vote_focus_y: f32,
+    pub theme_vote_zoom: f32,
+
+    // Normal public library custom background modal (founder / manager)
+    pub pool_bg_modal_pool_id: Option<String>,
+    pub pool_bg_image_draft: String,
+    pub pool_bg_focus_x: f32,
+    pub pool_bg_focus_y: f32,
+    pub pool_bg_zoom: f32,
+
+    // Non-blocking background OS file picker (never blocks show_viewport_immediate!)
+    pub file_pick_rx: Option<mpsc::Receiver<FilePickResult>>,
+    pub file_picking: bool,
+    pub preview_media_pending: Vec<String>,
+    pub profile_drafts_loaded_for: Option<String>,
+
     pub enrich_rx: Option<mpsc::Receiver<(usize, usize, Vec<PoolEnrichResult>)>>,
     pub enriching_pool_papers: bool,
 
@@ -1254,11 +1335,8 @@ pub(crate) struct CommunityState {
     pub blog_editor_state: MarkdownEditorState,
     pub readme_editor_state: MarkdownEditorState,
 
-    // Profile multi-tag & GitHub import state
+    // Profile multi-tag state
     pub research_tag_input: String,
-    pub github_import_input: String,
-    pub github_importing: bool,
-    pub github_import_rx: Option<mpsc::Receiver<GitHubImportResult>>,
 
     // Verification lock protection (prevent accidental overwrite once verified)
     pub verification_change_unlocked: bool,
@@ -1423,6 +1501,16 @@ impl CommunityState {
             theme_vote_duration_hours: 72,
             theme_vote_focus_x: 0.5,
             theme_vote_focus_y: 0.5,
+            theme_vote_zoom: 1.0,
+            pool_bg_modal_pool_id: None,
+            pool_bg_image_draft: String::new(),
+            pool_bg_focus_x: 0.5,
+            pool_bg_focus_y: 0.5,
+            pool_bg_zoom: 1.0,
+            file_pick_rx: None,
+            file_picking: false,
+            preview_media_pending: Vec::new(),
+            profile_drafts_loaded_for: None,
             enrich_rx: None,
             enriching_pool_papers: false,
             new_pool_folder_open: false,
@@ -1479,9 +1567,6 @@ impl CommunityState {
             blog_editor_state: MarkdownEditorState::default(),
             readme_editor_state: MarkdownEditorState::default(),
             research_tag_input: String::new(),
-            github_import_input: String::new(),
-            github_importing: false,
-            github_import_rx: None,
             verification_change_unlocked: false,
             confirm_unbind_verification: false,
             edu_email_draft: String::new(),
@@ -2025,82 +2110,170 @@ impl CommunityState {
         self.set_feedback(true, if existed { "已取消收藏" } else { "已加入收藏" });
     }
 
-    pub fn start_github_import(&mut self, raw_input: &str) {
-        let trimmed = raw_input.trim();
-        let username = trimmed
-            .trim_start_matches("https://github.com/")
-            .trim_start_matches("http://github.com/")
-            .trim_start_matches("github.com/")
-            .trim_start_matches('@')
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if username.is_empty()
-            || !username
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            self.set_feedback(false, "请输入有效的 GitHub 用户名或主页链接");
+    /// Non-blocking OS file dialog runner so `show_viewport_immediate` NEVER freezes on Windows.
+    pub fn start_file_pick(&mut self, target: FilePickTarget) {
+        if self.file_picking {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.github_import_rx = Some(rx);
-        self.github_importing = true;
-        self.set_feedback(true, format!("正在从 GitHub 导入 @{username} 主页与 README.md…"));
+        self.file_pick_rx = Some(rx);
+        self.file_picking = true;
         std::thread::spawn(move || {
-            let res = fetch_github_profile_and_readme(&username);
-            let _ = tx.send(res);
+            let paths = match &target {
+                FilePickTarget::UniversityEmblem { .. } => rfd::FileDialog::new()
+                    .set_title("选择高校校徽图片")
+                    .add_filter("图片", &["png", "jpg", "jpeg", "webp", "svg"])
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+                FilePickTarget::UniversityThemeImage
+                | FilePickTarget::PoolBackgroundImage { .. } => rfd::FileDialog::new()
+                    .set_title("选择背景图片")
+                    .add_filter("背景图片", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+                FilePickTarget::PoolPdfs { .. } => rfd::FileDialog::new()
+                    .set_title("选择要上传的 PDF 文献")
+                    .add_filter("PDF", &["pdf"])
+                    .pick_files()
+                    .unwrap_or_default(),
+                FilePickTarget::LocalReadme => rfd::FileDialog::new()
+                    .set_title("选择本地 README.md")
+                    .add_filter("Markdown", &["md", "markdown", "txt"])
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+                FilePickTarget::PoolCommentMedia
+                | FilePickTarget::BlogCommentMedia
+                | FilePickTarget::DmMedia
+                | FilePickTarget::PreviewReplyMedia => rfd::FileDialog::new()
+                    .set_title("选择图片 / GIF")
+                    .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp", "svg"])
+                    .pick_files()
+                    .unwrap_or_default(),
+            };
+            let _ = tx.send(FilePickResult { target, paths });
         });
     }
 
-    pub fn poll_github_import(&mut self) {
-        let Some(rx) = &self.github_import_rx else {
+    pub fn poll_file_pick(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.file_pick_rx else {
             return;
         };
-        if let Ok(res) = rx.try_recv() {
-            self.github_import_rx = None;
-            self.github_importing = false;
-            if let Some(err) = res.err {
-                self.set_feedback(false, err);
-                return;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.file_pick_rx = None;
+                self.file_picking = false;
+                if res.paths.is_empty() {
+                    return;
+                }
+                match res.target {
+                    FilePickTarget::UniversityEmblem {
+                        university,
+                        user_id,
+                    } => {
+                        if let Some(copied) = self.copy_theme_image_from(&res.paths[0]) {
+                            self.save_university_emblem_path(&university, &copied, &user_id);
+                        }
+                    }
+                    FilePickTarget::UniversityThemeImage => {
+                        if let Some(copied) = self.copy_theme_image_from(&res.paths[0]) {
+                            self.theme_vote_image_draft = copied;
+                            self.theme_vote_focus_x = 0.5;
+                            self.theme_vote_focus_y = 0.5;
+                            self.theme_vote_zoom = 1.0;
+                        }
+                    }
+                    FilePickTarget::PoolBackgroundImage { pool_id } => {
+                        if self.pool_bg_modal_pool_id.as_deref() == Some(pool_id.as_str()) {
+                            if let Some(copied) = self.copy_theme_image_from(&res.paths[0]) {
+                                self.pool_bg_image_draft = copied;
+                                self.pool_bg_focus_x = 0.5;
+                                self.pool_bg_focus_y = 0.5;
+                                self.pool_bg_zoom = 1.0;
+                            }
+                        }
+                    }
+                    FilePickTarget::PoolPdfs {
+                        pool_id,
+                        user_id,
+                        user_name,
+                    } => {
+                        self.upload_pdf_paths_to_pool(&pool_id, res.paths, &user_id, &user_name);
+                    }
+                    FilePickTarget::LocalReadme => {
+                        if let Ok(content) = std::fs::read_to_string(&res.paths[0]) {
+                            self.profile_readme_draft = content;
+                            self.readme_editor_state.reset(&self.profile_readme_draft);
+                            self.set_feedback(true, "已插入本地 README.md");
+                        } else {
+                            self.set_feedback(false, "无法读取所选 README 文件");
+                        }
+                    }
+                    FilePickTarget::PoolCommentMedia => {
+                        let dir = self.media_dir();
+                        self.pool_comment_media.extend(
+                            res.paths
+                                .iter()
+                                .filter_map(|p| copy_attachment(p, &dir)),
+                        );
+                    }
+                    FilePickTarget::BlogCommentMedia => {
+                        let dir = self.media_dir();
+                        self.new_comment_media.extend(
+                            res.paths
+                                .iter()
+                                .filter_map(|p| copy_attachment(p, &dir)),
+                        );
+                    }
+                    FilePickTarget::DmMedia => {
+                        let dir = self.media_dir();
+                        self.dm_media_draft.extend(
+                            res.paths
+                                .iter()
+                                .filter_map(|p| copy_attachment(p, &dir)),
+                        );
+                    }
+                    FilePickTarget::PreviewReplyMedia => {
+                        let dir = self.media_dir();
+                        self.preview_media_pending.extend(
+                            res.paths
+                                .iter()
+                                .filter_map(|p| copy_attachment(p, &dir)),
+                        );
+                    }
+                }
             }
-            if !res.readme.trim().is_empty() {
-                self.profile_readme_draft = res.readme;
-                self.readme_editor_state.reset(&self.profile_readme_draft);
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
             }
-            if self.bio_draft.trim().is_empty() && !res.bio.trim().is_empty() {
-                self.bio_draft = res.bio;
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.file_pick_rx = None;
+                self.file_picking = false;
             }
-            if self.location_draft.trim().is_empty() && !res.location.trim().is_empty() {
-                self.location_draft = res.location;
-            }
-            if self.website_url_draft.trim().is_empty() && !res.website.trim().is_empty() {
-                self.website_url_draft = res.website;
-            }
-            self.set_feedback(true, "已从 GitHub 导入主页与 README.md（请点击保存生效）");
         }
     }
 
-    /// Upload a real university emblem image directly (1:1 ratio, zero procedural fallback distortion).
-    pub fn upload_university_emblem(&mut self, university: &str, user_id: &str) {
-        if self.is_guest_readonly() {
-            self.set_feedback(false,"游客仅可浏览，请先申请认证");
-            return ;
-        }
+    pub fn copy_theme_image_from(&self, file: &Path) -> Option<String> {
+        let dir = self.data_dir.join("community_media").join("uni_themes");
+        let _ = std::fs::create_dir_all(&dir);
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let dst = dir.join(format!("{}.{ext}", Uuid::new_v4().simple()));
+        std::fs::copy(file, &dst).ok()?;
+        Some(dst.to_string_lossy().into_owned())
+    }
+
+    /// Save an already-copied emblem image path for `university`.
+    pub fn save_university_emblem_path(&mut self, university: &str, img_path: &str, user_id: &str) {
         let uni = university.trim();
-        if uni.is_empty() {
-            self.set_feedback(false, "该文库尚未关联高校");
+        if uni.is_empty() || img_path.trim().is_empty() {
             return;
         }
-        if !self.can_vote_university_theme(uni) {
-            self.set_feedback(false, format!("仅「{uni}」已认证成员可上传本校校徽"));
-            return;
-        }
-        let Some(img_path) = self.pick_theme_image() else {
-            return;
-        };
         if let Some(db) = &self.db {
             let cur_mode = self
                 .university_themes
@@ -2124,6 +2297,58 @@ impl CommunityState {
         }
         self.reload_local(user_id);
         self.set_feedback(true, format!("已上传「{uni}」官方校徽"));
+    }
+
+    /// Upload a real university emblem image asynchronously (non-blocking).
+    pub fn upload_university_emblem(&mut self, university: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        let uni = university.trim();
+        if uni.is_empty() {
+            self.set_feedback(false, "该文库尚未关联高校");
+            return;
+        }
+        if !self.can_vote_university_theme(uni) {
+            self.set_feedback(false, format!("仅「{uni}」已认证成员可上传本校校徽"));
+            return;
+        }
+        self.start_file_pick(FilePickTarget::UniversityEmblem {
+            university: uni.to_owned(),
+            user_id: user_id.to_owned(),
+        });
+    }
+
+    /// Check whether `user_id` is allowed to edit a normal (non-university) public library's custom background.
+    /// Founders (`owner_id`) and managers (`is_dev_admin`) have permission.
+    pub fn can_edit_pool_background(&self, pool: &PublicPool, user_id: &str) -> bool {
+        pool.university.trim().is_empty()
+            && !self.is_guest_readonly()
+            && (pool.owner_id == user_id || self.is_dev_admin)
+    }
+
+    /// Set or clear custom background image for a normal (non-university) public library.
+    pub fn set_pool_background(&mut self, pool_id: &str, bg_image_path: &str, user_id: &str) {
+        let Some(pool) = self.pools.iter().find(|p| p.id == pool_id).cloned() else {
+            return;
+        };
+        if !self.can_edit_pool_background(&pool, user_id) {
+            self.set_feedback(false, "仅文库创始人或管理员可更改普通文库背景");
+            return;
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "UPDATE public_pools SET bg_image_path = ?1 WHERE id = ?2",
+                params![bg_image_path.trim(), pool_id],
+            );
+        }
+        self.reload_local(user_id);
+        if bg_image_path.trim().is_empty() {
+            self.set_feedback(true, "已恢复默认文库背景");
+        } else {
+            self.set_feedback(true, "已更新文库背景");
+        }
     }
 
     // ── Discussion Groups (Public/Private Toggle + Paper Binding) ─────────────
@@ -2350,18 +2575,6 @@ impl CommunityState {
         out
     }
 
-    /// Copy picked image/GIF into `community_media/` so comments/DMs remain valid even if original file moves.
-    pub fn pick_media_files(&self) -> Vec<String> {
-        let Some(files) = rfd::FileDialog::new()
-            .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp", "svg"])
-            .pick_files()
-        else {
-            return Vec::new();
-        };
-        let media_dir = self.media_dir();
-        files.iter().filter_map(|source| copy_attachment(source, &media_dir)).collect()
-    }
-
     pub fn media_dir(&self) -> PathBuf {
         self.data_dir.join("community_media")
     }
@@ -2411,46 +2624,36 @@ impl CommunityState {
                 user_id: user_id.to_owned(),
                 ..Default::default()
             });
-        if self.self_uni_draft.is_empty() {
-            self.self_uni_draft = self.profile.self_university.clone();
-        }
-        if self.self_dept_draft.is_empty() {
-            self.self_dept_draft = self.profile.self_department.clone();
-        }
-        if self.self_campus_draft.is_empty() {
-            self.self_campus_draft = self.profile.self_campus.clone();
-        }
-        if self.academic_role_draft.is_empty() {
+        if self.profile_drafts_loaded_for.as_deref() != Some(user_id) {
+            self.profile_drafts_loaded_for = Some(user_id.to_owned());
+            let verified_or_admin =
+                self.profile.edu_verified || self.profile.endorsed || self.is_dev_admin;
+            // Guest / unverified affiliation form starts clean (never pre-filled by default)
+            self.self_uni_draft = if verified_or_admin {
+                self.profile.self_university.clone()
+            } else {
+                String::new()
+            };
+            self.self_dept_draft = if verified_or_admin {
+                self.profile.self_department.clone()
+            } else {
+                String::new()
+            };
+            self.self_campus_draft = if verified_or_admin {
+                self.profile.self_campus.clone()
+            } else {
+                String::new()
+            };
             self.academic_role_draft = self.profile.academic_role.clone();
-        }
-        if self.lab_name_draft.is_empty() {
             self.lab_name_draft = self.profile.lab_name.clone();
-        }
-        if self.location_draft.is_empty() {
             self.location_draft = self.profile.location.clone();
-        }
-        if self.website_url_draft.is_empty() {
             self.website_url_draft = self.profile.website_url.clone();
-        }
-        if self.github_url_draft.is_empty() {
             self.github_url_draft = self.profile.github_url.clone();
-        }
-        if self.scholar_url_draft.is_empty() {
             self.scholar_url_draft = self.profile.scholar_url.clone();
-        }
-        if self.orcid_draft.is_empty() {
             self.orcid_draft = self.profile.orcid.clone();
-        }
-        if self.public_email_draft.is_empty() {
             self.public_email_draft = self.profile.public_email.clone();
-        }
-        if self.bio_draft.is_empty() {
             self.bio_draft = self.profile.bio.clone();
-        }
-        if self.interests_draft.is_empty() {
             self.interests_draft = self.profile.research_interests.clone();
-        }
-        if self.profile_readme_draft.is_empty() {
             self.profile_readme_draft = self.profile.profile_readme.clone();
         }
 
@@ -2482,7 +2685,8 @@ impl CommunityState {
 
         if let Ok(mut stmt) = db.prepare(
             "SELECT p.id, p.title, p.description, p.university, p.department, p.discipline,
-                    COALESCE(p.tags, ''), p.visibility, p.owner_id, p.owner_name, p.owner_edu_verified, p.created_at,
+                    COALESCE(p.tags, ''), p.visibility, p.owner_id, p.owner_name, p.owner_edu_verified,
+                    COALESCE(p.bg_image_path, ''), p.created_at,
                     (SELECT COUNT(*) FROM public_pool_papers pp WHERE pp.pool_id = p.id)
              FROM public_pools p ORDER BY p.created_at DESC",
         ) {
@@ -2500,8 +2704,9 @@ impl CommunityState {
                         owner_id: r.get(8)?,
                         owner_name: r.get(9)?,
                         owner_edu_verified: r.get::<_, i64>(10)? != 0,
-                        created_at: r.get(11)?,
-                        paper_count: r.get::<_, i64>(12)?.max(0) as usize,
+                        bg_image_path: r.get(11)?,
+                        created_at: r.get(12)?,
+                        paper_count: r.get::<_, i64>(13)?.max(0) as usize,
                     })
                 })
                 .ok()
@@ -3176,6 +3381,9 @@ impl CommunityState {
             self.verification_requests.clear();
             self.endorse_codes.clear();
             self.is_dev_admin=false;
+            self.profile_drafts_loaded_for=None;
+            self.apply_uni_draft.clear();
+            self.apply_note_draft.clear();
             self.reload_local(uid);
         }
         if token.is_empty(){return;}
@@ -3872,13 +4080,15 @@ impl CommunityState {
     }
 
     pub fn upload_pdfs_to_pool(&mut self, pool_id: &str, user_id: &str, user_name: &str) {
-        let Some(files) = rfd::FileDialog::new()
-            .add_filter("PDF", &["pdf"])
-            .pick_files()
-        else {
+        if self.is_guest_readonly() {
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
             return;
-        };
-        self.upload_pdf_paths_to_pool(pool_id, files, user_id, user_name);
+        }
+        self.start_file_pick(FilePickTarget::PoolPdfs {
+            pool_id: pool_id.to_owned(),
+            user_id: user_id.to_owned(),
+            user_name: user_name.to_owned(),
+        });
     }
 
     pub fn delete_pool_papers(&mut self, ids: &[String], user_id: &str) {
@@ -4055,31 +4265,62 @@ impl CommunityState {
             || (self.profile.endorsed && self.profile.endorsed_university == u)
     }
 
-    pub fn pick_theme_image(&self) -> Option<String> {
-        let file = rfd::FileDialog::new()
-            .add_filter("背景图片", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()?;
-        let dir = self.data_dir.join("community_media").join("uni_themes");
-        let _ = std::fs::create_dir_all(&dir);
-        let ext = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
-        let dst = dir.join(format!("{}.{ext}", Uuid::new_v4().simple()));
-        std::fs::copy(&file, &dst).ok()?;
-        Some(dst.to_string_lossy().into_owned())
+    pub fn crop_image_file(
+        src_path: &str,
+        crop_aspect: f32,
+        zoom: f32,
+        focus_x: f32,
+        focus_y: f32,
+        max_dim: u32,
+    ) -> Result<String, String> {
+        let src = Path::new(src_path);
+        let img = image::open(src).map_err(|e| format!("无法读取背景图片：{e}"))?;
+        let iw = img.width().max(1);
+        let ih = img.height().max(1);
+        let aspect = if crop_aspect.is_finite() {
+            crop_aspect.clamp(0.25, 6.0)
+        } else {
+            1.0
+        };
+        let (uv, _, _) = compute_crop_uv(
+            egui::vec2(iw as f32, ih as f32),
+            egui::vec2(aspect * 100.0, 100.0),
+            zoom,
+            focus_x,
+            focus_y,
+        );
+        let x0 = ((uv.min.x * iw as f32).round() as u32).min(iw - 1);
+        let y0 = ((uv.min.y * ih as f32).round() as u32).min(ih - 1);
+        let cw = ((uv.width() * iw as f32).round() as u32).clamp(1, iw - x0);
+        let ch = ((uv.height() * ih as f32).round() as u32).clamp(1, ih - y0);
+        let out = src.with_file_name(format!("{}.png", Uuid::new_v4()));
+        img.crop_imm(x0, y0, cw, ch)
+            .thumbnail(max_dim, max_dim)
+            .save(&out)
+            .map_err(|e| format!("保存裁剪图片失败：{e}"))?;
+        Ok(out.to_string_lossy().into_owned())
     }
 
-    pub fn crop_theme_draft(&self) -> Result<String,String> {
-        let src=Path::new(&self.theme_vote_image_draft);
-        let img=image::open(src).map_err(|e|e.to_string())?;
-        let side=img.width().min(img.height());
-        let x=((img.width()-side) as f32*self.theme_vote_focus_x).round() as u32;
-        let y=((img.height()-side) as f32*self.theme_vote_focus_y).round() as u32;
-        let out=src.with_file_name(format!("{}.png",Uuid::new_v4()));
-        img.crop_imm(x,y,side,side).thumbnail(1024,1024).save(&out).map_err(|e|e.to_string())?;
-        Ok(out.to_string_lossy().into_owned())
+    pub fn crop_theme_draft(&self) -> Result<String, String> {
+        Self::crop_image_file(
+            &self.theme_vote_image_draft,
+            1.0,
+            self.theme_vote_zoom,
+            self.theme_vote_focus_x,
+            self.theme_vote_focus_y,
+            1024,
+        )
+    }
+
+    pub fn crop_pool_bg_draft(&self) -> Result<String, String> {
+        Self::crop_image_file(
+            &self.pool_bg_image_draft,
+            3.6,
+            self.pool_bg_zoom,
+            self.pool_bg_focus_x,
+            self.pool_bg_focus_y,
+            1280,
+        )
     }
 
     pub fn create_theme_proposal(
@@ -5466,6 +5707,7 @@ fn init_local_community_db(db: &Connection) -> Result<(), String> {
         "ALTER TABLE user_verification ADD COLUMN research_interests TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE user_verification ADD COLUMN profile_readme TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pools ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE public_pools ADD COLUMN bg_image_path TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN folder_id TEXT",
         "ALTER TABLE public_pool_papers ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN pdf_path TEXT NOT NULL DEFAULT ''",
@@ -5567,157 +5809,6 @@ fn paper_link_matches(link: &DiscussionPaperLink, paper: &PublicPoolPaper) -> bo
         .filter(|c| c.is_alphanumeric())
         .collect();
     !l_title.is_empty() && l_title == p_title
-}
-
-pub(crate) fn rewrite_github_relative_images(md: &str, username: &str, branch: &str) -> String {
-    let base = format!("https://raw.githubusercontent.com/{username}/{username}/{branch}/");
-    let resolve_url = |url: &str| -> String {
-        let u = url.trim();
-        if u.starts_with("http://")
-            || u.starts_with("https://")
-            || u.starts_with("data:")
-            || u.starts_with('#')
-            || u.is_empty()
-        {
-            u.to_owned()
-        } else {
-            format!("{base}{}", u.trim_start_matches("./").trim_start_matches('/'))
-        }
-    };
-    // Pass 1: Markdown `![alt](relative_url)`
-    let mut pass1 = String::with_capacity(md.len());
-    let mut rest = md;
-    while let Some(pos) = rest.find("![") {
-        pass1.push_str(&rest[..pos]);
-        let after = &rest[pos + 2..];
-        if let Some(br) = after.find("](") {
-            let after_open = &after[br + 2..];
-            if let Some(par) = after_open.find(')') {
-                let alt = &after[..br];
-                let url = after_open[..par].trim();
-                let resolved = resolve_url(url);
-                pass1.push_str(&format!("![{alt}]({resolved})"));
-                rest = &after_open[par + 1..];
-                continue;
-            }
-        }
-        pass1.push_str("![");
-        rest = after;
-    }
-    pass1.push_str(rest);
-
-    // Pass 2: HTML `<img ... src="./assets/hero.svg?v=..." ...>` (single or double quotes)
-    let mut out = String::with_capacity(pass1.len());
-    let mut cur = pass1.as_str();
-    while let Some(lt) = cur.find('<') {
-        out.push_str(&cur[..lt]);
-        let after_lt = &cur[lt..];
-        let Some(gt) = after_lt.find('>') else {
-            out.push_str(after_lt);
-            cur = "";
-            break;
-        };
-        let tag = &after_lt[..=gt];
-        let lower_tag = tag.to_ascii_lowercase();
-        if lower_tag.starts_with("<img") || lower_tag.starts_with("<source") {
-            let rewritten = rewrite_html_attr_url(tag, "src", &resolve_url);
-            let rewritten = rewrite_html_attr_url(&rewritten, "srcset", &resolve_url);
-            out.push_str(&rewritten);
-        } else {
-            out.push_str(tag);
-        }
-        cur = &after_lt[gt + 1..];
-    }
-    out.push_str(cur);
-    out
-}
-
-fn rewrite_html_attr_url(tag: &str, attr: &str, resolve: &dyn Fn(&str) -> String) -> String {
-    let lower = tag.to_ascii_lowercase();
-    let needle_dq = format!("{attr}=\"");
-    let needle_sq = format!("{attr}='");
-    if let Some(pos) = lower.find(&needle_dq) {
-        let val_start = pos + needle_dq.len();
-        if let Some(rel_end) = tag[val_start..].find('"') {
-            let val = &tag[val_start..val_start + rel_end];
-            let new_val = resolve(val);
-            return format!(
-                "{}{}{}",
-                &tag[..val_start],
-                new_val,
-                &tag[val_start + rel_end..]
-            );
-        }
-    } else if let Some(pos) = lower.find(&needle_sq) {
-        let val_start = pos + needle_sq.len();
-        if let Some(rel_end) = tag[val_start..].find('\'') {
-            let val = &tag[val_start..val_start + rel_end];
-            let new_val = resolve(val);
-            return format!(
-                "{}{}{}",
-                &tag[..val_start],
-                new_val,
-                &tag[val_start + rel_end..]
-            );
-        }
-    }
-    tag.to_owned()
-}
-
-fn fetch_github_profile_and_readme(username: &str) -> GitHubImportResult {
-    let mut readme = String::new();
-    for branch in ["main", "master"] {
-        let url = format!("https://raw.githubusercontent.com/{username}/{username}/{branch}/README.md");
-        if let Ok(resp) = ureq::get(&url)
-            .timeout(Duration::from_secs(10))
-            .set("User-Agent", "FolioLab/0.6")
-            .call()
-        {
-            if let Ok(body) = resp.into_string() {
-                if !body.trim().is_empty() {
-                    readme = rewrite_github_relative_images(&body, username, branch);
-                    break;
-                }
-            }
-        }
-    }
-    let mut bio = String::new();
-    let mut location = String::new();
-    let mut website = String::new();
-    let api_url = format!("https://api.github.com/users/{username}");
-    if let Ok(resp) = ureq::get(&api_url)
-        .timeout(Duration::from_secs(8))
-        .set("User-Agent", "FolioLab/0.6")
-        .call()
-    {
-        if let Ok(v) = resp.into_json::<serde_json::Value>() {
-            if let Some(s) = v.get("bio").and_then(|x| x.as_str()) {
-                bio = s.trim().to_owned();
-            }
-            if let Some(s) = v.get("location").and_then(|x| x.as_str()) {
-                location = s.trim().to_owned();
-            }
-            if let Some(s) = v.get("blog").and_then(|x| x.as_str()) {
-                website = s.trim().to_owned();
-            }
-        }
-    }
-    if readme.is_empty() && bio.is_empty() && location.is_empty() && website.is_empty() {
-        return GitHubImportResult {
-            readme,
-            bio,
-            location,
-            website,
-            err: Some(format!("未找到 @{username} 的公开 GitHub 主页或 {username}/{username}/README.md")),
-        };
-    }
-    GitHubImportResult {
-        readme,
-        bio,
-        location,
-        website,
-        err: None,
-    }
 }
 
 #[cfg(test)]
@@ -6617,24 +6708,130 @@ mod tests {
     }
 
     #[test]
-    fn github_readme_rewrites_markdown_and_html_images_including_query_strings() {
-        let md = "![hero](./assets/hero.svg?v=2)\n<div align=\"center\">\n  <img src=\"./assets/gallery.png?v=3\" width=\"100%\" />\n  <img src='https://example.com/badge.svg' />\n  <picture><source srcset=\"./assets/g.webp\"><img src=\"./assets/g.png\"></picture>\n</div>";
-        let out = rewrite_github_relative_images(md, "shiscool", "main");
-        assert!(out.contains(
-            "https://raw.githubusercontent.com/shiscool/shiscool/main/assets/hero.svg?v=2"
-        ));
-        assert!(out.contains(
-            "https://raw.githubusercontent.com/shiscool/shiscool/main/assets/gallery.png?v=3"
-        ));
-        assert!(out.contains("https://example.com/badge.svg"));
-        assert!(out.contains(
-            "https://raw.githubusercontent.com/shiscool/shiscool/main/assets/g.png"
-        ));
-        assert!(out.contains(
-            "srcset=\"https://raw.githubusercontent.com/shiscool/shiscool/main/assets/g.webp\""
-        ));
-        assert!(!out.contains("src=\"./"));
-        assert!(!out.contains("srcset=\"./"));
+    fn crop_uv_supports_zoom_and_pan_on_square_and_wide_images() {
+        // Even on a 1:1 image in a 1:1 crop frame, zooming 2x unlocks full X and Y panning!
+        let (uv, fx, fy) = compute_crop_uv(
+            egui::vec2(1000.0, 1000.0),
+            egui::vec2(200.0, 200.0),
+            2.0,
+            0.25,
+            0.75,
+        );
+        assert!((uv.width() - 0.5).abs() < 1e-4);
+        assert!((uv.height() - 0.5).abs() < 1e-4);
+        assert!((fx - 0.25).abs() < 1e-4);
+        assert!((fy - 0.75).abs() < 1e-4);
+        assert!((uv.min.x - 0.0).abs() < 1e-4);
+        assert!((uv.max.y - 1.0).abs() < 1e-4);
+
+        // Adversarial inputs (NaN / Inf / 0 / extreme aspect ratios) must stay finite and bounded
+        for (src, crop, z, x, y) in [
+            (egui::vec2(0.0, 0.0), egui::vec2(0.0, 0.0), f32::NAN, f32::NAN, f32::INFINITY),
+            (egui::vec2(1.0, 1.0), egui::vec2(360.0, 100.0), 99.0, -5.0, 5.0),
+            (egui::vec2(2000.0, 40.0), egui::vec2(100.0, 100.0), 1.0, 0.0, 1.0),
+            (egui::vec2(40.0, 2000.0), egui::vec2(360.0, 100.0), 2.5, 1.0, 0.0),
+        ] {
+            let (u, rx, ry) = compute_crop_uv(src, crop, z, x, y);
+            assert!(u.min.x.is_finite() && u.min.y.is_finite());
+            assert!(u.max.x.is_finite() && u.max.y.is_finite());
+            assert!(u.min.x >= 0.0 && u.max.x <= 1.0 + 1e-5);
+            assert!(u.min.y >= 0.0 && u.max.y <= 1.0 + 1e-5);
+            assert!(rx.is_finite() && ry.is_finite());
+        }
+
+        // Actual 1x1 image cropping must never panic
+        let dir = std::env::temp_dir().join(format!("foliolab_crop_1x1_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tiny.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .save(&src)
+            .unwrap();
+        let out = CommunityState::crop_image_file(
+            src.to_str().unwrap(),
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+            512,
+        )
+        .expect("1x1 crop with NaN params should succeed");
+        assert!(Path::new(&out).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_drafts_start_clean_and_clearing_role_persists_across_reloads() {
+        let dir = std::env::temp_dir().join(format!("foliolab_role_iso_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+        // Save affiliation & role "学生" for u1
+        st.self_uni_draft = "西安电子科技大学".into();
+        st.self_dept_draft = "集成电路学部".into();
+        st.self_campus_draft = "长安区".into();
+        st.academic_role_draft = "学生".into();
+        st.save_self_affiliation("u1");
+        assert_eq!(st.profile.academic_role, "学生");
+
+        // Explicitly switch role back to "" ("不显示") -> reload must NOT revert it to "学生"
+        st.academic_role_draft.clear();
+        st.reload_local("u1");
+        assert!(
+            st.academic_role_draft.is_empty(),
+            "reload_local must not overwrite explicitly cleared role back to old value"
+        );
+        st.save_self_affiliation("u1");
+        assert!(st.profile.academic_role.is_empty());
+
+        // Switching to a fresh unverified guest user must NOT leak u1's affiliation or role
+        st.profile_drafts_loaded_for = None;
+        st.reload_local("guest_2");
+        assert!(st.self_uni_draft.is_empty());
+        assert!(st.self_dept_draft.is_empty());
+        assert!(st.self_campus_draft.is_empty());
+        assert!(st.academic_role_draft.is_empty());
+
+        // Even reopening store for unverified u1 must keep guest affiliation form clean by default
+        drop(st);
+        let st2 = CommunityState::open_store(&dir, "u1");
+        assert!(st2.self_uni_draft.is_empty());
+        assert!(st2.self_dept_draft.is_empty());
+        assert!(st2.self_campus_draft.is_empty());
+        drop(st2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_pool_background_permissions_and_default_role_empty() {
+        let dir = std::env::temp_dir().join(format!("foliolab_pool_bg_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u_owner");
+        // Default academic role must be empty ("不显示")
+        assert!(st.profile.academic_role.is_empty());
+        assert!(st.academic_role_draft.is_empty());
+        // Verify u_owner so they can create a normal pool
+        st.db.as_ref().unwrap().execute(
+            "INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university) VALUES('u_owner',1,'清华大学')",
+            [],
+        ).unwrap();
+        st.reload_local("u_owner");
+        st.new_pool_title = "普通公开文库".into();
+        st.new_pool_bind_uni = false;
+        st.new_pool_campus_only = false;
+        st.create_pool("u_owner", "Owner");
+        let pool = st.pools.first().cloned().expect("normal pool created");
+        assert!(pool.university.is_empty());
+        // Owner can edit normal pool background; other non-admin user cannot; dev admin can!
+        assert!(st.can_edit_pool_background(&pool, "u_owner"));
+        assert!(!st.can_edit_pool_background(&pool, "u_other"));
+        st.is_dev_admin = true;
+        assert!(st.can_edit_pool_background(&pool, "u_other"));
+        st.is_dev_admin = false;
+        st.set_pool_background(&pool.id, "C:/tmp/bg.png", "u_owner");
+        assert_eq!(st.pools[0].bg_image_path, "C:/tmp/bg.png");
+        st.set_pool_background(&pool.id, "", "u_owner");
+        assert!(st.pools[0].bg_image_path.is_empty());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use super::files::MAX_PDF_BYTES;
 use super::transport;
 use crate::collab::protocol::{
-    AuthLoginRequest, AuthProfileRequest, AuthRegisterRequest, AuthResponse, CreateGroupRequest,
-    CreateGroupResponse, DiscoveredGroup, JoinRequest, JoinResponse, SyncEvent, WsMessage,
+    AuthDeleteAccountRequest, AuthLoginRequest, AuthProfileRequest, AuthRegisterRequest,
+    AuthResponse, CreateGroupRequest, CreateGroupResponse, DiscoveredGroup, JoinRequest,
+    JoinResponse, SyncEvent, WsMessage,
 };
 use crate::collab::server::DISCOVERY_PORT;
 use crate::models::{valid_hash, GroupInfo, UserIdentity};
@@ -308,6 +309,24 @@ pub(crate) fn auth_logout(server_addr: &str, auth_token: &str) -> Result<(), Str
         .header(header::HOST, &ep.host_port)
         .header("X-Auth-Token", auth_token)
         .body(Body::empty())
+        .map_err(|e| e.to_string())?;
+    let _: serde_json::Value = transport::run(json_response(&ep.host_port, request))?;
+    Ok(())
+}
+
+pub(crate) fn auth_delete_account(
+    server_addr: &str,
+    auth_token: &str,
+    req: &AuthDeleteAccountRequest,
+) -> Result<(), String> {
+    let ep = parse_endpoint(server_addr)?;
+    let request = Request::post("/api/auth/delete-account")
+        .header(header::HOST, &ep.host_port)
+        .header("X-Auth-Token", auth_token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(req).map_err(|e| e.to_string())?,
+        ))
         .map_err(|e| e.to_string())?;
     let _: serde_json::Value = transport::run(json_response(&ep.host_port, request))?;
     Ok(())

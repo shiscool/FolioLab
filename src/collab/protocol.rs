@@ -42,6 +42,11 @@ pub(crate) struct AuthProfileRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AuthDeleteAccountRequest {
+    pub password: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AccountGroupRecord {
     pub group_id: String,
     pub group_name: String,

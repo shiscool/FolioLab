@@ -12,7 +12,7 @@ use crate::collab::community_proto::BlogPost;
 use crate::community::{
     attachment_input, attachment_previews, format_short_time, paint_emoji_picker,
     remaining_time_label, search_cn_schools, BlogCategoryFilter, BlogSubTab, CommunitySettingsTab,
-    CommunityTab, LightboxTarget, MessageCategory, ProfileTab,
+    CommunityTab, FilePickTarget, LightboxTarget, MessageCategory, ProfileTab,
 };
 use crate::wallpaper::WallpaperRegion;
 
@@ -97,7 +97,7 @@ impl PaperApp {
         self.community.poll_pool_enrich(&uid_poll);
         self.community.poll_and_settle_theme_proposals_throttled(&uid_poll);
         self.community.poll_expired_urgent_posts_throttled(&uid_poll);
-        self.community.poll_github_import();
+        self.community.poll_file_pick(ctx);
 
         let vp_id = egui::ViewportId::from_hash_of("foliolab_public_community_window");
         let title = if is_zh {
@@ -167,9 +167,10 @@ impl PaperApp {
                 ThemePalette::for_mode_with_accent(dark, accent)
             };
 
-            if self.community.enriching_pool_papers {
+            if self.community.enriching_pool_papers || self.community.file_picking {
                 child.request_repaint_after(Duration::from_millis(120));
             }
+            self.community.poll_file_pick(child);
 
             // 1. Unified Frameless Titlebar + Top Toolbar with Topbar Wallpaper support (Image #1)
             let top_wp = self.wallpaper.is_active_on(WallpaperRegion::Top);
@@ -1991,10 +1992,10 @@ impl PaperApp {
                 }
 
                 crate::theme::row_centered(ui, 28.0, |ui| {
-                    ui.label("标题");
+                    crate::theme::field_label(ui, p, "标题", true);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.community.new_post_title)
-                            .desired_width((ui.available_width() - 56.0).max(160.0)),
+                            .desired_width((ui.available_width() - 68.0).max(160.0)),
                     );
                 });
                 ui.add_space(6.0);
@@ -3020,8 +3021,8 @@ impl PaperApp {
                                     .on_hover_text("添加图片 / GIF（也支持 Ctrl+V 粘贴或拖拽）")
                                     .clicked()
                                     {
-                                        let picked = self.community.pick_media_files();
-                                        self.community.new_comment_media.extend(picked);
+                                        self.community
+                                            .start_file_pick(FilePickTarget::BlogCommentMedia);
                                     }
                                     resp
                                 }).inner;
@@ -3067,12 +3068,12 @@ impl PaperApp {
                     );
                     ui.add_space(10.0);
                     crate::theme::row_centered(ui, 28.0, |ui| {
-                        ui.label("SMTP 主机");
+                        crate::theme::field_label(ui, p, "SMTP 主机", true);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.community.smtp_host)
                                 .desired_width(220.0),
                         );
-                        ui.label("端口");
+                        crate::theme::field_label(ui, p, "端口", true);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.community.smtp_port)
                                 .desired_width(70.0),
@@ -3080,12 +3081,12 @@ impl PaperApp {
                     });
                     ui.add_space(8.0);
                     crate::theme::row_centered(ui, 28.0, |ui| {
-                        ui.label("发信账号");
+                        crate::theme::field_label(ui, p, "发信账号", true);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.community.smtp_user)
                                 .desired_width(220.0),
                         );
-                        ui.label("授权码");
+                        crate::theme::field_label(ui, p, "授权码", true);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.community.smtp_pass)
                                 .password(true)
@@ -3246,7 +3247,7 @@ impl PaperApp {
                             );
                             ui.add_space(10.0);
                             crate::theme::row_centered(ui, 28.0, |ui| {
-                                ui.label("教育邮箱");
+                                crate::theme::field_label(ui, p, "教育邮箱", true);
                                 ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.community.edu_email_draft,
@@ -3263,7 +3264,7 @@ impl PaperApp {
                             }
                             ui.add_space(8.0);
                             crate::theme::row_centered(ui, 28.0, |ui| {
-                                ui.label("验证码　");
+                                crate::theme::field_label(ui, p, "验证码", true);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.community.edu_code_draft)
                                         .char_limit(6)
@@ -3296,20 +3297,21 @@ impl PaperApp {
                         if !locked {
                             ui.add_space(8.0);
                             crate::theme::row_centered(ui, 28.0, |ui| {
-                                ui.label("邀请码　");
+                                crate::theme::field_label(ui, p, "邀请码", true);
                                 ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.community.endorse_redeem_draft,
                                     )
                                     .desired_width(170.0),
                                 );
-                                ui.label("高校（通用码必填）");
+                                crate::theme::field_label(ui, p, "高校", false);
                                 ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.community.redeem_uni_draft,
                                     )
                                     .desired_width(150.0),
-                                );
+                                )
+                                .on_hover_text("兑换跨校通用邀请码时填写目标高校");
                                 if primary_button(ui, p, "兑换").clicked() {
                                     self.community.request_verification("redeem");
                                 }
@@ -3410,12 +3412,12 @@ impl PaperApp {
                             );
                             ui.add_space(8.0);
                             crate::theme::row_centered(ui, 28.0, |ui| {
-                                ui.label("申请高校");
+                                crate::theme::field_label(ui, p, "申请高校", true);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.community.apply_uni_draft)
                                         .desired_width(170.0),
                                 );
-                                ui.label("说明");
+                                crate::theme::field_label(ui, p, "说明", false);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.community.apply_note_draft)
                                         .desired_width(160.0),
@@ -3430,7 +3432,7 @@ impl PaperApp {
                             ui.separator();
                             ui.add_space(6.0);
                             crate::theme::row_centered(ui, 28.0, |ui| {
-                                ui.label("高校");
+                                crate::theme::field_label(ui, p, "高校", true);
                                 let te = ui.add(
                                     egui::TextEdit::singleline(&mut self.community.self_uni_draft)
                                         .desired_width(210.0),
@@ -3438,7 +3440,7 @@ impl PaperApp {
                                 if te.changed() {
                                     self.community.show_school_popup = true;
                                 }
-                                ui.label("校区（选填）");
+                                crate::theme::field_label(ui, p, "校区", false);
                                 ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.community.self_campus_draft,
@@ -3494,7 +3496,7 @@ impl PaperApp {
                             }
                             ui.add_space(8.0);
                             crate::theme::row_centered(ui, 28.0, |ui| {
-                                ui.label("院系");
+                                crate::theme::field_label(ui, p, "院系", false);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.community.self_dept_draft)
                                         .desired_width(210.0),

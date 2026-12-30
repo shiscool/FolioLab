@@ -186,6 +186,20 @@ impl PaperApp {
     }
 
     pub(super) fn draw_frame(&mut self, ctx: &egui::Context) {
+        if let Some(action) = crate::win_hooks::take_tray_action() {
+            match action {
+                crate::win_hooks::TrayAction::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::win_hooks::TrayAction::Quit => {
+                    self.force_quit_requested = true;
+                    crate::win_hooks::remove_tray_icon();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.persist_main_window_rect(ctx);
             if let Some(pos) = self.community.last_pos {
@@ -194,8 +208,31 @@ impl PaperApp {
             if let Some(sz) = self.community.last_size {
                 self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
             }
+            if self.minimize_to_tray && !self.force_quit_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                crate::win_hooks::hide_main_window_to_tray();
+            } else {
+                crate::win_hooks::remove_tray_icon();
+            }
         }
         crate::win_hooks::sync_window_and_flush_emojis(ctx);
+        crate::win_hooks::sync_tray_icon(self.minimize_to_tray);
+        if let Some(rx) = &self.wallpaper_pick_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.wallpaper_pick_rx = None;
+                    self.wallpaper.image_path = path.to_string_lossy().to_string();
+                    self.wallpaper.mode = crate::wallpaper::WallpaperMode::CustomImage;
+                    self.save_prefs();
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.wallpaper_pick_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+            }
+        }
         crate::theme::handle_window_resize_edges(ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             self.show_settings_modal = !self.show_settings_modal;

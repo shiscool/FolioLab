@@ -203,7 +203,7 @@ impl PaperApp {
                         });
                     }
                     Dialog::RenamePaper(paper,title)=>{
-                        ui.label("文献标题");
+                        crate::theme::field_label(ui, p, "文献标题", true);
                         let input = ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(1024));
                         let enter = crate::theme::form_enter(ui, &input);
                         let can_save = !title.trim().is_empty() && title.trim() != paper.title;
@@ -308,7 +308,7 @@ impl PaperApp {
                             }
                         });
                         ui.add_space(8.);
-                        ui.label("群组名称");
+                        crate::theme::field_label(ui, p, "群组名称", true);
                         let name_input = ui.add(
                             egui::TextEdit::singleline(name)
                                 .char_limit(80)
@@ -317,7 +317,7 @@ impl PaperApp {
                         let name_enter = crate::theme::form_enter(ui, &name_input);
                         if *use_cloud {
                             ui.add_space(8.);
-                            ui.label("云服务器地址（公网 IP:端口，默认端口 19876）");
+                            crate::theme::field_label(ui, p, "云服务器地址（公网 IP:端口，默认端口 19876）", true);
                             centered_row(ui, |ui| {
                                 let test_busy = self.lan.jobs.contains_key("health");
                                 ui.add(
@@ -400,13 +400,13 @@ impl PaperApp {
                     } => {
                         section_header(ui, p, "通过服务器地址与 PIN 加入（云端 / 局域网通用）");
                         ui.add_space(4.);
-                        ui.label("服务器地址（公网 IP:19876、域名或局域网 IP）");
+                        crate::theme::field_label(ui, p, "服务器地址（公网 IP:19876、域名或局域网 IP）", true);
                         let addr_input = ui.add(
                             egui::TextEdit::singleline(addr)
                                 .desired_width(f32::INFINITY),
                         );
                         ui.add_space(4.);
-                        ui.label("6 位邀请码（PIN）");
+                        crate::theme::field_label(ui, p, "6 位邀请码（PIN）", true);
                         let pin_input = ui.add(
                             egui::TextEdit::singleline(pin)
                                 .password(true)
@@ -576,7 +576,7 @@ impl PaperApp {
                     }
                     Dialog::Folder{group,id,parent,name}=>{
                         ui.label(format!("上级目录　{}",folder_label(&self.lan.folders,parent.as_deref())));
-                        ui.label("文件夹名称");
+                        crate::theme::field_label(ui, p, "文件夹名称", true);
                         let input = ui.add(egui::TextEdit::singleline(name).char_limit(100).desired_width(f32::INFINITY));
                         let enter = crate::theme::form_enter(ui, &input);
                         if primary_button_state(ui,p,"保存",!name.trim().is_empty(),None,None).clicked()
