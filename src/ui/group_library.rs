@@ -702,16 +702,21 @@ impl PaperApp {
         let Some(g) = self.lan.active.clone() else {
             return;
         };
-        if self.lan.trash {
+        if self.lan.trash || self.lan.group_pick_rx.is_some() {
             return;
         }
-        if let Some(files) = rfd::FileDialog::new()
-            .set_title("上传到群组公共论文库")
-            .add_filter("PDF", &["pdf"])
-            .pick_files()
-        {
-            self.upload_files(&g, self.lan.folder.clone(), files);
-        }
+        let folder = self.lan.folder.clone();
+        let epoch = self.lan.auth_epoch;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lan.group_pick_rx = Some(rx);
+        std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+                .set_title("上传到群组公共论文库")
+                .add_filter("PDF", &["pdf"])
+                .pick_files()
+                .unwrap_or_default();
+            let _ = tx.send((g, folder, epoch, files));
+        });
     }
 
     fn group_background_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, group: &str, zh: bool) {

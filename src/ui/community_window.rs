@@ -97,7 +97,7 @@ impl PaperApp {
         self.community.poll_pool_enrich(&uid_poll);
         self.community.poll_and_settle_theme_proposals_throttled(&uid_poll);
         self.community.poll_expired_urgent_posts_throttled(&uid_poll);
-        self.community.poll_file_pick(ctx);
+        self.community.poll_file_pick(ctx, &uid_poll);
 
         let vp_id = egui::ViewportId::from_hash_of("foliolab_public_community_window");
         let title = if is_zh {
@@ -170,7 +170,8 @@ impl PaperApp {
             if self.community.enriching_pool_papers || self.community.file_picking {
                 child.request_repaint_after(Duration::from_millis(120));
             }
-            self.community.poll_file_pick(child);
+            let uid_child = self.identity.user_id.clone();
+            self.community.poll_file_pick(child, &uid_child);
 
             // 1. Unified Frameless Titlebar + Top Toolbar with Topbar Wallpaper support (Image #1)
             let top_wp = self.wallpaper.is_active_on(WallpaperRegion::Top);
@@ -3021,8 +3022,9 @@ impl PaperApp {
                                     .on_hover_text("添加图片 / GIF（也支持 Ctrl+V 粘贴或拖拽）")
                                     .clicked()
                                     {
+                                        let uid = self.identity.user_id.clone();
                                         self.community
-                                            .start_file_pick(FilePickTarget::BlogCommentMedia);
+                                            .start_file_pick(&uid, FilePickTarget::BlogCommentMedia);
                                     }
                                     resp
                                 }).inner;
@@ -3304,14 +3306,14 @@ impl PaperApp {
                                     )
                                     .desired_width(170.0),
                                 );
-                                crate::theme::field_label(ui, p, "高校", false);
+                                crate::theme::field_label(ui, p, "高校（通用码必填）", false);
                                 ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.community.redeem_uni_draft,
                                     )
                                     .desired_width(150.0),
                                 )
-                                .on_hover_text("兑换跨校通用邀请码时填写目标高校");
+                                .on_hover_text("使用指定高校的邀请码时可留空；使用跨校通用码时必须填写目标高校");
                                 if primary_button(ui, p, "兑换").clicked() {
                                     self.community.request_verification("redeem");
                                 }

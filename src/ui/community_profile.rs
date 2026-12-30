@@ -1014,7 +1014,8 @@ impl PaperApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if compact_button(ui, p, "插入 README.md").clicked() {
-                                self.community.start_file_pick(FilePickTarget::LocalReadme);
+                                let uid = self.identity.user_id.clone();
+                                self.community.start_file_pick(&uid, FilePickTarget::LocalReadme);
                             }
                         });
                     });

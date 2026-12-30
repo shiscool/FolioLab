@@ -452,8 +452,9 @@ impl PaperApp {
                             .on_hover_text("发送图片 / GIF")
                             .clicked()
                         {
+                            let uid = self.identity.user_id.clone();
                             self.community
-                                .start_file_pick(crate::community::FilePickTarget::DmMedia);
+                                .start_file_pick(&uid, crate::community::FilePickTarget::DmMedia);
                         }
                     });
                     attachment_previews(ui, &mut self.community.media_cache,

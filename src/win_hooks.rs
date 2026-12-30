@@ -113,17 +113,30 @@ pub(crate) fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
 }
 
 /// Ensure the native tray icon visibility matches `enabled` (when the main window HWND is known).
-pub(crate) fn sync_tray_icon(enabled: bool) {
+/// Returns `true` when tray icon is confirmed registered and main window is subclassed.
+pub(crate) fn sync_tray_icon(enabled: bool) -> bool {
     #[cfg(windows)]
-    win_impl::sync_tray_icon(enabled);
+    {
+        win_impl::sync_tray_icon(enabled)
+    }
     #[cfg(not(windows))]
-    let _ = enabled;
+    {
+        let _ = enabled;
+        false
+    }
 }
 
-/// Hide the main window into the Windows notification tray (ensuring the tray icon is visible).
-pub(crate) fn hide_main_window_to_tray() {
+/// Hide the main window into the Windows notification tray ONLY when tray recovery is guaranteed.
+/// Returns `true` iff the tray icon is registered and the window was safely hidden.
+pub(crate) fn hide_main_window_to_tray() -> bool {
     #[cfg(windows)]
-    win_impl::hide_main_window_to_tray();
+    {
+        win_impl::hide_main_window_to_tray()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Remove the system tray icon cleanly (e.g., on app exit).
@@ -132,7 +145,7 @@ pub(crate) fn remove_tray_icon() {
     win_impl::remove_tray_icon();
 }
 
-/// Take the latest pending action triggered from the system tray icon/menu, if any.
+/// Take the latest pending action triggered from the system tray icon/menu, if any (Quit > Show).
 pub(crate) fn take_tray_action() -> Option<TrayAction> {
     #[cfg(windows)]
     {
@@ -144,11 +157,22 @@ pub(crate) fn take_tray_action() -> Option<TrayAction> {
     }
 }
 
+/// Register the root main window HWND (called only from the root viewport's `draw_frame`).
+pub(crate) fn sync_main_window_and_flush_emojis(ctx: &egui::Context) {
+    #[cfg(windows)]
+    win_impl::hook_current_thread_windows(true);
+    flush_emojis_for_ctx(ctx);
+}
+
 /// Apply native rounded corners + install `Win + .` surrogate & IME hooks on any newly created FolioLab HWND,
 /// flush completed surrogate emojis, and sanitize spurious IME-Enter events before any `TextEdit` runs.
 pub(crate) fn sync_window_and_flush_emojis(ctx: &egui::Context) {
     #[cfg(windows)]
-    win_impl::hook_current_thread_windows();
+    win_impl::hook_current_thread_windows(false);
+    flush_emojis_for_ctx(ctx);
+}
+
+fn flush_emojis_for_ctx(ctx: &egui::Context) {
 
     let focused = ctx.input(|i| i.focused);
     if !focused {
@@ -216,8 +240,9 @@ pub(crate) fn paste_clipboard_image_to_dir(media_dir: &Path) -> Option<PathBuf> 
 mod win_impl {
     use super::{feed_utf16_unit, surrogate_state, TrayAction};
     use std::collections::HashSet;
+    use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows_sys::core::BOOL;
@@ -243,12 +268,12 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GetClassNameW, GetCursorPos,
-        GetWindowTextW, IsWindowVisible, LoadIconW, PostMessageW, SetForegroundWindow, ShowWindow,
-        TrackPopupMenu, IDI_APPLICATION, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU,
-        WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-        WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_PAINT,
-        WM_RBUTTONUP,
+        GetWindowTextW, IsWindowVisible, LoadIconW, PostMessageW, RegisterWindowMessageW,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, IDI_APPLICATION, MF_STRING, SW_HIDE,
+        SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CHAR,
+        WM_CLOSE, WM_CONTEXTMENU, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP,
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -262,21 +287,54 @@ mod win_impl {
     const CF_HDROP: u32 = 15;
     const VK_PROCESSKEY: usize = 0xE5;
     const SCANCODE_ENTER: usize = 0x1C;
+    const MAX_AUTOSTART_WIDE_LEN: usize = 1024;
 
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static MAIN_SUBCLASSED: AtomicBool = AtomicBool::new(false);
     static TRAY_VISIBLE: AtomicBool = AtomicBool::new(false);
-    static PENDING_TRAY_ACTION: OnceLock<Mutex<Option<TrayAction>>> = OnceLock::new();
-
-    fn tray_action_slot() -> &'static Mutex<Option<TrayAction>> {
-        PENDING_TRAY_ACTION.get_or_init(|| Mutex::new(None))
-    }
+    static TRAY_DESIRED: AtomicBool = AtomicBool::new(false);
+    static TRAY_SHOW_PENDING: AtomicBool = AtomicBool::new(false);
+    static TRAY_QUIT_PENDING: AtomicBool = AtomicBool::new(false);
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn current_exe_quoted_wide() -> Result<Vec<u16>, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
+        let mut wide: Vec<u16> = Vec::new();
+        wide.push(b'"' as u16);
+        wide.extend(exe.as_os_str().encode_wide());
+        wide.push(b'"' as u16);
+        wide.push(0);
+        if wide.len() <= 3 || wide.len() > MAX_AUTOSTART_WIDE_LEN {
+            return Err("程序路径长度超出系统开机自启动项允许范围".into());
+        }
+        Ok(wide)
+    }
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
     pub(super) fn take_tray_action() -> Option<TrayAction> {
-        tray_action_slot().lock().ok()?.take()
+        // Quit strictly takes precedence over Show so Show can never overwrite Quit (D05).
+        if TRAY_QUIT_PENDING.swap(false, Ordering::AcqRel) {
+            TRAY_SHOW_PENDING.store(false, Ordering::Release);
+            return Some(TrayAction::Quit);
+        }
+        if TRAY_SHOW_PENDING.swap(false, Ordering::AcqRel) {
+            return Some(TrayAction::Show);
+        }
+        None
     }
 
     fn make_nid(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -301,124 +359,171 @@ mod win_impl {
         }
     }
 
-    pub(super) fn sync_tray_icon(enabled: bool) {
+    pub(super) fn sync_tray_icon(enabled: bool) -> bool {
+        TRAY_DESIRED.store(enabled, Ordering::Release);
         let raw = MAIN_HWND.load(Ordering::Acquire);
-        if raw == 0 {
-            return;
+        if raw == 0 || !MAIN_SUBCLASSED.load(Ordering::Acquire) {
+            return false;
         }
         let hwnd = raw as HWND;
         let currently = TRAY_VISIBLE.load(Ordering::Acquire);
-        if enabled && !currently {
+        if enabled {
+            if currently {
+                return true;
+            }
             let nid = make_nid(hwnd);
             if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
                 TRAY_VISIBLE.store(true, Ordering::Release);
+                true
+            } else {
+                false
             }
-        } else if !enabled && currently {
-            let nid = make_nid(hwnd);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        } else {
+            if currently {
+                let nid = make_nid(hwnd);
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+                TRAY_VISIBLE.store(false, Ordering::Release);
             }
-            TRAY_VISIBLE.store(false, Ordering::Release);
+            false
         }
     }
 
     pub(super) fn remove_tray_icon() {
-        sync_tray_icon(false);
+        let _ = sync_tray_icon(false);
     }
 
-    pub(super) fn hide_main_window_to_tray() {
-        sync_tray_icon(true);
+    pub(super) fn hide_main_window_to_tray() -> bool {
+        // D05: Never hide main window unless subclass & tray icon are confirmed registered!
+        if !sync_tray_icon(true) {
+            return false;
+        }
         let raw = MAIN_HWND.load(Ordering::Acquire);
         if raw != 0 {
             unsafe {
                 let _ = ShowWindow(raw as HWND, SW_HIDE);
             }
+            true
+        } else {
+            false
         }
     }
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE_NAME: &str = "FolioLab";
 
+    fn wide_str_eq_ci(a: &[u16], b: &[u16]) -> bool {
+        let sa = String::from_utf16_lossy(a);
+        let sb = String::from_utf16_lossy(b);
+        sa.trim_end_matches('\0')
+            .eq_ignore_ascii_case(sb.trim_end_matches('\0'))
+    }
+
     pub(super) fn is_auto_start_enabled() -> bool {
+        let Ok(expected) = current_exe_quoted_wide() else {
+            return false;
+        };
         unsafe {
             let subkey = to_wide(RUN_SUBKEY);
             let value_name = to_wide(RUN_VALUE_NAME);
-            let mut hkey: HKEY = core::ptr::null_mut();
+            let mut raw_key: HKEY = core::ptr::null_mut();
             if RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 subkey.as_ptr(),
                 0,
                 KEY_QUERY_VALUE,
-                &mut hkey,
+                &mut raw_key,
             ) != 0
             {
                 return false;
             }
+            let _guard = RegKeyGuard(raw_key);
             let mut ty = 0u32;
             let mut size = 0u32;
-            let status = RegQueryValueExW(
-                hkey,
+            if RegQueryValueExW(
+                raw_key,
                 value_name.as_ptr(),
                 core::ptr::null_mut(),
                 &mut ty,
                 core::ptr::null_mut(),
                 &mut size,
-            );
-            let _ = RegCloseKey(hkey);
-            status == 0 && size > 2
+            ) != 0
+                || ty != REG_SZ
+                || size < 4
+                || size as usize > MAX_AUTOSTART_WIDE_LEN * 2
+            {
+                return false;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let mut read_size = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                raw_key,
+                value_name.as_ptr(),
+                core::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut read_size,
+            ) != 0
+                || ty != REG_SZ
+            {
+                return false;
+            }
+            let u16_len = (read_size as usize) / 2;
+            wide_str_eq_ci(&buf[..u16_len], &expected)
         }
     }
 
     pub(super) fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
+        let wide = if enabled {
+            Some(current_exe_quoted_wide()?)
+        } else {
+            None
+        };
         unsafe {
             let subkey = to_wide(RUN_SUBKEY);
             let value_name = to_wide(RUN_VALUE_NAME);
-            let mut hkey: HKEY = core::ptr::null_mut();
+            let mut raw_key: HKEY = core::ptr::null_mut();
             let status = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 subkey.as_ptr(),
                 0,
                 core::ptr::null(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
                 core::ptr::null(),
-                &mut hkey,
+                &mut raw_key,
                 core::ptr::null_mut(),
             );
             if status != 0 {
                 return Err(format!("无法访问开机自启动注册表项（错误码 {status}）"));
             }
-            let result = if enabled {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("无法获取程序路径：{e}"))?;
-                let cmd = format!("\"{}\"", exe.display());
-                let wide = to_wide(&cmd);
-                let byte_len = (wide.len() * core::mem::size_of::<u16>()) as u32;
+            let _guard = RegKeyGuard(raw_key);
+            if let Some(ref w) = wide {
+                let byte_len = (w.len() * core::mem::size_of::<u16>()) as u32;
                 let st = RegSetValueExW(
-                    hkey,
+                    raw_key,
                     value_name.as_ptr(),
                     0,
                     REG_SZ,
-                    wide.as_ptr() as *const u8,
+                    w.as_ptr() as *const u8,
                     byte_len,
                 );
-                if st == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("写入开机自启动项失败（错误码 {st}）"))
+                if st != 0 {
+                    return Err(format!("写入开机自启动项失败（错误码 {st}）"));
                 }
             } else {
-                let st = RegDeleteValueW(hkey, value_name.as_ptr());
-                // ERROR_FILE_NOT_FOUND (2) means already removed
-                if st == 0 || st == 2 {
-                    Ok(())
-                } else {
-                    Err(format!("取消开机自启动项失败（错误码 {st}）"))
+                let st = RegDeleteValueW(raw_key, value_name.as_ptr());
+                if st != 0 && st != 2 {
+                    return Err(format!("取消开机自启动项失败（错误码 {st}）"));
                 }
-            };
-            let _ = RegCloseKey(hkey);
-            result
+            }
         }
+        // Read-back verification (D09)
+        if is_auto_start_enabled() != enabled {
+            return Err("开机自启动注册表状态校验失败，请重试".into());
+        }
+        Ok(())
     }
 
     struct HookRegistry {
@@ -437,13 +542,27 @@ mod win_impl {
         })
     }
 
-    pub(super) fn hook_current_thread_windows() {
+    pub(super) fn hook_current_thread_windows(allow_bind_main: bool) {
+        if WM_TASKBAR_CREATED.load(Ordering::Relaxed) == 0 {
+            let msg_name = to_wide("TaskbarCreated");
+            let id = unsafe { RegisterWindowMessageW(msg_name.as_ptr()) };
+            if id != 0 {
+                let _ = WM_TASKBAR_CREATED.compare_exchange(
+                    0,
+                    id,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+        }
         {
             let Ok(mut reg) = hook_reg().lock() else {
                 return;
             };
             if let Some(last) = reg.last_scan {
-                if last.elapsed() < Duration::from_millis(180) {
+                if last.elapsed() < Duration::from_millis(180)
+                    && !(allow_bind_main && MAIN_HWND.load(Ordering::Acquire) == 0)
+                {
                     return;
                 }
             }
@@ -451,11 +570,15 @@ mod win_impl {
         }
         unsafe {
             let tid = GetCurrentThreadId();
-            EnumThreadWindows(tid, Some(enum_window_proc), 0);
+            EnumThreadWindows(
+                tid,
+                Some(enum_window_proc),
+                if allow_bind_main { 1 } else { 0 },
+            );
         }
     }
 
-    unsafe extern "system" fn enum_window_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
             return 1;
         }
@@ -471,6 +594,7 @@ mod win_impl {
             return 1;
         }
         let key = hwnd as isize;
+        let allow_bind_main = lparam != 0;
         let should_hook = {
             let Ok(mut reg) = hook_reg().lock() else {
                 return 1;
@@ -478,23 +602,6 @@ mod win_impl {
             reg.hooked.insert(key)
         };
         if should_hook {
-            if MAIN_HWND.load(Ordering::Acquire) == 0 {
-                let mut title_buf = [0u16; 128];
-                let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-                let title = if tlen > 0 {
-                    String::from_utf16_lossy(&title_buf[..tlen as usize])
-                } else {
-                    String::new()
-                };
-                if !title.contains("公开文库") && !title.contains("Public Library") && !title.contains("个人主页") {
-                    let _ = MAIN_HWND.compare_exchange(
-                        0,
-                        key,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-            }
             // 1. Native Windows 11 smooth rounded corners on every frameless viewport
             let pref: u32 = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -504,7 +611,31 @@ mod win_impl {
                 core::mem::size_of::<u32>() as u32,
             );
             // 2. WM_CHAR surrogate pair hook so Windows `Win + .` emojis never get dropped by winit
-            let _ = SetWindowSubclass(hwnd, Some(surrogate_subclass_proc), SUBCLASS_UID, 0);
+            let subclass_ok =
+                SetWindowSubclass(hwnd, Some(surrogate_subclass_proc), SUBCLASS_UID, 0) != 0;
+            // D05: Bind MAIN_HWND strictly from root viewport frame AND only when subclass succeeded!
+            if allow_bind_main && subclass_ok && MAIN_HWND.load(Ordering::Acquire) == 0 {
+                let mut title_buf = [0u16; 128];
+                let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+                let title = if tlen > 0 {
+                    String::from_utf16_lossy(&title_buf[..tlen as usize])
+                } else {
+                    String::new()
+                };
+                if title.contains("FolioLab") || title.contains("Local Paper Vault") {
+                    if !title.contains("公开文库")
+                        && !title.contains("Public Library")
+                        && !title.contains("个人主页")
+                    {
+                        if MAIN_HWND
+                            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            MAIN_SUBCLASSED.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
         }
         1
     }
@@ -518,16 +649,24 @@ mod win_impl {
         _ref_data: usize,
     ) -> LRESULT {
         let key = hwnd as isize;
-        if msg == WM_TRAYICON {
+        let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg && MAIN_HWND.load(Ordering::Acquire) == key {
+            // Explorer restarted: re-register tray icon if desired (D05)
+            TRAY_VISIBLE.store(false, Ordering::Release);
+            if TRAY_DESIRED.load(Ordering::Acquire) {
+                let _ = sync_tray_icon(true);
+            }
+        } else if msg == WM_TRAYICON
+            && MAIN_HWND.load(Ordering::Acquire) == key
+            && (wparam as u32) == TRAY_UID
+        {
             let ev = (lparam as usize & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
-                if let Ok(mut slot) = tray_action_slot().lock() {
-                    *slot = Some(TrayAction::Show);
-                }
+                TRAY_SHOW_PENDING.store(true, Ordering::Release);
                 return 0;
             } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 let hmenu = CreatePopupMenu();
@@ -555,13 +694,9 @@ mod win_impl {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = SetForegroundWindow(hwnd);
                         let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
-                        if let Ok(mut slot) = tray_action_slot().lock() {
-                            *slot = Some(TrayAction::Show);
-                        }
+                        TRAY_SHOW_PENDING.store(true, Ordering::Release);
                     } else if cmd == CMD_TRAY_QUIT {
-                        if let Ok(mut slot) = tray_action_slot().lock() {
-                            *slot = Some(TrayAction::Quit);
-                        }
+                        TRAY_QUIT_PENDING.store(true, Ordering::Release);
                         let _ = ShowWindow(hwnd, SW_SHOW);
                         let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
@@ -634,6 +769,7 @@ mod win_impl {
         } else if msg == WM_NCDESTROY {
             if MAIN_HWND.load(Ordering::Acquire) == key {
                 remove_tray_icon();
+                MAIN_SUBCLASSED.store(false, Ordering::Release);
                 MAIN_HWND.store(0, Ordering::Release);
             }
             let _ = RemoveWindowSubclass(hwnd, Some(surrogate_subclass_proc), uid_subclass);

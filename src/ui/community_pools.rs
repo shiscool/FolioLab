@@ -1706,7 +1706,7 @@ impl PaperApp {
                 .on_hover_text("添加图片或 GIF")
                 .clicked()
             {
-                c.start_file_pick(FilePickTarget::PoolCommentMedia);
+                c.start_file_pick(&uid, FilePickTarget::PoolCommentMedia);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1926,7 +1926,7 @@ impl PaperApp {
                             c.theme_vote_target_mode = if custom { "custom_image" } else { "emblem" }.into();
                             if custom {
                                 if compact_button(ui, p, "选择图片…").clicked() {
-                                    c.start_file_pick(FilePickTarget::UniversityThemeImage);
+                                    c.start_file_pick(uid, FilePickTarget::UniversityThemeImage);
                                 }
                                 if !c.theme_vote_image_draft.is_empty() {
                                     ui.add_space(6.0);
@@ -2013,16 +2013,20 @@ impl PaperApp {
                             ui.add_space(6.0);
                             row_centered(ui, 28.0, |ui| {
                                 if compact_button(ui, p, "选择背景图片…").clicked() {
-                                    c.start_file_pick(FilePickTarget::PoolBackgroundImage {
-                                        pool_id: pool.id.clone(),
-                                    });
+                                    c.start_file_pick(
+                                        uid,
+                                        FilePickTarget::PoolBackgroundImage {
+                                            pool_id: pool.id.clone(),
+                                        },
+                                    );
                                 }
                                 if !pool.bg_image_path.is_empty()
                                     && compact_button(ui, p, "恢复默认背景").clicked()
                                 {
-                                    c.set_pool_background(&pool.id, "", uid);
-                                    c.pool_bg_image_draft.clear();
-                                    c.pool_bg_modal_pool_id = None;
+                                    if c.set_pool_background(&pool.id, "", uid) {
+                                        c.pool_bg_image_draft.clear();
+                                        c.pool_bg_modal_pool_id = None;
+                                    }
                                 }
                             });
                             if !c.pool_bg_image_draft.is_empty() {
@@ -2060,8 +2064,9 @@ impl PaperApp {
                                         {
                                             match c.crop_pool_bg_draft() {
                                                 Ok(cropped) => {
-                                                    c.set_pool_background(&pool.id, &cropped, uid);
-                                                    c.pool_bg_modal_pool_id = None;
+                                                    if c.set_pool_background(&pool.id, &cropped, uid) {
+                                                        c.pool_bg_modal_pool_id = None;
+                                                    }
                                                 }
                                                 Err(e) => c.set_feedback(false, e),
                                             }

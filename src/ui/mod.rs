@@ -209,14 +209,24 @@ impl PaperApp {
                 self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
             }
             if self.minimize_to_tray && !self.force_quit_requested {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                crate::win_hooks::hide_main_window_to_tray();
+                // D05: Only hide & cancel close when tray recovery is confirmed registered!
+                if crate::win_hooks::hide_main_window_to_tray() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                } else {
+                    self.set_notice(
+                        NoticeKind::Error,
+                        "系统托盘图标注册失败，为避免窗口无法找回已取消隐藏。",
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
             } else {
                 crate::win_hooks::remove_tray_icon();
             }
         }
-        crate::win_hooks::sync_window_and_flush_emojis(ctx);
-        crate::win_hooks::sync_tray_icon(self.minimize_to_tray);
+        crate::win_hooks::sync_main_window_and_flush_emojis(ctx);
+        if !self.force_quit_requested {
+            let _ = crate::win_hooks::sync_tray_icon(self.minimize_to_tray);
+        }
         if let Some(rx) = &self.wallpaper_pick_rx {
             match rx.try_recv() {
                 Ok(Some(path)) => {
