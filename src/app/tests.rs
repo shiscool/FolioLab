@@ -107,7 +107,7 @@ fn collection_views_render_short_names_and_group_only_parent_papers() {
         "Optics",
         "Lasers",
         "Imaging",
-        "Direct",
+        "Pulses",
         "Nested study",
         "Parent study",
     ] {
@@ -117,10 +117,10 @@ fn collection_views_render_short_names_and_group_only_parent_papers() {
             "{grouped:?}"
         );
     }
-    assert_eq!(grouped.iter().filter(|s| *s == "Shared study").count(), 3);
+    assert_eq!(grouped.iter().filter(|s| *s == "Shared study").count(), 4);
     assert!(!grouped
         .iter()
-        .any(|s| s.contains("Optics /") || s == "Pulses"));
+        .any(|s| s.contains("Optics /") || s == "Direct"));
 
     let click_header = |app: &mut PaperApp| {
         let pos = header_pos.get().unwrap();
@@ -1557,4 +1557,38 @@ fn background_update_shows_sidebar_badge_instead_of_popup() {
         app.show_update_modal,
         "Clicking the sidebar update badge should open the update modal"
     );
+}
+
+#[test]
+fn f2_uses_last_selection_and_backspace_stops_at_root() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    app.db.execute_batch("INSERT INTO collections(id,name,parent_id) VALUES(1,'Root',NULL),(2,'Child',1);
+        INSERT INTO papers(id,title) VALUES(1,'Work');").unwrap();
+    app.reload().unwrap();
+    app.selected = Some(app.papers[0].clone());
+    app.selected_collection = Some(2);
+    app.f2_focus_collection = true;
+    let ctx = egui::Context::default();
+    let press = |app: &mut PaperApp, key| {
+        let event = |pressed| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE
+        };
+        let _ = ctx.run(egui::RawInput { events: vec![event(true), event(false)], ..Default::default() },
+            |ctx| app.paper_shortcuts(ctx));
+    };
+    press(&mut app, egui::Key::F2);
+    assert_eq!(app.rename_collection_id, Some(2));
+    assert_eq!(app.rename_paper_id, None);
+    app.rename_collection_id = None;
+    press(&mut app, egui::Key::Backspace);
+    assert_eq!(app.selected_collection, Some(1));
+    press(&mut app, egui::Key::Backspace);
+    assert_eq!(app.selected_collection, Some(1));
+    app.f2_focus_collection = false;
+    press(&mut app, egui::Key::F2);
+    assert_eq!(app.rename_paper_id, Some(1));
+    assert!(app.rename_paper(999, "Missing").is_err());
+    app.rename_paper(1, "Renamed").unwrap();
+    assert_eq!(app.db.query_row("SELECT title FROM papers WHERE id=1", [], |r|r.get::<_,String>(0)).unwrap(), "Renamed");
 }

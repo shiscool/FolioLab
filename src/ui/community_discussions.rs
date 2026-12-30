@@ -26,7 +26,7 @@ impl PaperApp {
         &mut self,
         ctx: &egui::Context,
         p: &ThemePalette,
-        dark: bool,
+        _dark: bool,
         is_zh: bool,
     ) {
         // Keep a dialog opened here in this viewport. The main window also renders lan.dialog.
@@ -174,23 +174,9 @@ impl PaperApp {
                     });
             }
         } else {
-            let center_wp = self
-                .wallpaper
-                .is_active_on(crate::wallpaper::WallpaperRegion::Center);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(24))
                 .show(ctx, |ui| {
-                    let rect = ui.max_rect().expand(24.0);
-                    if center_wp {
-                        self.wallpaper.paint_on_region(
-                            ctx,
-                            ui.painter(),
-                            rect,
-                            crate::wallpaper::WallpaperRegion::Center,
-                            p,
-                            dark,
-                        );
-                    }
                     ui.add_space(40.);
                     ui.weak("从左侧选择一个讨论组，或点击右上角「+ 创建讨论组」开始讨论论文");
                 });
@@ -426,7 +412,7 @@ impl PaperApp {
         let key = ui.id().with("paper_source");
         let mut source = ui.data(|d| d.get_temp::<usize>(key).unwrap_or_default());
         row_centered(ui, 28., |ui| {
-            for (idx, label) in ["本组论文", "我的文库", "当前文库池"].iter().enumerate()
+            for (idx, label) in ["本组论文", "我的文库", "当前文库"].iter().enumerate()
             {
                 ui.selectable_value(&mut source, idx, *label);
             }

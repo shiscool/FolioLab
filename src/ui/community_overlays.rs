@@ -112,7 +112,7 @@ impl PaperApp {
         let width = (ctx.screen_rect().width() - 66.).clamp(220., 544.);
         let can_write = post.is_some() || pool.as_ref().is_some_and(|p| self.community.can_access_pool(p));
         let title = match preview.target {
-            PreviewTarget::Pool(_) => "文库池速览",
+            PreviewTarget::Pool(_) => "文库速览",
             PreviewTarget::Post(_) => "博客速览",
         };
         let mut jump = false;
@@ -130,7 +130,7 @@ impl PaperApp {
                         ui.label([pool.university.as_str(), &pool.discipline, &pool.tags]
                             .into_iter().filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · "));
                         if !can_write {
-                            ui.weak("该文库池仅限已认证同校师生查看");
+                            ui.weak("该文库仅限已认证同校师生查看");
                             return;
                         }
                         if !pool.description.is_empty() {

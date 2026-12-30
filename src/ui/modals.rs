@@ -84,11 +84,11 @@ fn segmented_pill(
     changed
 }
 
-fn segmented_pill_3<T: Copy + PartialEq>(
+fn segmented_pill_2<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     current: T,
-    options: [(T, &str); 3],
+    options: [(T, &str); 2],
 ) -> Option<T> {
     let mut changed = None;
     egui::Frame::NONE
@@ -970,89 +970,6 @@ impl PaperApp {
                     });
                 });
         }
-        if let Some(paper_id) = self.rename_paper_id {
-            let enter = !crate::win_hooks::is_ime_composing()
-                && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-            let escape = esc
-                || (!crate::win_hooks::is_ime_composing()
-                    && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
-            if escape {
-                self.rename_paper_id = None;
-                self.rename_paper_title.clear();
-                self.rename_paper_focus_pending = false;
-            } else {
-                let mut open = true;
-                let mut submit = enter;
-                let mut cancel = false;
-                crate::theme::modal_window(
-                    ctx,
-                    &p,
-                    egui::RichText::new(if is_zh { "重命名文献" } else { "Rename Paper" })
-                        .size(15.0)
-                        .strong()
-                        .color(p.ink),
-                )
-                    .open(&mut open)
-                    .show(ctx, |ui| {
-                        ui.set_min_width(440.0);
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(if is_zh {
-                                "请输入新的文献标题（Enter 保存，Esc 取消）："
-                            } else {
-                                "Enter new paper title (Enter to save, Esc to cancel):"
-                            })
-                            .size(TEXT_SM)
-                            .color(p.muted),
-                        );
-                        ui.add_space(6.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_paper_title)
-                                .desired_width(420.0),
-                        );
-                        if self.rename_paper_focus_pending {
-                            resp.request_focus();
-                            self.rename_paper_focus_pending = false;
-                        }
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            cancel = true;
-                        }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, &p, if is_zh { "保存" } else { "Save" }).clicked()
-                            {
-                                submit = true;
-                            }
-                            if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
-                                cancel = true;
-                            }
-                        });
-                    });
-                if cancel || !open {
-                    self.rename_paper_id = None;
-                    self.rename_paper_title.clear();
-                    self.rename_paper_focus_pending = false;
-                } else if submit {
-                    let title = self.rename_paper_title.clone();
-                    match self.rename_paper(paper_id, &title) {
-                        Ok(()) => self.set_notice(
-                            NoticeKind::Success,
-                            if is_zh {
-                                "已重命名文献。"
-                            } else {
-                                "Paper renamed."
-                            },
-                        ),
-                        Err(err) => self.set_notice(NoticeKind::Error, err),
-                    }
-                }
-            }
-        }
         if self.show_batch_enrich_modal {
             if esc {
                 self.show_batch_enrich_modal = false;
@@ -1858,19 +1775,19 @@ impl PaperApp {
                     let regions = [
                         (
                             crate::wallpaper::WallpaperRegion::Top,
-                            if is_zh { "顶部栏" } else { "Top bar" },
+                            if is_zh { "顶部" } else { "Top" },
                         ),
                         (
                             crate::wallpaper::WallpaperRegion::Left,
-                            if is_zh { "左侧栏" } else { "Left sidebar" },
-                        ),
-                        (
-                            crate::wallpaper::WallpaperRegion::Center,
-                            if is_zh { "中间区域" } else { "Center area" },
+                            if is_zh { "左侧" } else { "Left" },
                         ),
                         (
                             crate::wallpaper::WallpaperRegion::Right,
-                            if is_zh { "右侧栏" } else { "Right panel" },
+                            if is_zh { "右侧" } else { "Right" },
+                        ),
+                        (
+                            crate::wallpaper::WallpaperRegion::Center,
+                            if is_zh { "中间" } else { "Center" },
                         ),
                     ];
                     for (region, label) in regions {
@@ -1883,9 +1800,9 @@ impl PaperApp {
                             crate::wallpaper::WallpaperRegion::Right => self.wallpaper.apply_right,
                         };
                         crate::theme::row_centered(ui, 28.0, |ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.spacing_mut().item_spacing.x = 12.0;
                             ui.allocate_ui_with_layout(
-                                egui::vec2(72.0, 22.0),
+                                egui::vec2(44.0, 22.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(
@@ -1912,29 +1829,33 @@ impl PaperApp {
                                 }
                                 changed = true;
                             }
-                            if enabled {
-                                let mut tr_pct = self.wallpaper.transparency_for(region);
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 62.0).clamp(80.0, 210.0);
-                                if ui
-                                    .add(egui::Slider::new(&mut tr_pct, 0..=100).suffix("%"))
-                                    .on_hover_text(if is_zh {
-                                        "0% 完全显示壁纸，100% 完全隐藏"
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if enabled {
+                                        let mut tr_pct = self.wallpaper.transparency_for(region);
+                                        ui.spacing_mut().slider_width = 180.0;
+                                        if ui
+                                            .add(egui::Slider::new(&mut tr_pct, 0..=100).suffix("%"))
+                                            .on_hover_text(if is_zh {
+                                                "0% 完全显示壁纸，100% 完全隐藏"
+                                            } else {
+                                                "0% fully visible, 100% hidden"
+                                            })
+                                            .changed()
+                                        {
+                                            self.wallpaper.set_transparency_for(region, tr_pct);
+                                            changed = true;
+                                        }
                                     } else {
-                                        "0% fully visible, 100% hidden"
-                                    })
-                                    .changed()
-                                {
-                                    self.wallpaper.set_transparency_for(region, tr_pct);
-                                    changed = true;
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(if is_zh { "已关闭" } else { "Off" })
-                                        .size(TEXT_XS)
-                                        .color(p.muted_soft),
-                                );
-                            }
+                                        ui.label(
+                                            egui::RichText::new(if is_zh { "已关闭" } else { "Off" })
+                                                .size(TEXT_XS)
+                                                .color(p.muted_soft),
+                                        );
+                                    }
+                                },
+                            );
                         });
                         ui.add_space(2.0);
                     }
@@ -2053,9 +1974,9 @@ impl PaperApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(if is_zh {
-                                    "设置全文翻译时原文与译文的排列方式：左右分屏、上下分屏或仅在右侧翻译栏显示"
+                                    "设置全文翻译时原文与译文的排列方式：左右分屏或上下分屏"
                                 } else {
-                                    "Choose side-by-side, top-bottom, or sidebar-only layout for full-page translation"
+                                    "Choose side-by-side or top-bottom layout for full-page translation"
                                 })
                                 .size(TEXT_XS)
                                 .color(p.muted),
@@ -2064,10 +1985,16 @@ impl PaperApp {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(next) = segmented_pill_3(
+                        let cur_split = match self.reader_prefs.translate_split {
+                            crate::reader::TranslateSplitLayout::TopBottom => {
+                                crate::reader::TranslateSplitLayout::TopBottom
+                            }
+                            _ => crate::reader::TranslateSplitLayout::SideBySide,
+                        };
+                        if let Some(next) = segmented_pill_2(
                             ui,
                             p,
-                            self.reader_prefs.translate_split,
+                            cur_split,
                             [
                                 (
                                     crate::reader::TranslateSplitLayout::SideBySide,
@@ -2076,10 +2003,6 @@ impl PaperApp {
                                 (
                                     crate::reader::TranslateSplitLayout::TopBottom,
                                     if is_zh { "上下分屏" } else { "Top / Bottom" },
-                                ),
-                                (
-                                    crate::reader::TranslateSplitLayout::SidebarOnly,
-                                    if is_zh { "仅右侧栏" } else { "Sidebar" },
                                 ),
                             ],
                         ) {
@@ -2286,10 +2209,19 @@ impl PaperApp {
 
         // Card 1: Cloud Account (账号用户名 / 登录 / 注册 / 同步)
         if !self.cloud_auth_draft.initialized {
-            self.cloud_auth_draft.server_addr = self.cloud_server_addr.clone();
+            self.cloud_auth_draft.server_addr = if self.cloud_server_addr.trim().is_empty() {
+                "47.100.225.6:19876".to_owned()
+            } else {
+                self.cloud_server_addr.clone()
+            };
+            self.cloud_auth_draft.editing_server_addr = false;
+            self.cloud_auth_draft.show_server_addr = false;
             self.cloud_auth_draft.username = self.cloud_username.clone();
             self.cloud_auth_draft.display_name = self.identity.user_name.clone();
             self.cloud_auth_draft.initialized = true;
+        }
+        if self.cloud_auth_draft.server_addr.trim().is_empty() && !self.cloud_auth_draft.editing_server_addr {
+            self.cloud_auth_draft.server_addr = "47.100.225.6:19876".to_owned();
         }
         egui::Frame::NONE
             .fill(p.surface_input)
@@ -2384,41 +2316,48 @@ impl PaperApp {
                     });
                     ui.add_space(8.0);
                     let mode_reg = self.cloud_auth_draft.mode_register;
-                    if !self.cloud_auth_draft.server_addr.trim().is_empty()
-                        && !self.cloud_auth_draft.editing_server_addr
-                    {
-                        ui.horizontal(|ui| {
+                    if !self.cloud_auth_draft.editing_server_addr {
+                        crate::theme::row_centered(ui, 26.0, |ui| {
+                            let is_default = self.cloud_auth_draft.server_addr.trim()
+                                == "47.100.225.6:19876"
+                                || self.cloud_auth_draft.server_addr.trim().is_empty();
                             ui.label(
-                                egui::RichText::new("云服务器：已配置（地址已隐藏）")
-                                    .size(TEXT_SM)
-                                    .color(p.muted),
+                                egui::RichText::new(if is_default {
+                                    "服务器：官方默认服务器（已隐藏）"
+                                } else {
+                                    "服务器：自定义服务器（已配置）"
+                                })
+                                .size(TEXT_SM)
+                                .color(p.muted),
                             );
-                            if compact_button(ui, p, "修改地址").clicked() {
-                                self.cloud_auth_draft.editing_server_addr = true;
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if compact_button(ui, p, "使用其他服务器").clicked() {
+                                    self.cloud_auth_draft.editing_server_addr = true;
+                                    self.cloud_auth_draft.show_server_addr = true;
+                                }
+                            });
                         });
                     } else {
-                        ui.horizontal(|ui| {
-                            ui.label("云服务器地址（IP:端口，默认 19876）");
-                            if compact_button(
-                                ui,
-                                p,
-                                if self.cloud_auth_draft.show_server_addr {
-                                    "隐藏"
-                                } else {
-                                    "显示"
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.cloud_auth_draft.show_server_addr =
-                                    !self.cloud_auth_draft.show_server_addr;
-                            }
+                        crate::theme::row_centered(ui, 26.0, |ui| {
+                            ui.label("自定义服务器地址（IP:端口）");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if compact_button(ui, p, "收起").clicked() {
+                                    if self.cloud_auth_draft.server_addr.trim().is_empty() {
+                                        self.cloud_auth_draft.server_addr =
+                                            "47.100.225.6:19876".to_owned();
+                                    }
+                                    self.cloud_auth_draft.editing_server_addr = false;
+                                }
+                                if compact_button(ui, p, "恢复默认").clicked() {
+                                    self.cloud_auth_draft.server_addr =
+                                        "47.100.225.6:19876".to_owned();
+                                    self.cloud_auth_draft.editing_server_addr = false;
+                                    self.cloud_auth_draft.show_server_addr = false;
+                                }
+                            });
                         });
                         ui.add(
                             egui::TextEdit::singleline(&mut self.cloud_auth_draft.server_addr)
-                                .password(!self.cloud_auth_draft.show_server_addr)
-                                .hint_text("例如 123.45.67.89:19876")
                                 .desired_width(f32::INFINITY),
                         );
                     }

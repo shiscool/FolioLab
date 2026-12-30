@@ -646,7 +646,7 @@ impl PaperApp {
 
                             ui.add_space(14.0);
                             ui.label(
-                                egui::RichText::new("公开文库池")
+                                egui::RichText::new("公开文库")
                                     .size(TEXT_MD)
                                     .strong()
                                     .color(p.ink),
@@ -716,7 +716,7 @@ impl PaperApp {
             .cloned()
             .collect();
         if pools.is_empty() {
-            ui.weak("暂无公开文库池");
+            ui.weak("暂无公开文库");
             return;
         }
         let gap = 8.;
@@ -1179,7 +1179,7 @@ impl PaperApp {
             .cloned()
             .collect();
         if items.is_empty() {
-            ui.weak("暂无收藏内容（右键论文、文库池或点击博客星标即可收藏）");
+            ui.weak("暂无收藏内容（右键论文、文库或点击博客星标即可收藏）");
             return;
         }
         for item in items {
@@ -1315,7 +1315,7 @@ impl PaperApp {
                                 crate::theme::row_centered(ui, 22.0, |ui| {
                                     crate::theme::status_pill(
                                         ui,
-                                        if entry.kind == "blog" { "博客" } else { "文库池" },
+                                        if entry.kind == "blog" { "博客" } else { "文库" },
                                         p.primary,
                                         p.primary_tint,
                                         p.primary,

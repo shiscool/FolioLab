@@ -578,7 +578,7 @@ impl PaperApp {
                                         } else { None };
                                         if let Some(uni) = vote_uni {
                                             if compact_button(ui, p, "就地投票")
-                                                .on_hover_text("单击弹窗投票 · Ctrl+左键跳转文库池").clicked()
+                                                .on_hover_text("单击弹窗投票 · Ctrl+左键跳转文库").clicked()
                                             {
                                                 if ctrl {
                                                     if let Some(pool_id) = &item.ref_pool_id {
@@ -606,7 +606,7 @@ impl PaperApp {
                                                     false, &item.content, Some(item.from_user_name.clone()));
                                             }
                                         } else if let Some(pool_id) = &item.ref_pool_id {
-                                            if compact_button(ui, p, "查看文库池")
+                                            if compact_button(ui, p, "查看文库")
                                                 .on_hover_text("单击弹窗速览 · Ctrl+左键跳转").clicked()
                                             {
                                                 self.open_community_target(ctx, PreviewTarget::Pool(pool_id.clone()),

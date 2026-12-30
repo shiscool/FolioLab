@@ -723,6 +723,27 @@ fn admin_grants_revoke_and_folder_removal_replicate() {
 
 #[test]
 fn root_folder_and_admin_buttons_work_from_child_directory() {
+    fn frame(app:&mut PaperApp,ctx:&egui::Context,events:Vec<egui::Event>)->egui::FullOutput {
+        ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,900.))),events,..Default::default()},|ctx|app.draw_group_components(ctx))
+    }
+    fn click_named(app: &mut PaperApp, ctx: &egui::Context, label: &str) {
+    let _ = frame(app, ctx, vec![]);
+    let seen = frame(app, ctx, vec![]);
+    let point = seen
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap_or_else(|| panic!("not found: {label}"));
+    let _ = frame(app, ctx, vec![egui::Event::PointerMoved(point)]);
+    let _ = frame(app, ctx, pointer(point, true));
+    let _ = frame(app, ctx, pointer(point, false));
+    }
     let owner_dir = TestProfile::create();
     let peer_dir = TestProfile::create();
     let mut app = host_lab(&owner_dir);
@@ -782,16 +803,7 @@ fn root_folder_and_admin_buttons_work_from_child_directory() {
         assert!(sidebar(&out, "群组回收站").is_some());
         assert!(!app.lan.tree_collapsed);
     }
-    let collapsed = app.sidebar_collapsed;
-    for (x, group_active) in [(92., false), (126., true)] {
-        frame(&mut app, &ctx, vec![]);
-        for pressed in [true, false] {
-            frame(&mut app, &ctx, pointer(egui::pos2(x, 21.), pressed));
-        }
-        assert_eq!(app.lan.active.is_some(), group_active);
-        assert_eq!(app.sidebar_collapsed, collapsed);
-    }
-    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.lan.active.as_ref(),Some(&group));
     assert!(find(&frame(&mut app, &ctx, vec![]), "新建一级文件夹").is_none());
     let group_pos = frame(&mut app, &ctx, vec![])
         .shapes

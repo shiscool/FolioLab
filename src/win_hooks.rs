@@ -107,7 +107,10 @@ pub(crate) fn sync_window_and_flush_emojis(ctx: &egui::Context) {
         (emojis, suppress, std::mem::take(&mut st.paste_requested))
     };
     if paste_requested {
-        ctx.data_mut(|data| data.insert_temp(paste_request_id(ctx), ctx.cumulative_pass_nr()));
+        // egui data closures hold the context lock. Resolve all context keys first.
+        let id = paste_request_id(ctx);
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| data.insert_temp(id, pass));
     }
     ctx.input_mut(|i| {
         sanitize_ime_enter_events(&mut i.events, ime_suppress);
@@ -122,11 +125,13 @@ fn paste_request_id(ctx: &egui::Context) -> egui::Id {
 }
 
 pub(crate) fn image_paste_requested(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<u64>(paste_request_id(ctx))) == Some(ctx.cumulative_pass_nr())
+    let id = paste_request_id(ctx);
+    ctx.data(|data| data.get_temp::<u64>(id)) == Some(ctx.cumulative_pass_nr())
 }
 
 pub(crate) fn consume_image_paste(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<u64>(paste_request_id(ctx)));
+    let id = paste_request_id(ctx);
+    ctx.data_mut(|data| data.remove::<u64>(id));
     ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Paste(_))));
 }
 
@@ -165,8 +170,9 @@ mod win_impl {
         DefSubclassProc, DragQueryFileW, RemoveWindowSubclass, SetWindowSubclass, HDROP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CHAR, WM_IME_COMPOSITION,
-        WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT,
+        EnumThreadWindows, GetClassNameW, IsWindowVisible, PostMessageW, WM_CHAR,
+        WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+        WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT,
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -213,6 +219,17 @@ mod win_impl {
 
     unsafe extern "system" fn enum_window_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        // Only hook winit top-level viewports ("Window Class"); never subclass OS IME windows,
+        // COM file dialogs (#32770), or tooltips, which can deadlock Windows message pumps.
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if cls_len <= 0 {
+            return 1;
+        }
+        let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+        if cls_name != "Window Class" {
             return 1;
         }
         let key = hwnd as isize;
@@ -525,4 +542,22 @@ mod tests {
         assert_eq!(post_ime.len(), 1);
         assert!(matches!(&post_ime[0], egui::Event::Text(s) if s == "abc"));
     }
+}
+
+#[test]
+fn native_paste_finishes_without_relocking_context() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let id = paste_request_id(ctx);
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|data| data.insert_temp(id, pass));
+            assert!(image_paste_requested(ctx));
+            consume_image_paste(ctx);
+            assert!(!image_paste_requested(ctx));
+        });
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).expect("paste handler stalled");
 }

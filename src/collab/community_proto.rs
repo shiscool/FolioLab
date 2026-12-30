@@ -188,12 +188,16 @@ pub(crate) struct EduVerifyRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct EndorseCreateRequest {
+    #[serde(default)]
+    pub university: String,
     pub lab_name: String,
     pub max_uses: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct EndorseRedeemRequest {
+    #[serde(default)]
+    pub university: String,
     pub code: String,
 }
 

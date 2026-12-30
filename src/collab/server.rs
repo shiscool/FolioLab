@@ -378,10 +378,11 @@ fn broadcast_presence(state: &HubState, inner: &HubInner) {
             .cmp(&b.user_name)
             .then(a.user_id.cmp(&b.user_id))
     });
+    let total=inner.store.db.query_row("SELECT COUNT(*) FROM hub_members",[],|row|row.get::<_,usize>(0)).unwrap_or_default().max(members.len());
     let admins = inner.store.admins().ok();
     let _ = state
         .tx
-        .send(Arc::new(WsMessage::Presence { members, admins }));
+        .send(Arc::new(WsMessage::Presence { members, admins, total }));
 }
 
 fn submit(state: &HubState, member: &OnlineMember, msg: WsMessage) -> Option<WsMessage> {
