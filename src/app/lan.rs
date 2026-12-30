@@ -63,9 +63,9 @@ pub(in crate::app) enum Download {
 }
 
 pub(super) enum Outcome {
-    Authenticated(AuthResponse, String, bool),
+    Authenticated(AuthResponse, String, bool, u64),
     LoggedOut,
-    AccountDeleted,
+    AccountDeleted(u64),
     Dissolved(String),
     Hosted(GroupInfo, RunningHub, bool),
     CloudCreated(GroupInfo, String),
@@ -112,6 +112,8 @@ pub(super) struct Lan {
     pub status: HashMap<String, String>,
     pub connections: HashMap<String, CollabConnection>,
     hubs: HashMap<String, RunningHub>,
+    pub auth_epoch: u64,
+    pub group_pick_rx: Option<Receiver<(String, Option<String>, u64, Vec<PathBuf>)>>,
 }
 
 impl Lan {
@@ -349,7 +351,7 @@ impl PaperApp {
         if username.chars().count() < 3 || username.chars().count() > 32 {
             return Err("用户名长度需为 3–32 位。".into());
         }
-        if password.len() < 6 {
+        if password.chars().count() < 6 {
             return Err("密码至少需要 6 位。".into());
         }
         if password != confirm_password {
@@ -382,12 +384,13 @@ impl PaperApp {
             claim_proofs,
         };
         self.lan.auth_feedback = None;
+        let epoch = self.lan.auth_epoch;
         self.lan.spawn(
             "auth".into(),
             "正在注册云端账号…".into(),
             move |_| {
                 let (addr, resp) = client::auth_register(&saved_server, &req)?;
-                Ok(Outcome::Authenticated(resp, addr, false))
+                Ok(Outcome::Authenticated(resp, addr, false, epoch))
             },
         );
         Ok(())
@@ -410,12 +413,13 @@ impl PaperApp {
             password: password.to_owned(),
         };
         self.lan.auth_feedback = None;
+        let epoch = self.lan.auth_epoch;
         self.lan.spawn(
             "auth".into(),
             "正在登录云端账号…".into(),
             move |_| {
                 let (addr, resp) = client::auth_login(&saved_server, &req)?;
-                Ok(Outcome::Authenticated(resp, addr, false))
+                Ok(Outcome::Authenticated(resp, addr, false, epoch))
             },
         );
         Ok(())
@@ -430,12 +434,13 @@ impl PaperApp {
         if !silent {
             self.lan.auth_feedback = None;
         }
+        let epoch = self.lan.auth_epoch;
         self.lan.spawn(
             "auth_sync".into(),
             "正在同步云端账号群组…".into(),
             move |_| {
                 let (addr, resp) = client::auth_groups(&server_addr, &token)?;
-                Ok(Outcome::Authenticated(resp, addr, silent))
+                Ok(Outcome::Authenticated(resp, addr, silent, epoch))
             },
         );
     }
@@ -443,6 +448,9 @@ impl PaperApp {
     pub(super) fn cloud_logout(&mut self) {
         let server_addr = self.cloud_server_addr.clone();
         let token = self.cloud_auth_token.clone();
+        self.lan.auth_epoch = self.lan.auth_epoch.wrapping_add(1);
+        self.lan.jobs.remove("auth");
+        self.lan.jobs.remove("auth_sync");
         self.cloud_auth_token.clear();
         self.cloud_username.clear();
         self.confirm_delete_account = false;
@@ -475,12 +483,13 @@ impl PaperApp {
             password: password.to_owned(),
         };
         self.lan.auth_feedback = None;
+        let epoch = self.lan.auth_epoch;
         self.lan.spawn(
             "auth_delete".into(),
             "正在注销云端账号…".into(),
             move |_| {
                 client::auth_delete_account(&server_addr, &token, &req)?;
-                Ok(Outcome::AccountDeleted)
+                Ok(Outcome::AccountDeleted(epoch))
             },
         );
         Ok(())
@@ -983,13 +992,32 @@ impl PaperApp {
 
     fn finish_lan_job(&mut self, result: Outcome) -> Result<(), String> {
         match result {
-            Outcome::Authenticated(resp, server_addr, silent) => {
+            Outcome::Authenticated(resp, server_addr, silent, epoch) => {
+                if epoch != self.lan.auth_epoch {
+                    return Ok(());
+                }
                 self.apply_authenticated(resp, server_addr, silent)?;
             }
             Outcome::LoggedOut => {}
-            Outcome::AccountDeleted => {
+            Outcome::AccountDeleted(epoch) => {
+                if epoch != self.lan.auth_epoch {
+                    return Ok(());
+                }
+                self.lan.auth_epoch = self.lan.auth_epoch.wrapping_add(1);
+                self.lan.jobs.remove("auth");
+                self.lan.jobs.remove("auth_sync");
+                self.lan.group_pick_rx = None;
                 let old_uid = self.identity.user_id.clone();
                 let new_uid = Uuid::new_v4().to_string();
+                let cloud_group_ids: Vec<String> = self
+                    .groups
+                    .iter()
+                    .filter(|g| g.host_addr.contains("/g/") || g.role == "cloud_host")
+                    .map(|g| g.id.clone())
+                    .collect();
+                for gid in cloud_group_ids {
+                    let _ = self.remove_local_group(&gid);
+                }
                 self.cloud_auth_token.clear();
                 self.cloud_username.clear();
                 self.confirm_delete_account = false;
@@ -998,9 +1026,16 @@ impl PaperApp {
                 self.cloud_auth_draft.password.clear();
                 self.cloud_auth_draft.confirm_password.clear();
                 self.identity.user_id = new_uid.clone();
+                self.identity.user_name = "本地用户".to_owned();
+                self.identity_draft = None;
+                self.clear_avatar();
                 let _ = self.db.execute(
                     "INSERT OR REPLACE INTO app_prefs(key,value) VALUES('user_id',?1)",
                     [&new_uid],
+                );
+                let _ = self.db.execute(
+                    "INSERT OR REPLACE INTO app_prefs(key,value) VALUES('user_name',?1)",
+                    [&self.identity.user_name],
                 );
                 if let Some(db) = &self.community.db {
                     let _ = db.execute(
@@ -1008,10 +1043,9 @@ impl PaperApp {
                         [&old_uid],
                     );
                 }
-                self.community.profile_drafts_loaded_for = None;
-                self.community.reload_local(&new_uid);
+                self.community.reset_for_account_switch(&new_uid);
                 self.save_prefs();
-                self.lan.auth_feedback = Some(Ok("账号已永久注销。".into()));
+                self.lan.auth_feedback = Some(Ok("账号已永久注销，云端群组凭据与本地认证已清理。".into()));
                 self.set_notice(NoticeKind::Success, "云端账号已永久注销。");
             }
             Outcome::Dissolved(group_id) => {
@@ -1107,6 +1141,26 @@ impl PaperApp {
             }
         }
         self.lan.launch_queued();
+        if let Some(rx) = &self.lan.group_pick_rx {
+            match rx.try_recv() {
+                Ok((group_id, folder_id, epoch, files)) => {
+                    self.lan.group_pick_rx = None;
+                    if epoch == self.lan.auth_epoch
+                        && !files.is_empty()
+                        && self.lan.active.as_deref() == Some(group_id.as_str())
+                        && self.lan.online.contains(&group_id)
+                    {
+                        self.upload_files(&group_id, folder_id, files);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.lan.group_pick_rx = None;
+                }
+            }
+        }
         let incoming: Vec<_> = self
             .lan
             .connections

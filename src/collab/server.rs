@@ -106,6 +106,18 @@ impl HubState {
         })
     }
 
+    pub(super) fn revoke_user(&self, user_id: &str) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let was_owner = inner.store.revoke_member(user_id).unwrap_or(false);
+        let removed_online = inner.members.remove(user_id).is_some();
+        if removed_online {
+            broadcast_presence(self, &inner);
+        }
+        was_owner
+    }
+
     pub fn files(&self, headers: &HeaderMap) -> Option<PathBuf> {
         let token = headers.get("x-group-token")?.to_str().ok()?;
         let inner = self.inner.lock().ok()?;

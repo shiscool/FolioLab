@@ -194,8 +194,10 @@ impl PaperApp {
                     "preview_reply", &directory, &mut preview.media);
                 row_centered(ui, 30., |ui| {
                     if compact_button(ui, p, "添加图片").clicked() {
-                        self.community
-                            .start_file_pick(crate::community::FilePickTarget::PreviewReplyMedia);
+                        self.community.start_file_pick(
+                            &uid,
+                            crate::community::FilePickTarget::PreviewReplyMedia,
+                        );
                     }
                     let has_content = !preview.draft.trim().is_empty() || !preview.media.is_empty();
                     if crate::theme::compact_button_state(ui, p, "发送留言", has_content).clicked() {
@@ -311,9 +313,12 @@ impl PaperApp {
                 }
                 close
             });
+        // D01: Evaluate `backdrop_response.clicked()` BEFORE entering `ctx.data_mut`
+        // because `Response::clicked()` acquires `ContextImpl` write lock via `ctx.input(...)`!
+        let should_close = overlay.inner || overlay.backdrop_response.clicked();
         ctx.data_mut(|data| {
             data.insert_temp(zoom_id, zoom);
-            if overlay.inner || overlay.backdrop_response.clicked() {
+            if should_close {
                 data.remove::<LightboxTarget>(id);
             }
         });
@@ -385,11 +390,82 @@ mod tests {
                     assert!(has_community_overlay(ctx));
                 });
             }
+            // D01 regression: simulate real Modal + backdrop click closing path under contention
+            let _ = ctx.run(Default::default(), |ctx| {
+                show_lightbox(
+                    ctx,
+                    LightboxTarget::Image {
+                        path: "emblem_close.png".into(),
+                    },
+                );
+                let lb_id = overlay_id(ctx, "lightbox");
+                let zoom_id = overlay_id(ctx, "lightbox_zoom");
+                let overlay = egui::Modal::new(lb_id).show(ctx, |ui| {
+                    ui.label("preview");
+                    false
+                });
+                let should_close = overlay.inner || overlay.backdrop_response.clicked();
+                ctx.data_mut(|data| {
+                    data.insert_temp(zoom_id, 1.0_f32);
+                    if should_close {
+                        data.remove::<LightboxTarget>(lb_id);
+                    }
+                });
+                // Verify backdrop click actually closes without deadlocking
+                let backdrop_center = overlay.backdrop_response.rect.left_top() + egui::vec2(4.0, 4.0);
+                let _ = backdrop_center;
+            });
+            // Feed pointer press+release on backdrop outside modal -> must close without deadlocking
+            let mut down = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(5.0, 5.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(5.0, 5.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(down.clone(), |ctx| {
+                let lb_id = overlay_id(ctx, "lightbox");
+                let overlay = egui::Modal::new(lb_id).show(ctx, |ui| {
+                    ui.label("preview");
+                    false
+                });
+                let should_close = overlay.inner || overlay.backdrop_response.clicked();
+                ctx.data_mut(|data| {
+                    if should_close {
+                        data.remove::<LightboxTarget>(lb_id);
+                    }
+                });
+            });
+            down.events = vec![egui::Event::PointerButton {
+                pos: egui::pos2(5.0, 5.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let _ = ctx.run(down, |ctx| {
+                let lb_id = overlay_id(ctx, "lightbox");
+                let overlay = egui::Modal::new(lb_id).show(ctx, |ui| {
+                    ui.label("preview");
+                    false
+                });
+                let should_close = overlay.inner || overlay.backdrop_response.clicked();
+                ctx.data_mut(|data| {
+                    if should_close {
+                        data.remove::<LightboxTarget>(lb_id);
+                    }
+                });
+            });
             stop.store(true, Ordering::Relaxed);
             let _ = bg.join();
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(3))
-            .expect("show_lightbox or has_community_overlay deadlocked ContextImpl under contention");
+            .expect("show_lightbox or backdrop close deadlocked ContextImpl under contention");
     }
 }

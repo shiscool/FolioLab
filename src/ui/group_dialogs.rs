@@ -134,7 +134,7 @@ impl PaperApp {
                             ui.separator();
                             ui.strong(users.get(user).map(String::as_str).unwrap_or("该成员已离线"));
                             centered_row(ui, |ui| {
-                                ui.label("专属头衔（本机）");
+                                crate::theme::field_label(ui, p, "专属头衔（本机）", true);
                                 ui.add(egui::TextEdit::singleline(title).char_limit(10).desired_width(112.));
                                 for preset in ["老师", "导师", "助教", "组长"] {
                                     if ui.button(preset).clicked() {

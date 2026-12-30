@@ -490,7 +490,8 @@ async fn handle_auth_register(
         )
             .into_response();
     }
-    if req.password.len() < 6 || req.password.len() > 128 {
+    let pw_chars = req.password.chars().count();
+    if !(6..=128).contains(&pw_chars) {
         return (StatusCode::BAD_REQUEST, "密码长度需为 6–128 位。").into_response();
     }
     let display_name = if req.display_name.trim().is_empty() {
@@ -769,12 +770,19 @@ async fn handle_auth_delete_account(
     };
 
     let mut inner = cloud.inner.lock().unwrap();
-    if !constant_time_eq(&computed, &acc.password_hash) {
+    // Re-verify session token is still valid after off-lock password hashing
+    let Some((_, live_acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "登录会话已失效，请重新登录。").into_response();
+    };
+    if live_acc.user_id != acc.user_id {
+        return (StatusCode::UNAUTHORIZED, "登录会话已失效，请重新登录。").into_response();
+    }
+    if !constant_time_eq(&computed, &live_acc.password_hash) {
         record_rate_attempt(&mut inner.auth_attempts, addr.ip());
         return (StatusCode::UNAUTHORIZED, "登录密码不正确，无法注销账号。").into_response();
     }
 
-    let uid = acc.user_id.clone();
+    let uid = live_acc.user_id.clone();
     let res = (|| -> rusqlite::Result<()> {
         let tx = inner.accounts_db.transaction()?;
         tx.execute("DELETE FROM developer_binding WHERE user_id = ?1", [&uid])?;
@@ -793,6 +801,31 @@ async fn handle_auth_delete_account(
     })();
     if let Err(err) = res {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("注销账号失败：{err}")).into_response();
+    }
+    // D02: Revoke deleted user's room tokens & admin grants across all cloud hubs (preserving other members & shared data)
+    let data_dir = inner.data_dir.clone();
+    let hub_list: Vec<(String, HubState)> = inner
+        .hubs
+        .iter()
+        .map(|(gid, h)| (gid.clone(), h.clone()))
+        .collect();
+    drop(inner);
+    for (gid, hub) in hub_list {
+        let was_owner = hub.revoke_user(&uid);
+        if was_owner {
+            let meta_path = data_dir.join(&gid).join("meta.json");
+            if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+                if let Ok(mut meta) = serde_json::from_str::<RoomMeta>(&raw) {
+                    if meta.owner_id == uid {
+                        meta.owner_id.clear();
+                        meta.group.access_token.clear();
+                        if let Ok(updated) = serde_json::to_string_pretty(&meta) {
+                            let _ = std::fs::write(&meta_path, updated);
+                        }
+                    }
+                }
+            }
+        }
     }
     Json(serde_json::json!({ "ok": true })).into_response()
 }

@@ -95,6 +95,7 @@ impl MarkdownEditorState {
         self.redo_stack.clear();
         self.last_observed = text.to_owned();
         self.initialized = true;
+        self.pending_files_rx = None;
     }
 
     fn sync_external(&mut self, text: &str) {

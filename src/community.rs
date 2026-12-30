@@ -1069,11 +1069,14 @@ pub(crate) enum FilePickTarget {
 
 pub(crate) struct FilePickResult {
     pub target: FilePickTarget,
+    pub owner_user_id: String,
+    pub session_epoch: u64,
     pub paths: Vec<PathBuf>,
 }
 
 /// Pure helper computing visible UV rectangle `(u_min..u_max, v_min..v_max)` for interactive
 /// pan + zoom cropping onto a crop frame of aspect `crop_aspect = crop_w / crop_h`.
+/// Uses pixel-coupled bounds (never breaking aspect ratio with arbitrary UV floors on extreme strips).
 /// Returns `(uv_rect, clamped_focus_x, clamped_focus_y)`.
 pub(crate) fn compute_crop_uv(
     src_size: egui::Vec2,
@@ -1084,20 +1087,34 @@ pub(crate) fn compute_crop_uv(
 ) -> (egui::Rect, f32, f32) {
     let sw = if src_size.x.is_finite() { src_size.x.max(1.0) } else { 1.0 };
     let sh = if src_size.y.is_finite() { src_size.y.max(1.0) } else { 1.0 };
-    let cw = if crop_size.x.is_finite() { crop_size.x.max(1.0) } else { 1.0 };
-    let ch = if crop_size.y.is_finite() { crop_size.y.max(1.0) } else { 1.0 };
+    let cw_req = if crop_size.x.is_finite() { crop_size.x.max(1.0) } else { 1.0 };
+    let ch_req = if crop_size.y.is_finite() { crop_size.y.max(1.0) } else { 1.0 };
+    let aspect = (cw_req / ch_req).clamp(0.1, 10.0);
     let z = if zoom.is_finite() { zoom.clamp(1.0, 4.0) } else { 1.0 };
     let fx_in = if focus_x.is_finite() { focus_x } else { 0.5 };
     let fy_in = if focus_y.is_finite() { focus_y } else { 0.5 };
-    let base_scale = (cw / sw).max(ch / sh);
-    let disp_w = sw * base_scale * z;
-    let disp_h = sh * base_scale * z;
-    let uv_w = (cw / disp_w).clamp(0.01, 1.0);
-    let uv_h = (ch / disp_h).clamp(0.01, 1.0);
+
+    // Largest rectangle inside (sw, sh) with exact aspect ratio `aspect`
+    let (base_w, base_h) = if sw / sh >= aspect {
+        (sh * aspect, sh)
+    } else {
+        (sw, sw / aspect)
+    };
+    // Cap effective zoom so neither cropped side drops below 1 pixel while preserving exact ratio
+    let max_z_for_pixels = base_w.min(base_h).max(1.0);
+    let eff_z = z.min(max_z_for_pixels).max(1.0);
+    let crop_px_w = (base_w / eff_z).clamp(1.0, sw);
+    let crop_px_h = (base_h / eff_z).clamp(1.0, sh);
+
+    let uv_w = (crop_px_w / sw).clamp(1.0 / sw, 1.0);
+    let uv_h = (crop_px_h / sh).clamp(1.0 / sh, 1.0);
     let fx = fx_in.clamp(uv_w * 0.5, 1.0 - uv_w * 0.5);
     let fy = fy_in.clamp(uv_h * 0.5, 1.0 - uv_h * 0.5);
     let uv = egui::Rect::from_min_size(
-        egui::pos2((fx - uv_w * 0.5).clamp(0.0, 1.0 - uv_w), (fy - uv_h * 0.5).clamp(0.0, 1.0 - uv_h)),
+        egui::pos2(
+            (fx - uv_w * 0.5).clamp(0.0, (1.0 - uv_w).max(0.0)),
+            (fy - uv_h * 0.5).clamp(0.0, (1.0 - uv_h).max(0.0)),
+        ),
         egui::vec2(uv_w, uv_h),
     );
     (uv, fx, fy)
@@ -1267,6 +1284,7 @@ pub(crate) struct CommunityState {
     // Non-blocking background OS file picker (never blocks show_viewport_immediate!)
     pub file_pick_rx: Option<mpsc::Receiver<FilePickResult>>,
     pub file_picking: bool,
+    pub session_epoch: u64,
     pub preview_media_pending: Vec<String>,
     pub profile_drafts_loaded_for: Option<String>,
 
@@ -1509,6 +1527,7 @@ impl CommunityState {
             pool_bg_zoom: 1.0,
             file_pick_rx: None,
             file_picking: false,
+            session_epoch: 0,
             preview_media_pending: Vec::new(),
             profile_drafts_loaded_for: None,
             enrich_rx: None,
@@ -2110,11 +2129,43 @@ impl CommunityState {
         self.set_feedback(true, if existed { "已取消收藏" } else { "已加入收藏" });
     }
 
-    /// Non-blocking OS file dialog runner so `show_viewport_immediate` NEVER freezes on Windows.
-    pub fn start_file_pick(&mut self, target: FilePickTarget) {
+    /// Reset all cross-user in-flight file pickers, drafts, and editor histories when switching/deleting accounts (D03).
+    pub fn reset_for_account_switch(&mut self, new_user_id: &str) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.file_pick_rx = None;
+        self.file_picking = false;
+        self.preview_media_pending.clear();
+        self.pool_comment_draft.clear();
+        self.pool_comment_media.clear();
+        self.new_comment_draft.clear();
+        self.new_comment_media.clear();
+        self.dm_input_draft.clear();
+        self.dm_media_draft.clear();
+        self.apply_uni_draft.clear();
+        self.apply_note_draft.clear();
+        self.theme_vote_image_draft.clear();
+        self.pool_bg_modal_pool_id = None;
+        self.pool_bg_image_draft.clear();
+        self.verification_rx = None;
+        self.verification_poll = None;
+        self.remote_profile = None;
+        self.verification_requests.clear();
+        self.endorse_codes.clear();
+        self.is_dev_admin = false;
+        self.profile_drafts_loaded_for = None;
+        self.reload_local(new_user_id);
+        self.readme_editor_state.reset(&self.profile_readme_draft);
+        self.blog_editor_state.reset(&self.new_post_body);
+    }
+
+    /// Non-blocking OS file dialog runner bound to `(owner_user_id, session_epoch)` so late
+    /// dialogs from a previous account can never pollute another user's drafts (D03).
+    pub fn start_file_pick(&mut self, owner_user_id: &str, target: FilePickTarget) {
         if self.file_picking {
             return;
         }
+        let owner_user_id = owner_user_id.to_owned();
+        let session_epoch = self.session_epoch;
         let (tx, rx) = mpsc::channel();
         self.file_pick_rx = Some(rx);
         self.file_picking = true;
@@ -2153,11 +2204,16 @@ impl CommunityState {
                     .pick_files()
                     .unwrap_or_default(),
             };
-            let _ = tx.send(FilePickResult { target, paths });
+            let _ = tx.send(FilePickResult {
+                target,
+                owner_user_id,
+                session_epoch,
+                paths,
+            });
         });
     }
 
-    pub fn poll_file_pick(&mut self, ctx: &egui::Context) {
+    pub fn poll_file_pick(&mut self, ctx: &egui::Context, current_user_id: &str) {
         let Some(rx) = &self.file_pick_rx else {
             return;
         };
@@ -2165,7 +2221,10 @@ impl CommunityState {
             Ok(res) => {
                 self.file_pick_rx = None;
                 self.file_picking = false;
-                if res.paths.is_empty() {
+                if res.owner_user_id != current_user_id
+                    || res.session_epoch != self.session_epoch
+                    || res.paths.is_empty()
+                {
                     return;
                 }
                 match res.target {
@@ -2173,11 +2232,17 @@ impl CommunityState {
                         university,
                         user_id,
                     } => {
+                        if user_id != current_user_id {
+                            return;
+                        }
                         if let Some(copied) = self.copy_theme_image_from(&res.paths[0]) {
                             self.save_university_emblem_path(&university, &copied, &user_id);
                         }
                     }
                     FilePickTarget::UniversityThemeImage => {
+                        if !self.show_theme_vote_modal {
+                            return;
+                        }
                         if let Some(copied) = self.copy_theme_image_from(&res.paths[0]) {
                             self.theme_vote_image_draft = copied;
                             self.theme_vote_focus_x = 0.5;
@@ -2200,9 +2265,14 @@ impl CommunityState {
                         user_id,
                         user_name,
                     } => {
-                        self.upload_pdf_paths_to_pool(&pool_id, res.paths, &user_id, &user_name);
+                        if user_id == current_user_id {
+                            self.upload_pdf_paths_to_pool(&pool_id, res.paths, &user_id, &user_name);
+                        }
                     }
                     FilePickTarget::LocalReadme => {
+                        if self.profile_tab != ProfileTab::Edit {
+                            return;
+                        }
                         if let Ok(content) = std::fs::read_to_string(&res.paths[0]) {
                             self.profile_readme_draft = content;
                             self.readme_editor_state.reset(&self.profile_readme_draft);
@@ -2268,35 +2338,46 @@ impl CommunityState {
         Some(dst.to_string_lossy().into_owned())
     }
 
-    /// Save an already-copied emblem image path for `university`.
-    pub fn save_university_emblem_path(&mut self, university: &str, img_path: &str, user_id: &str) {
+    /// Save an already-copied emblem image path for `university` (D07: surfaces DB errors).
+    pub fn save_university_emblem_path(
+        &mut self,
+        university: &str,
+        img_path: &str,
+        user_id: &str,
+    ) -> bool {
         let uni = university.trim();
         if uni.is_empty() || img_path.trim().is_empty() {
-            return;
+            return false;
         }
-        if let Some(db) = &self.db {
-            let cur_mode = self
-                .university_themes
-                .get(uni)
-                .map(|t| t.mode.clone())
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| "emblem".into());
-            let cur_bg = self
-                .university_themes
-                .get(uni)
-                .map(|t| t.image_path.clone())
-                .unwrap_or_default();
-            let _ = db.execute(
-                "INSERT INTO university_themes(university, mode, image_path, emblem_path, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(university) DO UPDATE SET
-                   emblem_path = excluded.emblem_path,
-                   updated_at = excluded.updated_at",
-                params![uni, cur_mode, cur_bg, img_path, now()],
-            );
+        let Some(db) = &self.db else {
+            self.set_feedback(false, "本地社区数据库未就绪，无法保存校徽");
+            return false;
+        };
+        let cur_mode = self
+            .university_themes
+            .get(uni)
+            .map(|t| t.mode.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "emblem".into());
+        let cur_bg = self
+            .university_themes
+            .get(uni)
+            .map(|t| t.image_path.clone())
+            .unwrap_or_default();
+        if let Err(err) = db.execute(
+            "INSERT INTO university_themes(university, mode, image_path, emblem_path, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(university) DO UPDATE SET
+               emblem_path = excluded.emblem_path,
+               updated_at = excluded.updated_at",
+            params![uni, cur_mode, cur_bg, img_path, now()],
+        ) {
+            self.set_feedback(false, format!("保存校徽失败：{err}"));
+            return false;
         }
         self.reload_local(user_id);
         self.set_feedback(true, format!("已上传「{uni}」官方校徽"));
+        true
     }
 
     /// Upload a real university emblem image asynchronously (non-blocking).
@@ -2314,10 +2395,13 @@ impl CommunityState {
             self.set_feedback(false, format!("仅「{uni}」已认证成员可上传本校校徽"));
             return;
         }
-        self.start_file_pick(FilePickTarget::UniversityEmblem {
-            university: uni.to_owned(),
-            user_id: user_id.to_owned(),
-        });
+        self.start_file_pick(
+            user_id,
+            FilePickTarget::UniversityEmblem {
+                university: uni.to_owned(),
+                user_id: user_id.to_owned(),
+            },
+        );
     }
 
     /// Check whether `user_id` is allowed to edit a normal (non-university) public library's custom background.
@@ -2329,25 +2413,41 @@ impl CommunityState {
     }
 
     /// Set or clear custom background image for a normal (non-university) public library.
-    pub fn set_pool_background(&mut self, pool_id: &str, bg_image_path: &str, user_id: &str) {
+    /// Returns `true` iff persisted cleanly to SQLite (D07).
+    pub fn set_pool_background(&mut self, pool_id: &str, bg_image_path: &str, user_id: &str) -> bool {
         let Some(pool) = self.pools.iter().find(|p| p.id == pool_id).cloned() else {
-            return;
+            self.set_feedback(false, "目标文库不存在或已删除");
+            return false;
         };
         if !self.can_edit_pool_background(&pool, user_id) {
             self.set_feedback(false, "仅文库创始人或管理员可更改普通文库背景");
-            return;
+            return false;
         }
-        if let Some(db) = &self.db {
-            let _ = db.execute(
-                "UPDATE public_pools SET bg_image_path = ?1 WHERE id = ?2",
-                params![bg_image_path.trim(), pool_id],
-            );
-        }
-        self.reload_local(user_id);
-        if bg_image_path.trim().is_empty() {
-            self.set_feedback(true, "已恢复默认文库背景");
-        } else {
-            self.set_feedback(true, "已更新文库背景");
+        let Some(db) = &self.db else {
+            self.set_feedback(false, "本地社区数据库未就绪，无法保存文库背景");
+            return false;
+        };
+        match db.execute(
+            "UPDATE public_pools SET bg_image_path = ?1 WHERE id = ?2",
+            params![bg_image_path.trim(), pool_id],
+        ) {
+            Ok(rows) if rows > 0 => {
+                self.reload_local(user_id);
+                if bg_image_path.trim().is_empty() {
+                    self.set_feedback(true, "已恢复默认文库背景");
+                } else {
+                    self.set_feedback(true, "已更新文库背景");
+                }
+                true
+            }
+            Ok(_) => {
+                self.set_feedback(false, "保存文库背景失败：未找到对应文库记录");
+                false
+            }
+            Err(err) => {
+                self.set_feedback(false, format!("保存文库背景失败：{err}"));
+                false
+            }
         }
     }
 
@@ -2625,6 +2725,10 @@ impl CommunityState {
                 ..Default::default()
             });
         if self.profile_drafts_loaded_for.as_deref() != Some(user_id) {
+            self.session_epoch = self.session_epoch.wrapping_add(1);
+            self.file_pick_rx = None;
+            self.file_picking = false;
+            self.preview_media_pending.clear();
             self.profile_drafts_loaded_for = Some(user_id.to_owned());
             let verified_or_admin =
                 self.profile.edu_verified || self.profile.endorsed || self.is_dev_admin;
@@ -3375,16 +3479,7 @@ impl CommunityState {
         let session=&self.verification_session;
         if session.0!=addr || session.1!=token || session.2!=uid {
             self.verification_session=(addr.into(),token.into(),uid.into());
-            self.verification_rx=None;
-            self.verification_poll=None;
-            self.remote_profile=None;
-            self.verification_requests.clear();
-            self.endorse_codes.clear();
-            self.is_dev_admin=false;
-            self.profile_drafts_loaded_for=None;
-            self.apply_uni_draft.clear();
-            self.apply_note_draft.clear();
-            self.reload_local(uid);
+            self.reset_for_account_switch(uid);
         }
         if token.is_empty(){return;}
         if let Some(rx)=&self.verification_rx{
@@ -4084,11 +4179,14 @@ impl CommunityState {
             self.set_feedback(false, "游客仅可浏览，请先申请认证");
             return;
         }
-        self.start_file_pick(FilePickTarget::PoolPdfs {
-            pool_id: pool_id.to_owned(),
-            user_id: user_id.to_owned(),
-            user_name: user_name.to_owned(),
-        });
+        self.start_file_pick(
+            user_id,
+            FilePickTarget::PoolPdfs {
+                pool_id: pool_id.to_owned(),
+                user_id: user_id.to_owned(),
+                user_name: user_name.to_owned(),
+            },
+        );
     }
 
     pub fn delete_pool_papers(&mut self, ids: &[String], user_id: &str) {
@@ -4346,29 +4444,37 @@ impl CommunityState {
         let created = chrono::Utc::now();
         let expires = created + chrono::Duration::hours(hours as i64);
         let id = Uuid::new_v4().to_string();
-        if let Some(db) = &self.db {
-            let _ = db.execute(
-                "INSERT INTO university_theme_proposals(id, university, proposer_id, proposer_name, target_mode, image_path, description, duration_hours, created_at, expires_at, status)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active')",
-                params![
-                    id,
-                    uni,
-                    user_id,
-                    user_name,
-                    target_mode,
-                    image_path,
-                    description.trim(),
-                    hours,
-                    created.to_rfc3339(),
-                    expires.to_rfc3339()
-                ],
-            );
-            // Proposer automatically votes Yes
-            let _ = db.execute(
-                "INSERT OR REPLACE INTO university_theme_votes(proposal_id, user_id, approve, voted_at)
-                 VALUES(?1, ?2, 1, ?3)",
-                params![id, user_id, created.to_rfc3339()],
-            );
+        let Some(db) = &self.db else {
+            self.set_feedback(false, "本地社区数据库未就绪，无法发起背景投票");
+            return;
+        };
+        if let Err(err) = db.execute(
+            "INSERT INTO university_theme_proposals(id, university, proposer_id, proposer_name, target_mode, image_path, description, duration_hours, created_at, expires_at, status)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active')",
+            params![
+                id,
+                uni,
+                user_id,
+                user_name,
+                target_mode,
+                image_path,
+                description.trim(),
+                hours,
+                created.to_rfc3339(),
+                expires.to_rfc3339()
+            ],
+        ) {
+            self.set_feedback(false, format!("发起背景投票失败：{err}"));
+            return;
+        }
+        // Proposer automatically votes Yes
+        if let Err(err) = db.execute(
+            "INSERT OR REPLACE INTO university_theme_votes(proposal_id, user_id, approve, voted_at)
+             VALUES(?1, ?2, 1, ?3)",
+            params![id, user_id, created.to_rfc3339()],
+        ) {
+            self.set_feedback(false, format!("记录发起人赞成票失败：{err}"));
+            return;
         }
         self.push_notification(
             uni,
@@ -6739,6 +6845,36 @@ mod tests {
             assert!(rx.is_finite() && ry.is_finite());
         }
 
+        // D06 regression: extreme aspect ratio strips must preserve target ratio (no 0.01 UV distortion)
+        for (src_w, src_h, aspect) in [
+            (8000.0_f32, 40.0_f32, 1.0_f32),
+            (8000.0_f32, 40.0_f32, 3.6_f32),
+            (40.0_f32, 8000.0_f32, 1.0_f32),
+            (1.0_f32, 8192.0_f32, 1.0_f32),
+        ] {
+            for z in [1.0_f32, 4.0_f32] {
+                let (u, _, _) = compute_crop_uv(
+                    egui::vec2(src_w, src_h),
+                    egui::vec2(aspect * 100.0, 100.0),
+                    z,
+                    0.5,
+                    0.5,
+                );
+                let px_w = (u.width() * src_w).round().max(1.0);
+                let px_h = (u.height() * src_h).round().max(1.0);
+                if src_w >= 4.0 && src_h >= 4.0 {
+                    let got_ratio = px_w / px_h;
+                    assert!(
+                        (got_ratio - aspect).abs() <= 0.15,
+                        "aspect mismatch for {src_w}x{src_h} @ zoom {z} target {aspect}: got {px_w}x{px_h} ({got_ratio})"
+                    );
+                } else {
+                    // 1x8192 can be at most 1x1 at 1:1
+                    assert!(px_w <= 1.0 && px_h <= 2.0, "1x8192 crop leaked: {px_w}x{px_h}");
+                }
+            }
+        }
+
         // Actual 1x1 image cropping must never panic
         let dir = std::env::temp_dir().join(format!("foliolab_crop_1x1_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6828,8 +6964,70 @@ mod tests {
         st.is_dev_admin = false;
         st.set_pool_background(&pool.id, "C:/tmp/bg.png", "u_owner");
         assert_eq!(st.pools[0].bg_image_path, "C:/tmp/bg.png");
-        st.set_pool_background(&pool.id, "", "u_owner");
+        // D07 regression: SQLite write failure (query_only=ON) must report failure and keep old value
+        st.db
+            .as_ref()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = ON;")
+            .unwrap();
+        assert!(!st.set_pool_background(&pool.id, "C:/tmp/blocked.png", "u_owner"));
+        assert!(matches!(st.feedback, Some((false, _))));
+        assert_eq!(st.pools[0].bg_image_path, "C:/tmp/bg.png");
+        st.db
+            .as_ref()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+        assert!(st.set_pool_background(&pool.id, "", "u_owner"));
         assert!(st.pools[0].bg_image_path.is_empty());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_file_pick_from_previous_account_never_overwrites_new_account_readme() {
+        let dir = std::env::temp_dir().join(format!("foliolab_d03_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let readme_a = dir.join("user_a_readme.md");
+        std::fs::write(&readme_a, "# Secret User A README").unwrap();
+
+        let mut st = CommunityState::open_store(&dir, "user_a");
+        st.profile_tab = ProfileTab::Edit;
+        let epoch_a = st.session_epoch;
+        let (tx, rx) = mpsc::channel();
+        st.file_pick_rx = Some(rx);
+        st.file_picking = true;
+
+        // Switch to user_b BEFORE user_a's late picker delivers!
+        st.reset_for_account_switch("user_b");
+        st.profile_tab = ProfileTab::Edit;
+        // Even if a late channel somehow survived or was re-attached with user_a's epoch, poll rejects it
+        let _ = tx.send(FilePickResult {
+            target: FilePickTarget::LocalReadme,
+            owner_user_id: "user_a".into(),
+            session_epoch: epoch_a,
+            paths: vec![readme_a.clone()],
+        });
+        let ctx = egui::Context::default();
+        st.poll_file_pick(&ctx, "user_b");
+        assert!(
+            st.profile_readme_draft.is_empty(),
+            "User B's README must NEVER be overwritten by User A's late picker"
+        );
+
+        // Also test delivering directly on a surviving receiver with mismatched owner/epoch
+        let (tx2, rx2) = mpsc::channel();
+        st.file_pick_rx = Some(rx2);
+        st.file_picking = true;
+        let _ = tx2.send(FilePickResult {
+            target: FilePickTarget::LocalReadme,
+            owner_user_id: "user_a".into(),
+            session_epoch: epoch_a,
+            paths: vec![readme_a],
+        });
+        st.poll_file_pick(&ctx, "user_b");
+        assert!(st.profile_readme_draft.is_empty());
+
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

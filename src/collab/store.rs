@@ -57,12 +57,14 @@ impl HubStore {
                 ..group.clone()
             },
         )?;
-        db.execute(
-            "INSERT INTO hub_members(user_id,token) VALUES(?1,?2)
-            ON CONFLICT(user_id) DO UPDATE SET token=excluded.token",
-            params![owner, group.access_token],
-        )
-        .map_err(sql)?;
+        if !owner.is_empty() && !group.access_token.is_empty() {
+            db.execute(
+                "INSERT INTO hub_members(user_id,token) VALUES(?1,?2)
+                ON CONFLICT(user_id) DO UPDATE SET token=excluded.token",
+                params![owner, group.access_token],
+            )
+            .map_err(sql)?;
+        }
         Ok(Self {
             db,
             group,
@@ -90,6 +92,27 @@ impl HubStore {
                 |r| r.get(0),
             )
             .ok()
+    }
+
+    /// Revoke all room access tokens & admin rights for `user_id` (e.g. on account deletion),
+    /// while preserving all other members and shared room data. Returns `true` if `user_id` was owner.
+    pub fn revoke_member(&mut self, user_id: &str) -> Result<bool, String> {
+        let _ = self
+            .db
+            .execute("DELETE FROM hub_members WHERE user_id=?1", [user_id])
+            .map_err(sql)?;
+        let _ = self
+            .db
+            .execute("DELETE FROM hub_admins WHERE user_id=?1", [user_id])
+            .map_err(sql)?;
+        if self.owner == user_id {
+            self.owner.clear();
+            self.group.access_token.clear();
+            let _ = shared::save_group(&self.db, &self.group);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn admit(&self, req: &JoinRequest) -> Result<String, String> {

@@ -935,6 +935,33 @@ fn account_deletion_verifies_password_and_purges_account_data() {
         .unwrap();
     }
 
+    // Also create a cloud group owned by Alice with Bob joined as member (D02)
+    let (room_url, room) = create_cloud_group_with_auth(
+        &srv.addr,
+        Some(&alice.auth_token),
+        &CreateGroupRequest {
+            group_name: "Alice Shared Lab".into(),
+            user_id: alice.user_id.clone(),
+            user_name: "Alice".into(),
+            user_color: "#1F6E5C".into(),
+            server_key: None,
+        },
+    )
+    .unwrap();
+    let bob_join = join_group(
+        &room_url,
+        &JoinRequest {
+            pin: room.pin.clone(),
+            resume_token: None,
+            user_id: bob.user_id.clone(),
+            user_name: "Bob".into(),
+            user_color: "#2B5B84".into(),
+        },
+    )
+    .unwrap();
+    assert!(fetch_sync_events(&room_url, &room.token, 0).is_ok());
+    assert!(fetch_sync_events(&room_url, &bob_join.token, 0).is_ok());
+
     // Empty & wrong passwords must fail and preserve account & session
     assert!(auth_delete_account(
         &srv.addr,
@@ -964,6 +991,10 @@ fn account_deletion_verifies_password_and_purges_account_data() {
     )
     .unwrap();
     assert!(auth_groups(&srv.addr, &alice.auth_token).is_err());
+    // D02: Alice's old cloud room token must IMMEDIATELY fail sync!
+    assert!(fetch_sync_events(&room_url, &room.token, 0).is_err());
+    // Bob's membership & shared room sync must remain completely unaffected!
+    assert!(fetch_sync_events(&room_url, &bob_join.token, 0).is_ok());
     assert!(auth_login(
         &srv.addr,
         &AuthLoginRequest {
@@ -981,5 +1012,11 @@ fn account_deletion_verifies_password_and_purges_account_data() {
         &json!({"action": "status"}),
     )
     .is_ok());
+    // D02 restart check: after server restart, Alice's old room token MUST stay revoked while Bob still syncs!
     drop(srv);
+    let srv2 = start_test_cloud_server(&dir, None).unwrap();
+    let room_url2 = format!("{}/g/{}", srv2.addr, room.group_id);
+    assert!(fetch_sync_events(&room_url2, &room.token, 0).is_err());
+    assert!(fetch_sync_events(&room_url2, &bob_join.token, 0).is_ok());
+    drop(srv2);
 }
