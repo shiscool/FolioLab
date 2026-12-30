@@ -21,18 +21,49 @@ struct GroupHeader {
     name: String,
     count: usize,
     collapsed: bool,
+    depth: usize,
+}
+
+pub(crate) fn folder_depth_color(depth: usize, p: &ThemePalette) -> egui::Color32 {
+    match depth {
+        0 => p.primary,
+        1 => egui::Color32::from_rgb(56, 132, 212),
+        2 => egui::Color32::from_rgb(204, 132, 36),
+        3 => egui::Color32::from_rgb(138, 92, 210),
+        _ => egui::Color32::from_rgb(196, 82, 118),
+    }
 }
 
 impl GroupHeader {
     fn show(&self, ui: &mut egui::Ui, height: f32, p: &ThemePalette) -> egui::Response {
-        let (rect, response) = ui.allocate_exact_size(
+        let indent = (self.depth as f32 * 18.0).min(90.0);
+        let accent = folder_depth_color(self.depth, p);
+        let (full_rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::click(),
         );
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(full_rect.left() + indent, full_rect.top()),
+            full_rect.max,
+        );
         let painter = ui.painter();
-        painter.rect_filled(rect, 6.0, p.primary_tint);
+        let bg = egui::Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            if response.hovered() { 34 } else { 22 },
+        );
+        painter.rect_filled(rect, 6.0, bg);
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top() + 5.0),
+                egui::pos2(rect.left() + 3.0, rect.bottom() - 5.0),
+            ),
+            2.0,
+            accent,
+        );
         let center = rect.left_center();
-        let chevron = center + egui::vec2(14., 0.);
+        let chevron = center + egui::vec2(15., 0.);
         let points = if self.collapsed {
             [(-2., -4.), (2., 0.), (-2., 4.)]
         } else {
@@ -43,13 +74,13 @@ impl GroupHeader {
                 .into_iter()
                 .map(|(x, y)| chevron + egui::vec2(x, y))
                 .collect(),
-            egui::Stroke::new(1.5_f32, p.primary),
+            egui::Stroke::new(1.5_f32, accent),
         ));
         paint_icon(
             painter,
-            egui::Rect::from_center_size(center + egui::vec2(36., 0.), egui::vec2(16., 16.)),
+            egui::Rect::from_center_size(center + egui::vec2(37., 0.), egui::vec2(16., 16.)),
             Icon::Folder,
-            p.primary,
+            accent,
         );
         let font = egui::FontId::proportional(14.0);
         let count_rect = painter.text(
@@ -62,7 +93,7 @@ impl GroupHeader {
         let mut clip = rect;
         clip.max.x = count_rect.left() - 8.;
         painter.with_clip_rect(clip).text(
-            center + egui::vec2(52., 0.),
+            center + egui::vec2(53., 0.),
             egui::Align2::LEFT_CENTER,
             &self.name,
             font,
@@ -73,7 +104,80 @@ impl GroupHeader {
 }
 
 impl PaperApp {
-    fn grouped_paper_rows(&self, is_zh: bool) -> Option<Vec<ListRow>> {
+    fn inline_paper_title(&mut self,ui:&mut egui::Ui,id:i64,width:f32) {
+        let te=ui.add(egui::TextEdit::singleline(&mut self.rename_paper_title)
+            .desired_width((width-12.).max(1.)));
+        if std::mem::take(&mut self.rename_paper_focus_pending) {
+            super::select_rename_text(&te,self.rename_paper_title.chars().count());
+        }
+        if crate::win_hooks::is_ime_composing(){return;}
+        if ui.input(|i|i.key_pressed(egui::Key::Escape)){
+            self.rename_paper_id=None;
+            self.rename_paper_title.clear();
+        } else if te.lost_focus() || (te.has_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter))) {
+            let title=self.rename_paper_title.clone();
+            if let Err(err)=self.rename_paper(id,&title){
+                self.set_notice(NoticeKind::Error,err);
+                te.request_focus();
+            }
+        }
+    }
+
+    fn subtree_collection_ids(&self, root_id: i64) -> HashSet<i64> {
+        let mut ids = HashSet::new();
+        ids.insert(root_id);
+        for (_, col) in self.collection_tree(Some(root_id)) {
+            ids.insert(col.id);
+        }
+        ids
+    }
+
+    fn push_collection_group_rows(
+        &self,
+        scope: i64,
+        col_id: i64,
+        depth: usize,
+        rows: &mut Vec<ListRow>,
+    ) {
+        let Some(col) = self.collections.iter().find(|c| c.id == col_id) else {
+            return;
+        };
+        let subtree_ids = self.subtree_collection_ids(col_id);
+        let total_count = self
+            .papers
+            .iter()
+            .filter(|p| p.collection_ids.iter().any(|id| subtree_ids.contains(id)))
+            .count();
+        let key = (scope, col_id);
+        let collapsed = self.collapsed_paper_groups.contains(&key);
+        rows.push(ListRow::Header(GroupHeader {
+            key,
+            name: self.collection_display_name(col),
+            count: total_count,
+            collapsed,
+            depth,
+        }));
+        if collapsed {
+            return;
+        }
+        let mut children: Vec<&Collection> = self
+            .collections
+            .iter()
+            .filter(|c| c.parent_id == Some(col_id))
+            .collect();
+        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        for child in children {
+            self.push_collection_group_rows(scope, child.id, depth + 1, rows);
+        }
+        // Directly assigned papers in this folder appear right below its subfolders (no virtual "直接归属" folder).
+        for (index, paper) in self.papers.iter().enumerate() {
+            if paper.collection_ids.contains(&col_id) {
+                rows.push(ListRow::Paper(col_id, index));
+            }
+        }
+    }
+
+    fn grouped_paper_rows(&self, _is_zh: bool) -> Option<Vec<ListRow>> {
         if self.show_recent
             || self.show_duplicates
             || self.show_trash
@@ -82,7 +186,7 @@ impl PaperApp {
         {
             return None;
         }
-        // Library Root (全部文献): Windows-Explorer-style top-level folders + root unfiled papers
+        // Library Root (全部文献): Windows-Explorer-style recursive folders + unfiled papers directly below
         let Some(parent) = self.selected_collection else {
             if !self.library_root_folders_view
                 || !self.search.trim().is_empty()
@@ -90,49 +194,19 @@ impl PaperApp {
             {
                 return None;
             }
-            let mut routes = HashMap::new();
-            let mut groups: Vec<(i64, String, Vec<usize>)> = Vec::new();
-            for (depth, col) in self.collection_tree(None) {
-                if depth == 0 {
-                    groups.push((col.id, self.collection_display_name(col), Vec::new()));
-                }
-                if !groups.is_empty() {
-                    routes.insert(col.id, groups.len() - 1);
-                }
+            let mut rows = Vec::new();
+            let mut roots: Vec<&Collection> = self
+                .collections
+                .iter()
+                .filter(|c| c.parent_id.is_none())
+                .collect();
+            roots.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            for col in roots {
+                self.push_collection_group_rows(0, col.id, 0, &mut rows);
             }
-            let mut unfiled = Vec::new();
             for (index, paper) in self.papers.iter().enumerate() {
                 if paper.collection_ids.is_empty() {
-                    unfiled.push(index);
-                } else {
-                    for group in paper.collection_ids.iter().filter_map(|id| routes.get(id)) {
-                        let indices = &mut groups[*group].2;
-                        if indices.last() != Some(&index) {
-                            indices.push(index);
-                        }
-                    }
-                }
-            }
-            if !unfiled.is_empty() {
-                let label = if is_zh {
-                    "根目录（未归类文献）"
-                } else {
-                    "Root (Unfiled)"
-                };
-                groups.push((0, label.to_owned(), unfiled));
-            }
-            let mut rows = Vec::new();
-            for (id, name, indices) in groups {
-                let key = (0, id);
-                let collapsed = self.collapsed_paper_groups.contains(&key);
-                rows.push(ListRow::Header(GroupHeader {
-                    key,
-                    name,
-                    count: indices.len(),
-                    collapsed,
-                }));
-                if !collapsed {
-                    rows.extend(indices.into_iter().map(|index| ListRow::Paper(id, index)));
+                    rows.push(ListRow::Paper(0, index));
                 }
             }
             return Some(rows);
@@ -140,46 +214,20 @@ impl PaperApp {
         if !self.collections.iter().any(|c| c.parent_id == Some(parent)) {
             return None;
         }
-
-        // Each subtree is contiguous in preorder. Route all its memberships
-        // to the same direct child, preserving the current paper sort order.
-        let mut routes = HashMap::new();
-        let mut groups = Vec::new();
-        for (depth, col) in self.collection_tree(Some(parent)) {
-            if depth == 0 {
-                groups.push((col.id, self.collection_display_name(col), Vec::new()));
-            }
-            routes.insert(col.id, groups.len() - 1);
-        }
-        let mut direct = Vec::new();
-        for (index, paper) in self.papers.iter().enumerate() {
-            for group in paper.collection_ids.iter().filter_map(|id| routes.get(id)) {
-                let indices = &mut groups[*group].2;
-                if indices.last() != Some(&index) {
-                    indices.push(index);
-                }
-            }
-            if paper.collection_ids.contains(&parent) {
-                direct.push(index);
-            }
-        }
-        if !direct.is_empty() {
-            let label = if is_zh { "直接归属" } else { "Direct" };
-            groups.push((parent, label.to_owned(), direct));
-        }
-
         let mut rows = Vec::new();
-        for (id, name, indices) in groups {
-            let key = (parent, id);
-            let collapsed = self.collapsed_paper_groups.contains(&key);
-            rows.push(ListRow::Header(GroupHeader {
-                key,
-                name,
-                count: indices.len(),
-                collapsed,
-            }));
-            if !collapsed {
-                rows.extend(indices.into_iter().map(|index| ListRow::Paper(id, index)));
+        let mut children: Vec<&Collection> = self
+            .collections
+            .iter()
+            .filter(|c| c.parent_id == Some(parent))
+            .collect();
+        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        for child in children {
+            self.push_collection_group_rows(parent, child.id, 0, &mut rows);
+        }
+        // Show papers directly assigned to `parent` right below its subfolders (no virtual "直接归属" folder).
+        for (index, paper) in self.papers.iter().enumerate() {
+            if paper.collection_ids.contains(&parent) {
+                rows.push(ListRow::Paper(parent, index));
             }
         }
         Some(rows)
@@ -394,7 +442,7 @@ impl PaperApp {
     }
     pub(super) fn pool_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, paper: &Paper) {
         let zh = self.language == Language::Chinese;
-        ui.menu_button(if zh { "上传到公开文库池…" } else { "Share to public pool…" }, |ui| {
+        ui.menu_button(if zh { "上传到公开文库…" } else { "Share to public pool…" }, |ui| {
             crate::theme::apply_context_menu_style(ui, p);
             let mut chosen = None;
             let mut empty = true;
@@ -405,7 +453,7 @@ impl PaperApp {
                 }
             }
             if empty {
-                ui.weak(if zh { "暂无可用文库池" } else { "No accessible pools" });
+                ui.weak(if zh { "暂无可用文库" } else { "No accessible pools" });
             }
             if let Some((id, title)) = chosen {
                 self.community.contribute_paper_to_pool(&id, paper, &self.identity.user_id, &self.identity.user_name);
@@ -537,26 +585,28 @@ impl PaperApp {
                                 .strong()
                                 .color(p.ink),
                         ).truncate());
-                        // Windows-Explorer-style "Up one level" navigation button when inside a collection
+                        // Windows-Explorer-style "Up one level" button ONLY when inside a sub-collection (never jump from parent collection to All Papers!)
                         if let Some(cid) = self.selected_collection {
-                            let parent_id = self
+                            if let Some(parent_id) = self
                                 .collections
                                 .iter()
                                 .find(|c| c.id == cid)
-                                .and_then(|c| c.parent_id);
-                            let full_path = self.collection_full_path(cid);
-                            centered_row(ui, |ui| {
-                                if compact_button(
-                                    ui,
-                                    &p,
-                                    if is_zh { "↑ 上一级" } else { "↑ Up" },
-                                )
-                                .on_hover_text(full_path)
-                                .clicked()
-                                {
-                                    self.selected_collection = parent_id;
-                                }
-                            });
+                                .and_then(|c| c.parent_id)
+                            {
+                                let full_path = self.collection_full_path(cid);
+                                centered_row(ui, |ui| {
+                                    if compact_button(
+                                        ui,
+                                        &p,
+                                        if is_zh { "↑ 上一级" } else { "↑ Up" },
+                                    )
+                                    .on_hover_text(format!("{full_path} (Backspace)"))
+                                    .clicked()
+                                    {
+                                        self.selected_collection = Some(parent_id);
+                                    }
+                                });
+                            }
                         }
                         let active_cid = self.selected_collection;
                         let pending_in_col = active_cid.map_or(0, |cid| {
@@ -1183,16 +1233,20 @@ impl PaperApp {
                                                     |ui| {
                                                         ui.set_width(w);
                                                         ui.spacing_mut().item_spacing.y = 2.;
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&paper.title)
-                                                                    .strong()
-                                                                    .size(TEXT_BASE)
-                                                                    .color(p.ink),
-                                                            )
-                                                            .truncate()
-                                                            .selectable(false),
-                                                        );
+                                                        if self.rename_paper_id == Some(paper.id) {
+                                                            self.inline_paper_title(ui,paper.id,w);
+                                                        } else {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&paper.title)
+                                                                        .strong()
+                                                                        .size(TEXT_BASE)
+                                                                        .color(p.ink),
+                                                                )
+                                                                .truncate()
+                                                                .selectable(false),
+                                                            );
+                                                        }
                                                         let metadata = [
                                                             paper.authors.as_str(),
                                                             paper.year.as_str(),
@@ -1243,16 +1297,20 @@ impl PaperApp {
                                                     |ui| {
                                                         ui.set_min_size(egui::vec2(title_w, 24.));
                                                         ui.set_max_width(title_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&paper.title)
-                                                                    .strong()
-                                                                    .size(TEXT_BASE)
-                                                                    .color(p.ink),
-                                                            )
-                                                            .truncate()
-                                                            .selectable(false),
-                                                        );
+                                                        if self.rename_paper_id == Some(paper.id) {
+                                                            self.inline_paper_title(ui,paper.id,title_w);
+                                                        } else {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&paper.title)
+                                                                        .strong()
+                                                                        .size(TEXT_BASE)
+                                                                        .color(p.ink),
+                                                                )
+                                                                .truncate()
+                                                                .selectable(false),
+                                                            );
+                                                        }
                                                     },
                                                 );
                                                 for (enabled, text, width, center) in [

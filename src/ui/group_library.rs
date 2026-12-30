@@ -756,13 +756,6 @@ impl PaperApp {
             return;
         };
         let online = self.lan.online.contains(&g.id);
-        let path = if self.lan.trash {
-            "群组回收站".to_string()
-        } else if self.lan.folder.is_none() {
-            "全部群组文献".into()
-        } else {
-            folder_label(&self.lan.folders, self.lan.folder.as_deref())
-        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -770,14 +763,6 @@ impl PaperApp {
                     .inner_margin(egui::Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
-                self.wallpaper.paint_on_region(
-                    ctx,
-                    ui.painter(),
-                    ui.max_rect().expand2(egui::vec2(24.0, 18.0)),
-                    crate::wallpaper::WallpaperRegion::Center,
-                    p,
-                    self.dark_mode,
-                );
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 36.),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -822,87 +807,18 @@ impl PaperApp {
                     },
                 );
                 ui.add_space(4.);
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(p.muted, &path);
-                    ui.separator();
-                    ui.weak(match g.role.as_str() {
-                        "cloud_host" => "云端群主",
-                        "host" => "群主",
-                        _ if self
-                            .lan
-                            .admins
-                            .get(&g.id)
-                            .is_some_and(|m| m.contains_key(&self.identity.user_id)) =>
-                        {
-                            "管理员"
-                        }
-                        _ => "成员",
-                    });
-                    self.ensure_avatar_texture(ctx);
-                    if let Some(members) = self.lan.members.get(&g.id) {
-                        ui.label(format!("{} 人在线", members.len()));
+                let members = self.lan.members.get(&g.id).cloned().unwrap_or_default();
+                let total = self.community.discussion_metas.get(&g.id)
+                    .map_or(0,|m|m.member_count).max(members.len());
+                ui.push_id(("online",&g.id),|ui|{
+                    ui.collapsing(format!("在线 {}/{}",members.len(),total), |ui|{
                         for member in members {
-                            if member.user_id == self.identity.user_id {
-                                if let Some(tex) = &self.avatar_texture {
-                                    let (av, _) = ui.allocate_exact_size(
-                                        egui::vec2(16., 16.),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().image(
-                                        tex.id(),
-                                        av,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::WHITE,
-                                    );
-                                } else {
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(10., 10.),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        dot.center(),
-                                        4.,
-                                        parse_hex_color(&member.user_color),
-                                    );
-                                }
-                            } else {
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::vec2(10., 10.),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    dot.center(),
-                                    4.,
-                                    parse_hex_color(&member.user_color),
-                                );
+                            if ui.link(&member.user_name).clicked(){
+                                self.community.open_user_profile_window(Some(member.user_id),&member.user_name,
+                                    &self.identity.user_id,&self.identity.user_name);
                             }
-                            let mut text = member.user_name.clone();
-                            if self
-                                .lan
-                                .admins
-                                .get(&g.id)
-                                .is_some_and(|admins| admins.contains_key(&member.user_id))
-                            {
-                                text.push_str(" · 管理员");
-                            }
-                            if let Some(paper) = self
-                                .lan
-                                .papers
-                                .iter()
-                                .find(|p| member.active_paper_id.as_ref() == Some(&p.id))
-                            {
-                                text.push_str(&format!(
-                                    " · {} p.{}",
-                                    shortened(&paper.title, 15),
-                                    member.active_page.unwrap_or(0) + 1
-                                ));
-                            }
-                            ui.label(egui::RichText::new(text).color(p.muted).size(TEXT_SM));
                         }
-                    }
+                    });
                 });
                 ui.add_space(8.);
                 ui.separator();

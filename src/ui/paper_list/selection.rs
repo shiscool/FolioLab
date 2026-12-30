@@ -9,6 +9,7 @@ impl PaperApp {
         keys: egui::Modifiers,
         checkbox: bool,
     ) {
+        self.f2_focus_collection = false;
         if self.selection_group != source {
             self.selected_ids.clear();
             self.selection_anchor = None;

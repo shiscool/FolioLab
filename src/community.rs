@@ -402,13 +402,28 @@ impl MediaCache {
         alpha: u8,
         dark: bool,
     ) -> bool {
+        self.paint_cover_aligned(ctx, painter, rect, path, alpha, dark, 0.5, 0.5)
+    }
+
+    /// Paint an image onto `rect` with adjustable crop focal point `(focus_x, focus_y)` in `0.0..=1.0`.
+    pub fn paint_cover_aligned(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        path: &str,
+        alpha: u8,
+        dark: bool,
+        focus_x: f32,
+        focus_y: f32,
+    ) -> bool {
         let Some((tex_id, tex_size)) = self.texture_and_size(ctx, path) else {
             return false;
         };
         if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() < 8.0 || rect.height() < 8.0 {
             return false;
         }
-        let uv = cover_uv(rect.size(), tex_size);
+        let uv = cover_uv_aligned(rect.size(), tex_size, focus_x, focus_y);
         let tint = if dark {
             egui::Color32::from_rgba_unmultiplied(185, 182, 178, alpha)
         } else {
@@ -420,8 +435,17 @@ impl MediaCache {
 }
 
 fn cover_uv(dst: egui::Vec2, src: egui::Vec2) -> egui::Rect {
+    cover_uv_aligned(dst, src, 0.5, 0.5)
+}
+
+fn cover_uv_aligned(dst: egui::Vec2, src: egui::Vec2, focus_x: f32, focus_y: f32) -> egui::Rect {
     let scale = (dst.x / src.x).max(dst.y / src.y);
-    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), dst / (src * scale))
+    let size = dst / (src * scale);
+    let fx = focus_x.clamp(0.0, 1.0);
+    let fy = focus_y.clamp(0.0, 1.0);
+    let min_x = (1.0 - size.x).max(0.0) * fx;
+    let min_y = (1.0 - size.y).max(0.0) * fy;
+    egui::Rect::from_min_size(egui::pos2(min_x, min_y), size)
 }
 
 fn copy_attachment(source: &Path, directory: &Path) -> Option<String> {
@@ -905,14 +929,22 @@ fn load_media_textures(ctx: &egui::Context, path: &str) -> Option<DecodedMedia> 
     if is_gif {
         use image::AnimationDecoder;
         let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)).ok()?;
-        let raw_frames = decoder.into_frames().take(48);
+        let raw_frames = decoder.into_frames().take(32);
         let mut frames = Vec::new();
         let mut sz = egui::vec2(120.0, 120.0);
         for (idx, f) in raw_frames.flatten().enumerate() {
             let (num, den) = f.delay().numer_denom_ms();
             let delay_ms = (num as u64 / (den.max(1) as u64)).clamp(40, 2000);
-            let rgba = f.into_buffer();
-            let (w, h) = rgba.dimensions();
+            let mut rgba = f.into_buffer();
+            let (mut w, mut h) = rgba.dimensions();
+            if w > 640 || h > 640 {
+                let scale = (640.0 / w as f32).min(640.0 / h as f32);
+                let nw = ((w as f32 * scale).round() as u32).max(1);
+                let nh = ((h as f32 * scale).round() as u32).max(1);
+                rgba = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
+                w = nw;
+                h = nh;
+            }
             sz = egui::vec2(w as f32, h as f32);
             let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
             let tex = ctx.load_texture(
@@ -926,8 +958,16 @@ fn load_media_textures(ctx: &egui::Context, path: &str) -> Option<DecodedMedia> 
             return Some(DecodedMedia { frames, size: sz });
         }
     }
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
+    let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (mut w, mut h) = img.dimensions();
+    if w > 2048 || h > 2048 {
+        let scale = (2048.0 / w as f32).min(2048.0 / h as f32);
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        w = nw;
+        h = nh;
+    }
     let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     let tex = ctx.load_texture(format!("comm_img_{path}"), ci, egui::TextureOptions::LINEAR);
     Some(DecodedMedia {
@@ -1065,6 +1105,25 @@ pub(crate) struct HistoryEntry {
     pub visited_at: String,
 }
 
+#[derive(serde::Deserialize)]
+struct VerificationSnapshot {
+    profile: VerificationProfile,
+    admin: bool,
+    codes: Vec<EndorseCodeRecord>,
+    requests: Vec<VerificationRequest>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub(crate) struct VerificationRequest {
+    pub id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub university: String,
+    pub note: String,
+    pub status: String, // "pending" | "approved" | "rejected"
+    pub created_at: String,
+}
+
 pub(crate) struct CommunityState {
     pub open: bool,
     pub tab: CommunityTab,
@@ -1084,6 +1143,20 @@ pub(crate) struct CommunityState {
 
     pub profile: VerificationProfile,
     pub endorse_codes: Vec<EndorseCodeRecord>,
+    /// 开发者权限标志（仅开发者本人拥有：管理员认证、无限签发跨校邀请码、审核认证申请）
+    pub is_dev_admin: bool,
+    verification_session: (String,String,String),
+    verification_rx: Option<mpsc::Receiver<Result<(VerificationSnapshot,String),String>>>,
+    verification_poll: Option<Instant>,
+    remote_profile: Option<VerificationProfile>,
+    /// 开发者签发邀请码时的目标高校（留空表示不限高校，受邀者兑换时自选）
+    pub endorse_target_uni_draft: String,
+    /// 兑换通用邀请码时，受邀者自选的高校
+    pub redeem_uni_draft: String,
+    /// 游客提交的认证申请列表（开发者审核）
+    pub verification_requests: Vec<VerificationRequest>,
+    pub apply_uni_draft: String,
+    pub apply_note_draft: String,
     pub pools: Vec<PublicPool>,
     pub pool_folders: Vec<PoolFolder>,
     pub all_pool_folders: Vec<PoolFolder>,
@@ -1114,6 +1187,8 @@ pub(crate) struct CommunityState {
     pub theme_vote_image_draft: String,
     pub theme_vote_desc_draft: String,
     pub theme_vote_duration_hours: u32,
+    pub theme_vote_focus_x: f32,
+    pub theme_vote_focus_y: f32,
     pub enrich_rx: Option<mpsc::Receiver<(usize, usize, Vec<PoolEnrichResult>)>>,
     pub enriching_pool_papers: bool,
 
@@ -1240,6 +1315,7 @@ pub(crate) struct CommunityState {
     pub editing_post_orig_content:
         Option<(String, String, String, String, String, String, String)>,
     pub last_urgent_poll: Option<Instant>,
+    pub last_theme_poll: Option<Instant>,
     pub new_post_title: String,
     pub new_post_tags: String,
     pub new_post_summary: String,
@@ -1277,6 +1353,8 @@ impl CommunityState {
         let _ = std::fs::create_dir_all(data_dir.join("community_media"));
         let db_path = data_dir.join("community.sqlite3");
         let db = Connection::open(db_path).ok().and_then(|conn| {
+            let _ = conn.busy_timeout(Duration::from_millis(300));
+            let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
             init_local_community_db(&conn).ok()?;
             Some(conn)
         });
@@ -1305,6 +1383,16 @@ impl CommunityState {
                 ..Default::default()
             },
             endorse_codes: Vec::new(),
+            is_dev_admin: false,
+            verification_session: Default::default(),
+            verification_rx: None,
+            verification_poll: None,
+            remote_profile: None,
+            endorse_target_uni_draft: String::new(),
+            redeem_uni_draft: String::new(),
+            verification_requests: Vec::new(),
+            apply_uni_draft: String::new(),
+            apply_note_draft: String::new(),
             pools: Vec::new(),
             pool_folders: Vec::new(),
             all_pool_folders: Vec::new(),
@@ -1333,6 +1421,8 @@ impl CommunityState {
             theme_vote_image_draft: String::new(),
             theme_vote_desc_draft: String::new(),
             theme_vote_duration_hours: 72,
+            theme_vote_focus_x: 0.5,
+            theme_vote_focus_y: 0.5,
             enrich_rx: None,
             enriching_pool_papers: false,
             new_pool_folder_open: false,
@@ -1433,6 +1523,7 @@ impl CommunityState {
             editing_post_conflict: None,
             editing_post_orig_content: None,
             last_urgent_poll: None,
+            last_theme_poll: None,
             new_post_title: String::new(),
             new_post_tags: String::new(),
             new_post_summary: String::new(),
@@ -1994,9 +2085,13 @@ impl CommunityState {
 
     /// Upload a real university emblem image directly (1:1 ratio, zero procedural fallback distortion).
     pub fn upload_university_emblem(&mut self, university: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let uni = university.trim();
         if uni.is_empty() {
-            self.set_feedback(false, "该文库池尚未关联高校");
+            self.set_feedback(false, "该文库尚未关联高校");
             return;
         }
         if !self.can_vote_university_theme(uni) {
@@ -2359,12 +2454,13 @@ impl CommunityState {
             self.profile_readme_draft = self.profile.profile_readme.clone();
         }
 
+        if self.verification_session.1.is_empty(){
         if let Ok(mut stmt) = db.prepare(
             "SELECT code, university, lab_name, creator_name, max_uses, used_count, created_at
-             FROM endorse_codes ORDER BY created_at DESC",
+             FROM endorse_codes WHERE creator_user_id=?1 AND used_count<max_uses ORDER BY created_at DESC",
         ) {
             self.endorse_codes = stmt
-                .query_map([], |r| {
+                .query_map([user_id], |r| {
                     Ok(EndorseCodeRecord {
                         code: r.get(0)?,
                         university: r.get(1)?,
@@ -2378,6 +2474,10 @@ impl CommunityState {
                 .ok()
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default();
+        }
+
+        } else {
+            Self::apply_remote_profile(&mut self.profile,self.remote_profile.as_ref());
         }
 
         if let Ok(mut stmt) = db.prepare(
@@ -3049,19 +3149,138 @@ impl CommunityState {
         self.set_feedback(true, format!("已认证：{university}"));
     }
 
+    /// 游客模式判定：未认证且非开发者管理员时仅可只读浏览（不能评论/留言/发帖）
+    pub fn is_guest_readonly(&self) -> bool {
+        !self.is_dev_admin && !self.profile.edu_verified && !self.profile.endorsed
+    }
+
+    fn apply_remote_profile(local:&mut VerificationProfile,remote:Option<&VerificationProfile>){
+        let empty=VerificationProfile::default();
+        let remote=remote.unwrap_or(&empty);
+        local.edu_verified=remote.edu_verified;
+        local.edu_email=remote.edu_email.clone();
+        local.edu_university=remote.edu_university.clone();
+        local.endorsed=remote.endorsed;
+        local.endorsed_university=remote.endorsed_university.clone();
+        local.endorsed_by=remote.endorsed_by.clone();
+        local.endorsed_lab=remote.endorsed_lab.clone();
+    }
+
+    pub fn sync_verification(&mut self,ctx:&egui::Context,addr:&str,token:&str,uid:&str){
+        let session=&self.verification_session;
+        if session.0!=addr || session.1!=token || session.2!=uid {
+            self.verification_session=(addr.into(),token.into(),uid.into());
+            self.verification_rx=None;
+            self.verification_poll=None;
+            self.remote_profile=None;
+            self.verification_requests.clear();
+            self.endorse_codes.clear();
+            self.is_dev_admin=false;
+            self.reload_local(uid);
+        }
+        if token.is_empty(){return;}
+        if let Some(rx)=&self.verification_rx{
+            match rx.try_recv(){
+                Ok(Ok((snap,msg))) if snap.profile.user_id==uid=>{
+                    self.is_dev_admin=snap.admin;
+                    self.remote_profile=Some(snap.profile);
+                    Self::apply_remote_profile(&mut self.profile,self.remote_profile.as_ref());
+                    self.endorse_codes=snap.codes;
+                    self.verification_requests=snap.requests;
+                    if !msg.is_empty(){self.set_feedback(true,msg);}
+                }
+                Ok(Err(e))=>self.set_feedback(false,e),
+                Err(mpsc::TryRecvError::Empty)=>{ctx.request_repaint_after(Duration::from_millis(100));return;}
+                _=>self.set_feedback(false,"认证会话已失效，请重新登录")
+            }
+            self.verification_rx=None;
+        }
+        if self.open && self.verification_poll.is_none_or(|last|last.elapsed()>=Duration::from_secs(60)){
+            self.request_verification("status");
+        }
+    }
+
+    pub fn request_verification(&mut self,action:&str){
+        use serde_json::json;
+        let (addr,token,_)=self.verification_session.clone();
+        if token.is_empty(){self.set_feedback(false,"请先登录云端账号");return;}
+        if self.verification_rx.is_some(){self.set_feedback(false,"正在同步认证，请稍后重试");return;}
+        let endpoint="/api/community/verification";
+        let (path,body,msg)=match action {
+            "create"=>("/api/auth/endorse/create",json!({"university":self.endorse_target_uni_draft,"lab_name":"","max_uses":self.endorse_max_uses_draft}),"已生成邀请码"),
+            "redeem"=>("/api/auth/endorse/redeem",json!({"code":self.endorse_redeem_draft,"university":self.redeem_uni_draft}),"已兑换邀请码"),
+            "send"=>("/api/auth/edu/send-code",json!({"edu_email":self.edu_email_draft}),""),
+            "verify"=>("/api/auth/edu/verify",json!({"edu_email":self.edu_email_draft,"code":self.edu_code_draft}),"认证成功"),
+            "apply"=>(endpoint,json!({"action":"apply","university":self.apply_uni_draft,"note":self.apply_note_draft}),"已提交申请"),
+            "clear"=>(endpoint,json!({"action":"clear"}),"已解除认证"),
+            "status"=>(endpoint,json!({"action":"status"}),""),
+            _=>{
+                let Some((op,id))=action.split_once(':') else{return};
+                (endpoint,json!({"action":op,"id":id,"code":id}),"已处理")
+            }
+        };
+        let (tx,rx)=mpsc::channel();
+        self.verification_rx=Some(rx);
+        self.verification_poll=Some(Instant::now());
+        std::thread::spawn(move||{
+            let result=(||{
+                let call=|path,body:&serde_json::Value|crate::collab::client::verification_call(&addr,&token,path,body);
+                let first=call(path,&body)?;
+                let message=first["message"].as_str().unwrap_or(msg).to_string();
+                let data=if path==endpoint {first} else {call(endpoint,&json!({"action":"status"}))?};
+                Ok((serde_json::from_value(data).map_err(|e|e.to_string())?,message))
+            })();
+            let _=tx.send(result);
+        });
+    }
+
     pub fn create_endorse_code(&mut self, user_id: &str, creator_name: &str) {
-        if !self.profile.edu_verified || self.profile.edu_university.is_empty() {
+        // 开发者权限：管理员可无限签发跨校邀请码（留空表示受邀者兑换时自选高校）
+        // 普通已认证用户：每人限生成 1 个邀请码（单次使用），防止滥用
+        if !self.is_dev_admin && (!self.profile.edu_verified || self.profile.edu_university.is_empty()) {
             self.set_feedback(false, "需先通过 .edu.cn 邮箱认证");
             return;
         }
-        let max_uses = self.endorse_max_uses_draft.clamp(1, 100);
+        if !self.is_dev_admin {
+            let existing_count: i64 = self
+                .db
+                .as_ref()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT COUNT(*) FROM endorse_codes WHERE creator_user_id = ?1",
+                        [user_id],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0);
+            if existing_count >= 1 {
+                self.set_feedback(false, "每位认证用户仅限生成 1 个邀请码，防止滥用");
+                return;
+            }
+        }
+        let max_uses = if self.is_dev_admin {
+            self.endorse_max_uses_draft.clamp(1, 100)
+        } else {
+            1
+        };
+        let target_uni = if self.is_dev_admin {
+            let u = self.endorse_target_uni_draft.trim();
+            if u.is_empty() {
+                "不限高校（受邀者自选）".to_owned()
+            } else {
+                u.to_owned()
+            }
+        } else {
+            self.profile.edu_university.clone()
+        };
         let raw = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
         let code = format!("FL-{}-{}", &raw[..4], &raw[4..8]);
         if let Some(db) = &self.db {
             let _ = db.execute(
                 "INSERT INTO endorse_codes(code, creator_user_id, creator_name, university, lab_name, max_uses, used_count, created_at)
                  VALUES(?1, ?2, ?3, ?4, '', ?5, 0, ?6)",
-                params![code, user_id, creator_name, self.profile.edu_university, max_uses, now()],
+                params![code, user_id, creator_name, target_uni, max_uses, now()],
             );
         }
         self.reload_local(user_id);
@@ -3071,7 +3290,7 @@ impl CommunityState {
     /// Delete/revoke a generated alumni invite code (Image #2 fix).
     pub fn delete_endorse_code(&mut self, code: &str, user_id: &str) {
         if let Some(db) = &self.db {
-            let _ = db.execute("DELETE FROM endorse_codes WHERE code = ?1", [code]);
+            let _ = db.execute("UPDATE endorse_codes SET used_count=max_uses WHERE code=?1 AND creator_user_id=?2", params![code,user_id]);
         }
         self.reload_local(user_id);
         self.set_feedback(true, format!("已删除邀请码 {code}"));
@@ -3104,6 +3323,16 @@ impl CommunityState {
             self.set_feedback(false, "邀请码次数已用尽");
             return;
         }
+        let final_uni = if university == "不限高校（受邀者自选）" || university.trim().is_empty() {
+            let picked = self.redeem_uni_draft.trim().to_owned();
+            if picked.is_empty() {
+                self.set_feedback(false, "该邀请码为跨校通用码，请先填写您的高校名称后再兑换");
+                return;
+            }
+            picked
+        } else {
+            university
+        };
         let _ = db.execute(
             "UPDATE endorse_codes SET used_count = used_count + 1 WHERE code = ?1",
             [&code],
@@ -3116,12 +3345,13 @@ impl CommunityState {
                endorsed_university = excluded.endorsed_university,
                endorsed_by = excluded.endorsed_by,
                updated_at = excluded.updated_at",
-            params![user_id, university, creator_name, now()],
+            params![user_id, final_uni, creator_name, now()],
         );
         self.endorse_redeem_draft.clear();
+        self.redeem_uni_draft.clear();
         self.verification_change_unlocked = false;
         self.reload_local(user_id);
-        self.set_feedback(true, format!("已绑定校友高校：{university}"));
+        self.set_feedback(true, format!("已绑定校友高校：{final_uni}"));
     }
 
     pub fn sync_profile_drafts_from_loaded(&mut self) {
@@ -3222,9 +3452,13 @@ impl CommunityState {
     }
 
     pub fn create_pool(&mut self, user_id: &str, owner_name: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let title = self.new_pool_title.trim().to_owned();
         if title.is_empty() {
-            self.set_feedback(false, "请输入文库池名称");
+            self.set_feedback(false, "请输入文库名称");
             return;
         }
         if self.new_pool_campus_only && !self.profile.edu_verified {
@@ -3277,7 +3511,7 @@ impl CommunityState {
             ).map_err(|err| err.to_string())
         });
         if let Err(err) = result {
-            self.set_feedback(false, format!("创建文库池失败：{err}"));
+            self.set_feedback(false, format!("创建文库失败：{err}"));
             return;
         }
         self.new_pool_title.clear();
@@ -3288,7 +3522,7 @@ impl CommunityState {
         self.selected_pool_id = Some(id);
         self.selected_pool_folder_id = None;
         self.reload_local(user_id);
-        self.set_feedback(true, "已创建文库池");
+        self.set_feedback(true, "已创建文库");
     }
 
     pub fn pool_affiliation(&self) -> Option<&str> {
@@ -3313,6 +3547,10 @@ impl CommunityState {
         university_override: Option<&str>,
         user_id: &str,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let t = title.trim();
         if t.is_empty() {
             self.set_feedback(false, "文库名称不能为空");
@@ -3343,27 +3581,31 @@ impl CommunityState {
         match result {
             Ok(1) => {}
             Ok(_) => {
-                self.set_feedback(false, "更新文库池失败：无权修改或文库池已不存在");
+                self.set_feedback(false, "更新文库失败：无权修改或文库已不存在");
                 return;
             }
             Err(err) => {
-                self.set_feedback(false, format!("更新文库池失败：{err}"));
+                self.set_feedback(false, format!("更新文库失败：{err}"));
                 return;
             }
         }
         self.editing_pool_id = None;
         self.reload_local(user_id);
-        self.set_feedback(true, "已更新文库池");
+        self.set_feedback(true, "已更新文库");
     }
 
     pub fn delete_pool(&mut self, pool_id: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let res: Result<(), String> = (|| {
             let Some(db) = &mut self.db else {
                 return Err("本地数据库未打开".into());
             };
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|e| format!("删除文库池失败：{e}"))?;
+                .map_err(|e| format!("删除文库失败：{e}"))?;
             tx.execute(
                 "UPDATE blog_posts
                  SET pool_id = NULL, folder_id = NULL, folder_name = '', version = COALESCE(version, 1) + 1
@@ -3378,8 +3620,8 @@ impl CommunityState {
             tx.execute("DELETE FROM pool_comments WHERE pool_id = ?1", [pool_id])
                 .map_err(|e| format!("清理文库留言失败：{e}"))?;
             tx.execute("DELETE FROM public_pools WHERE id = ?1", [pool_id])
-                .map_err(|e| format!("删除文库池失败：{e}"))?;
-            tx.commit().map_err(|e| format!("提交删除文库池失败：{e}"))
+                .map_err(|e| format!("删除文库失败：{e}"))?;
+            tx.commit().map_err(|e| format!("提交删除文库失败：{e}"))
         })();
         if let Err(err) = res {
             self.set_feedback(false, err);
@@ -3399,7 +3641,7 @@ impl CommunityState {
             self.new_post_folder_name.clear();
         }
         self.reload_local(user_id);
-        self.set_feedback(true, "已删除文库池");
+        self.set_feedback(true, "已删除文库");
     }
 
     pub fn create_pool_folder(
@@ -3409,6 +3651,10 @@ impl CommunityState {
         name: &str,
         user_id: &str,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let name = name.trim();
         if name.is_empty() {
             return;
@@ -3428,6 +3674,10 @@ impl CommunityState {
     /// Atomically delete `folder_id` and any descendant subfolders, migrating their papers AND
     /// linked blog posts cleanly back to root (`folder_id = NULL`) so ZERO dangling references remain (fixes D10!).
     pub fn delete_pool_folder(&mut self, folder_id: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let result: Result<HashSet<String>, String> = (|| {
             let Some(db) = &mut self.db else {
                 return Err("本地数据库未打开".into());
@@ -3530,9 +3780,13 @@ impl CommunityState {
         user_id: &str,
         user_name: &str,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if let Some(pool) = self.pools.iter().find(|p| p.id == pool_id) {
             if !self.can_access_pool(pool) {
-                self.set_feedback(false, "需通过通道 1（.edu.cn）认证后方可上传到该校内私密池");
+                self.set_feedback(false, "需通过教育邮箱认证后方可上传到该校内私密池");
                 return;
             }
         }
@@ -3582,6 +3836,10 @@ impl CommunityState {
         user_id: &str,
         user_name: &str,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let mut count = 0usize;
         for file in files {
             if !file.is_file() {
@@ -3624,6 +3882,10 @@ impl CommunityState {
     }
 
     pub fn delete_pool_papers(&mut self, ids: &[String], user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if let Some(db) = &self.db {
             for id in ids {
                 let _ = db.execute("DELETE FROM public_pool_papers WHERE id = ?1", [id]);
@@ -3668,6 +3930,10 @@ impl CommunityState {
         folder_id: Option<String>,
         user_id: &str,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if paper_ids.is_empty() {
             return;
         }
@@ -3783,7 +4049,9 @@ impl CommunityState {
         if u.is_empty() {
             return false;
         }
-        (self.profile.edu_verified && self.profile.edu_university == u)
+        // 开发者权限：管理员可直接管理任意高校的校徽与背景投票
+        self.is_dev_admin
+            || (self.profile.edu_verified && self.profile.edu_university == u)
             || (self.profile.endorsed && self.profile.endorsed_university == u)
     }
 
@@ -3801,6 +4069,17 @@ impl CommunityState {
         let dst = dir.join(format!("{}.{ext}", Uuid::new_v4().simple()));
         std::fs::copy(&file, &dst).ok()?;
         Some(dst.to_string_lossy().into_owned())
+    }
+
+    pub fn crop_theme_draft(&self) -> Result<String,String> {
+        let src=Path::new(&self.theme_vote_image_draft);
+        let img=image::open(src).map_err(|e|e.to_string())?;
+        let side=img.width().min(img.height());
+        let x=((img.width()-side) as f32*self.theme_vote_focus_x).round() as u32;
+        let y=((img.height()-side) as f32*self.theme_vote_focus_y).round() as u32;
+        let out=src.with_file_name(format!("{}.png",Uuid::new_v4()));
+        img.crop_imm(x,y,side,side).thumbnail(1024,1024).save(&out).map_err(|e|e.to_string())?;
+        Ok(out.to_string_lossy().into_owned())
     }
 
     pub fn create_theme_proposal(
@@ -3856,7 +4135,7 @@ impl CommunityState {
             "system",
             &format!("【{uni}】发起文库背景限时投票（{hours} 小时）"),
             if description.trim().is_empty() {
-                "本校成员发起了文库统一背景更换提案，请前往文库池参与投票。"
+                "本校成员发起了文库统一背景更换提案，请前往文库参与投票。"
             } else {
                 description.trim()
             },
@@ -3890,6 +4169,16 @@ impl CommunityState {
         }
         self.reload_local(user_id);
         self.set_feedback(true, if approve { "已投赞成票" } else { "已投反对票" });
+    }
+
+    pub fn poll_and_settle_theme_proposals_throttled(&mut self, user_id: &str) {
+        if let Some(last) = self.last_theme_poll {
+            if last.elapsed() < Duration::from_secs(5) {
+                return;
+            }
+        }
+        self.last_theme_poll = Some(Instant::now());
+        self.poll_and_settle_theme_proposals(user_id);
     }
 
     pub fn poll_and_settle_theme_proposals(&mut self, user_id: &str) {
@@ -3972,6 +4261,10 @@ impl CommunityState {
         doi: &str,
         user_id: &str,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if let Some(db) = &self.db {
             let _ = db.execute(
                 "UPDATE public_pool_papers SET title=?1, authors=?2, year=?3, journal=?4, doi=?5, updated_at=?6 WHERE id=?7",
@@ -4004,6 +4297,10 @@ impl CommunityState {
         &mut self, pool_id: &str, user_id: &str, author_name: &str,
         content: &str, media: &[String],
     ) -> bool {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return false;
+        }
         let content = content.trim();
         if content.is_empty() && media.is_empty() {
             return false;
@@ -4046,6 +4343,10 @@ impl CommunityState {
     }
 
     pub fn delete_pool_comment(&mut self, comment_id: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if let Some(db) = &self.db {
             let _ = db.execute("DELETE FROM pool_comments WHERE id = ?1", [comment_id]);
         }
@@ -4054,6 +4355,10 @@ impl CommunityState {
     }
 
     pub fn delete_blog_comment(&mut self, comment_id: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if let Some(db) = &self.db {
             let _ = db.execute("DELETE FROM blog_comments WHERE id = ?1", [comment_id]);
         }
@@ -4070,6 +4375,10 @@ impl CommunityState {
         ref_post_id: Option<&str>,
         ref_pool_id: Option<&str>,
     ) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         if let Some(db) = &self.db {
             let existed: bool = db
                 .query_row(
@@ -4119,6 +4428,10 @@ impl CommunityState {
         user_id: &str,
         author_name: &str,
     ) -> Result<String, String> {
+        if self.is_guest_readonly() && self.new_post_visibility!="draft" {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return Err("游客仅可浏览，请先申请认证".into());
+        }
         let title = self.new_post_title.trim().to_owned();
         let body = self.new_post_body.trim().to_owned();
         if title.is_empty() || body.is_empty() {
@@ -4263,7 +4576,7 @@ impl CommunityState {
                     .map_err(|e| format!("校验关联文库失败：{e}"))?;
                 if !pool_exists {
                     synced_unbind_ver = check_unbind_only_version(&tx, true);
-                    return Err("关联的文库池已被删除，请重新选择文库或取消关联后再保存".into());
+                    return Err("关联的文库已被删除，请重新选择文库或取消关联后再保存".into());
                 }
             }
             let resolved_folder_name = if let (Some(pid), Some(fid)) = (&pool_id, &folder_id) {
@@ -4603,6 +4916,10 @@ impl CommunityState {
         content: &str, media: &[String], target_reply_author: Option<&str>,
         parent_id: Option<&str>,
     ) -> bool {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return false;
+        }
         let content = content.trim();
         if content.is_empty() && media.is_empty() {
             return false;
@@ -4666,6 +4983,10 @@ impl CommunityState {
     }
 
     pub fn toggle_like(&mut self, post_id: &str, user_id: &str, liker_name: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let mut newly_liked = false;
         if let Some(db) = &self.db {
             let existed: bool = db
@@ -4715,6 +5036,10 @@ impl CommunityState {
     }
 
     pub fn send_direct_message(&mut self, peer_name: &str, from_name: &str, user_id: &str) {
+        if self.is_guest_readonly() {
+            self.set_feedback(false,"游客仅可浏览，请先申请认证");
+            return ;
+        }
         let peer = peer_name.trim();
         let content = self.dm_input_draft.trim().to_owned();
         if peer.is_empty() || (content.is_empty() && self.dm_media_draft.is_empty()) {
@@ -4898,6 +5223,15 @@ fn base64_encode(input: &[u8]) -> String {
 fn init_local_community_db(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS verification_requests (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL,
+             user_name TEXT NOT NULL,
+             university TEXT NOT NULL,
+             note TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'pending',
+             created_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS user_verification (
              user_id TEXT PRIMARY KEY,
              edu_email TEXT NOT NULL DEFAULT '',
@@ -5504,6 +5838,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foliolab_comm3_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = CommunityState::open_store(&dir, "u1");
+        st.db.as_ref().unwrap().execute("INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university) VALUES('u1',1,'清华大学')",[]).unwrap();
+        st.reload_local("u1");
 
         // 2. Urgent deadline cap (1d, 3d, 7d, custom <= 15d = 360h)
         st.new_post_deadline_preset = 0;
@@ -5831,6 +6167,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foliolab_qa_t06_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = CommunityState::open_store(&dir, "u1");
+        st.db.as_ref().unwrap().execute("INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university) VALUES('u1',1,'清华大学')",[]).unwrap();
+        st.reload_local("u1");
 
         // Publish urgent post
         st.new_post_title = "加急帖1".into();
@@ -5988,6 +6326,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foliolab_qa_t10_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = CommunityState::open_store(&dir, "u1");
+        st.db.as_ref().unwrap().execute("INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university) VALUES('u1',1,'清华大学')",[]).unwrap();
+        st.reload_local("u1");
 
         st.new_pool_title = "目录迁移池".into();
         st.create_pool("u1", "Alice");
@@ -6038,6 +6378,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foliolab_qa_t11_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = CommunityState::open_store(&dir, "u1");
+        st.db.as_ref().unwrap().execute("INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university) VALUES('u1',1,'清华大学')",[]).unwrap();
+        st.reload_local("u1");
 
         // T11: Two same-title papers with DIFFERENT DOIs must NEVER collide
         st.new_pool_title = "DOI校验池".into();
@@ -6126,6 +6468,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foliolab_qa_r3_d10_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st_main = CommunityState::open_store(&dir, "u1");
+        st_main.db.as_ref().unwrap().execute("INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university) VALUES('u1',1,'清华大学')",[]).unwrap();
+        st_main.reload_local("u1");
 
         st_main.new_pool_title = "待删文库".into();
         st_main.create_pool("u1", "Alice");
@@ -6316,6 +6660,23 @@ mod tests {
         std::fs::write(&txt, b"text").unwrap();
         assert!(copy_attachment(&txt, &out_dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_cannot_submit_or_lose_text(){
+        let dir=std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut st=CommunityState::open_store(&dir,"guest");
+        st.pool_comment_draft="保留文字".into();
+        st.add_pool_comment("p","guest","shiscool");
+        assert_eq!(st.pool_comment_draft,"保留文字");
+        assert!(!st.submit_post_comment("post","guest","shiscool","test",&[],None,None));
+        st.new_post_title="guest post".into();
+        st.new_post_body="content".into();
+        st.new_post_visibility="public".into();
+        assert!(st.publish_post_checked("guest","shiscool").is_err());
+        assert_eq!(st.new_post_body,"content");
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

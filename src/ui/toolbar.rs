@@ -314,25 +314,13 @@ impl PaperApp {
                     p
                 };
                 ui.horizontal_centered(|ui| {
-                    if self.lan.active.is_none() && !self.selected_ids.is_empty() {
+                    if !self.selected_ids.is_empty() {
                         self.selection_menu(ui, &p, is_zh);
                     } else {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} {}",
-                                if self.lan.active.is_some() {
-                                    self.lan
-                                        .papers
-                                        .iter()
-                                        .filter(|p| {
-                                            p.deleted_at.is_some() == self.lan.trash
-                                                && (self.lan.folder.is_none()
-                                                    || self.lan.folder == p.folder_id)
-                                        })
-                                        .count()
-                                } else {
-                                    self.papers.len()
-                                },
+                                self.papers.len(),
                                 tr(self.language, "count")
                             ))
                             .size(TEXT_SM)
@@ -393,6 +381,80 @@ impl PaperApp {
                         self.show_settings_modal = true;
                     }
                     ui.separator();
+                    if let Some(change) = self.pending_moves.last() {
+                        let move_label = match change {
+                            PendingMove::Local {
+                                removed,
+                                added,
+                                target,
+                            } => {
+                                let target_name = self
+                                    .collections
+                                    .iter()
+                                    .find(|c| Some(c.id) == *target)
+                                    .map_or_else(|| "文库".to_owned(), |c| self.collection_display_name(c));
+                                if !removed.is_empty() {
+                                    format!("已移动 {} 篇 → {}", removed.len(), target_name)
+                                } else {
+                                    format!("已复制 {} 篇 → {}", added.len(), target_name)
+                                }
+                            }
+                            PendingMove::CollectionMove { id, new_parent, .. } => {
+                                let name = self
+                                    .collections
+                                    .iter()
+                                    .find(|c| c.id == *id)
+                                    .map_or_else(|| "合集".to_owned(), |c| self.collection_display_name(c));
+                                let dst = new_parent
+                                    .and_then(|pid| self.collections.iter().find(|c| c.id == pid))
+                                    .map_or_else(|| "顶层根目录".to_owned(), |c| self.collection_display_name(c));
+                                format!("已移动合集「{name}」→ {dst}")
+                            }
+                            PendingMove::CollectionRename {
+                                old_name, new_name, ..
+                            } => format!("已重命名合集「{old_name}」→「{new_name}」"),
+                            PendingMove::Group(gp, _) => format!("群组移动 · {}", gp.title),
+                            PendingMove::GroupFolderMove { .. } => "已调整群组文件夹层级".to_owned(),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(move_label).size(TEXT_SM).color(p.muted),
+                            )
+                            .truncate(),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if is_zh { "撤销" } else { "Undo" })
+                                        .size(TEXT_XS)
+                                        .color(p.ink),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0_f32, p.hairline)),
+                            )
+                            .on_hover_text("Ctrl+Z")
+                            .clicked()
+                        {
+                            if let Err(e) = self.undo_move() {
+                                self.set_notice(NoticeKind::Error, e);
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if is_zh { "确认" } else { "Keep" })
+                                        .size(TEXT_XS)
+                                        .color(p.muted),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.pending_moves.pop();
+                        }
+                        ui.separator();
+                    }
                     let (msg_fg, msg_bg, dot_color) = match self.notice_kind {
                         NoticeKind::Success => (p.success, p.success_tint, p.success),
                         NoticeKind::Error => (p.error, p.error_tint, p.error),

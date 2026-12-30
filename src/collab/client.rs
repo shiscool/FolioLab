@@ -262,6 +262,14 @@ pub(crate) fn auth_login(
     Ok((ep.host_port, resp))
 }
 
+pub(crate) fn verification_call(addr:&str,token:&str,path:&str,body:&serde_json::Value)->Result<serde_json::Value,String>{
+    let ep=parse_endpoint(addr)?;
+    let request=Request::post(path).header(header::HOST,&ep.host_port)
+        .header("X-Auth-Token",token).header(header::CONTENT_TYPE,"application/json")
+        .body(Body::from(body.to_string())).map_err(|e|e.to_string())?;
+    transport::run(json_response(&ep.host_port,request))
+}
+
 pub(crate) fn auth_groups(
     server_addr: &str,
     auth_token: &str,

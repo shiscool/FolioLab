@@ -105,6 +105,15 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
              password_hash TEXT NOT NULL,
              created_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS developer_binding (
+             singleton INTEGER PRIMARY KEY CHECK(singleton=1), user_id TEXT REFERENCES accounts(user_id)
+         );
+         INSERT OR IGNORE INTO developer_binding VALUES(1,(SELECT user_id FROM accounts WHERE username='shiscool'));
+         CREATE TABLE IF NOT EXISTS verification_requests (
+             id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES accounts(user_id),university TEXT NOT NULL,
+             note TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS pending_verification ON verification_requests(user_id) WHERE status='pending';
          CREATE TABLE IF NOT EXISTS sessions (
              token TEXT PRIMARY KEY,
              user_id TEXT NOT NULL,
@@ -290,6 +299,7 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route("/api/auth/groups", get(handle_auth_groups))
         .route("/api/auth/profile", post(handle_auth_profile))
         .route("/api/auth/logout", post(handle_auth_logout))
+        .route("/api/community/verification", post(handle_verification))
         .route("/api/community/profile", get(handle_community_profile))
         .route("/api/auth/edu/send-code", post(handle_edu_send_code))
         .route("/api/auth/edu/verify", post(handle_edu_verify))
@@ -1004,6 +1014,71 @@ fn hash_otp(user_id: &str, code: &str) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// 开发者权限只绑定升级前已存在的账号。显示名、客户端标志及后注册的同名账号均无效。
+fn developer(db:&Connection, uid:&str)->bool {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM developer_binding WHERE user_id=?1)",[uid],|r|r.get(0)).unwrap_or(false)
+}
+fn can_contribute(db:&Connection,uid:&str)->bool {
+    let profile=load_verification_profile(db,uid);
+    profile.edu_verified || profile.endorsed || developer(db,uid)
+}
+
+async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
+    Json(req):Json<serde_json::Value>)->Response {
+    use serde_json::json;
+    let inner=cloud.inner.lock().unwrap();
+    let db=&inner.accounts_db;
+    let Some((_,acc))=account_by_token(db,&headers) else {
+        return (StatusCode::UNAUTHORIZED,"请先登录").into_response();
+    };
+    let uid=&acc.user_id;
+    let admin=developer(db,uid);
+    let field=|key:&str| req[key].as_str().unwrap_or("").trim();
+    let result=(|| -> rusqlite::Result<serde_json::Value>{
+        let tx=db.unchecked_transaction()?;
+        match field("action"){
+            "apply" if !can_contribute(&tx,uid) && !field("university").is_empty()
+                && field("university").len()<=256 && field("note").len()<=4096 => {
+                if tx.execute("INSERT OR IGNORE INTO verification_requests(id,user_id,university,note,created_at) VALUES(?1,?2,?3,?4,?5)",
+                    params![Uuid::new_v4().to_string(),uid,field("university"),field("note"),now()])?!=1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+            action @ ("approve"|"reject") if admin => {
+                let (target,uni):(String,String)=tx.query_row("SELECT user_id,university FROM verification_requests WHERE id=?1 AND status='pending'",[field("id")],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                if action=="approve" {
+                    if can_contribute(&tx,&target){return Err(rusqlite::Error::QueryReturnedNoRows);}
+                    tx.execute("INSERT INTO user_verification(user_id,endorsed,endorsed_university,endorsed_by,updated_at)
+                        VALUES(?1,1,?2,'管理员认证',?3) ON CONFLICT(user_id) DO UPDATE SET endorsed=1,endorsed_university=excluded.endorsed_university,endorsed_by=excluded.endorsed_by,updated_at=excluded.updated_at",params![target,uni,now()])?;
+                }
+                tx.execute("UPDATE verification_requests SET status=?1 WHERE id=?2",params![action,field("id")])?;
+            }
+            "revoke" => {
+                if tx.execute("UPDATE endorse_codes SET used_count=max_uses WHERE creator_user_id=?1 AND code=?2 AND used_count<max_uses",params![uid,field("code")])?!=1 {return Err(rusqlite::Error::QueryReturnedNoRows);}
+            }
+            "clear" if !admin=>{
+                tx.execute("UPDATE user_verification SET edu_email='',edu_verified=0,edu_university='',endorsed=0,endorsed_university='',endorsed_by='',endorsed_lab='' WHERE user_id=?1",[uid])?;
+            }
+            "status"=>{},
+            _=>return Err(rusqlite::Error::InvalidQuery)
+        }
+        let requests=tx.prepare("SELECT v.id,v.user_id,a.display_name,v.university,v.note,v.status,v.created_at FROM verification_requests v JOIN accounts a ON a.user_id=v.user_id WHERE (?1 AND v.status='pending') OR v.user_id=?2 ORDER BY v.created_at DESC")?
+            .query_map(params![admin,uid],|r|Ok(json!({"id":r.get::<_,String>(0)?,"user_id":r.get::<_,String>(1)?,"user_name":r.get::<_,String>(2)?,"university":r.get::<_,String>(3)?,"note":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"created_at":r.get::<_,String>(6)?})))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let codes=tx.prepare("SELECT code,university,lab_name,creator_name,max_uses,used_count,created_at FROM endorse_codes WHERE creator_user_id=?1 ORDER BY created_at DESC")?
+            .query_map([uid],|r|Ok(EndorseCodeRecord{code:r.get(0)?,university:r.get(1)?,lab_name:r.get(2)?,creator_name:r.get(3)?,max_uses:r.get(4)?,used_count:r.get(5)?,created_at:r.get(6)?}))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(json!({"admin":admin,"profile":load_verification_profile(db,uid),"requests":requests,"codes":codes}))
+    })();
+    match result{
+        Ok(v)=>Json(v).into_response(),
+        Err(rusqlite::Error::InvalidQuery)=>(StatusCode::FORBIDDEN,"无权操作或申请信息不完整").into_response(),
+        Err(rusqlite::Error::QueryReturnedNoRows)=>(StatusCode::CONFLICT,"已提交或状态已变化，请刷新").into_response(),
+        Err(_)=>(StatusCode::INTERNAL_SERVER_ERROR,"认证数据保存失败").into_response()
+    }
+}
+
 async fn handle_community_profile(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
     let inner = cloud.inner.lock().unwrap();
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
@@ -1011,6 +1086,24 @@ async fn handle_community_profile(State(cloud): State<CloudState>, headers: Head
     };
     Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
 }
+
+#[cfg(feature="server-only")]
+fn deliver_otp(to:&str,code:&str)->Result<(),Box<dyn std::error::Error>>{
+    use lettre::{Message,SmtpTransport,Transport,transport::smtp::authentication::Credentials};
+    let host=std::env::var("FOLIOLAB_SMTP_HOST")?;
+    let user=std::env::var("FOLIOLAB_SMTP_USER")?;
+    let pass=std::env::var("FOLIOLAB_SMTP_PASS")?;
+    let port=std::env::var("FOLIOLAB_SMTP_PORT").unwrap_or_else(|_|"465".into()).parse::<u16>()?;
+    let from=std::env::var("FOLIOLAB_SMTP_FROM").unwrap_or_else(|_|user.clone());
+    let message=Message::builder().from(from.parse()?).to(to.parse()?).subject("FolioLab 教育邮箱认证")
+        .body(format!("验证码为 {code}，10 分钟内有效。如非本人申请，请忽略此邮件。"))?;
+    let transport=if port==465 {SmtpTransport::relay(&host)?} else {SmtpTransport::starttls_relay(&host)?};
+    transport.port(port).credentials(Credentials::new(user,pass)).build().send(&message)?;
+    Ok(())
+}
+
+#[cfg(not(feature="server-only"))]
+fn deliver_otp(_: &str,_:&str)->Result<(),()> {Err(())}
 
 async fn handle_edu_send_code(
     State(cloud): State<CloudState>,
@@ -1027,6 +1120,7 @@ async fn handle_edu_send_code(
     };
     let code = generate_6digit_code();
     let expires_at = chrono::Utc::now().timestamp() + 600;
+    {
     let inner = cloud.inner.lock().unwrap();
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
@@ -1044,22 +1138,15 @@ async fn handle_edu_send_code(
     ) {
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
-    let smtp_configured = std::env::var("FOLIOLAB_SMTP_HOST")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    let (delivery_mode, preview_code, message) = if smtp_configured {
-        (
-            "smtp".to_owned(),
-            None,
-            format!("验证码已发送至 {edu_email}（10 分钟内有效）。"),
-        )
-    } else {
-        (
-            "local_preview".to_owned(),
-            Some(code.clone()),
-            format!("服务器未配置 SMTP 发信，已生成测试验证码（10 分钟内有效）：{code}"),
-        )
-    };
+    }
+    let recipient=edu_email.clone();
+    let sent=tokio::task::spawn_blocking(move||deliver_otp(&recipient,&code).is_ok()).await;
+    if !matches!(sent,Ok(true)){
+        return (StatusCode::SERVICE_UNAVAILABLE,"验证码未能发送，请检查服务器邮件配置或申请管理员审核").into_response();
+    }
+    let delivery_mode="smtp".to_owned();
+    let preview_code=None;
+    let message=format!("验证码已发送至 {edu_email}（10 分钟内有效）");
     Json(EduSendCodeResponse {
         ok: true,
         university,
@@ -1132,26 +1219,28 @@ async fn handle_endorse_create(
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
     let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
-    if !prof.edu_verified || prof.edu_university.is_empty() {
-        return (
-            StatusCode::FORBIDDEN,
-            "需先通过通道 1（.edu.cn 教育邮箱认证）后，方可签发本校/本实验室校友背书邀请码。",
-        )
-            .into_response();
-    }
+    let admin=developer(&inner.accounts_db,&acc.user_id);
+    let max_uses=if admin {max_uses} else {1};
+    let university=if admin {
+        if req.university.trim().is_empty() {"不限高校（受邀者自选）".to_string()} else {req.university.trim().to_string()}
+    } else if prof.edu_verified && !prof.edu_university.is_empty(){prof.edu_university}
+    else if prof.endorsed && !prof.endorsed_university.is_empty(){prof.endorsed_university}
+    else {return (StatusCode::FORBIDDEN,"请先完成认证").into_response();};
     let raw = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
     let code = format!("FL-{}-{}", &raw[..4], &raw[4..8]);
     let ts = now();
-    if let Err(err) = inner.accounts_db.execute(
+    match inner.accounts_db.execute(
         "INSERT INTO endorse_codes(code, creator_user_id, creator_name, university, lab_name, max_uses, used_count, created_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-        params![code, acc.user_id, acc.display_name, prof.edu_university, lab_name, max_uses, ts],
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7 WHERE ?8 OR NOT EXISTS(SELECT 1 FROM endorse_codes WHERE creator_user_id=?2)",
+        params![code, acc.user_id, acc.display_name, university, lab_name, max_uses, ts,admin],
     ) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        Ok(1)=>{},
+        Ok(_)=>return (StatusCode::CONFLICT,"每人只能生成一个邀请码").into_response(),
+        Err(err)=>return (StatusCode::INTERNAL_SERVER_ERROR,err.to_string()).into_response(),
     }
     Json(EndorseCodeRecord {
         code,
-        university: prof.edu_university,
+        university,
         lab_name,
         creator_name: acc.display_name,
         max_uses,
@@ -1189,12 +1278,14 @@ async fn handle_endorse_redeem(
     if used_count >= max_uses {
         return (StatusCode::BAD_REQUEST, "该邀请码使用次数已用尽。").into_response();
     }
-    let _ = inner.accounts_db.execute(
-        "UPDATE endorse_codes SET used_count = used_count + 1 WHERE code = ?1",
-        [&code],
-    );
+    let university=if university=="不限高校（受邀者自选）" {req.university.trim().to_owned()} else {university};
+    if university.is_empty() || university.len()>256 {return (StatusCode::BAD_REQUEST,"请填写高校").into_response();}
+    let Ok(tx)=inner.accounts_db.unchecked_transaction() else {return StatusCode::INTERNAL_SERVER_ERROR.into_response();};
+    if !matches!(tx.execute("UPDATE endorse_codes SET used_count=used_count+1 WHERE code=?1 AND used_count<max_uses AND creator_user_id<>?2",params![code,acc.user_id]),Ok(1)){
+        return (StatusCode::CONFLICT,"邀请码已失效或不能自用").into_response();
+    }
     let ts = now();
-    let _ = inner.accounts_db.execute(
+    if tx.execute(
         "INSERT INTO user_verification(user_id, endorsed, endorsed_university, endorsed_lab, endorsed_by, updated_at)
          VALUES(?1, 1, ?2, ?3, ?4, ?5)
          ON CONFLICT(user_id) DO UPDATE SET
@@ -1204,7 +1295,7 @@ async fn handle_endorse_redeem(
            endorsed_by = excluded.endorsed_by,
            updated_at = excluded.updated_at",
         params![acc.user_id, university, lab_name, creator_name, ts],
-    );
+    ).and_then(|_|tx.commit()).is_err(){return StatusCode::INTERNAL_SERVER_ERROR.into_response();}
     Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
 }
 
@@ -1307,7 +1398,7 @@ async fn handle_create_pool(
 ) -> Response {
     let title = req.title.trim().to_owned();
     if title.is_empty() || title.chars().count() > 80 {
-        return (StatusCode::BAD_REQUEST, "文库池名称需为 1–80 字。").into_response();
+        return (StatusCode::BAD_REQUEST, "文库名称需为 1–80 字。").into_response();
     }
     let visibility = if req.visibility == "campus_verified" {
         "campus_verified".to_owned()
@@ -1318,11 +1409,14 @@ async fn handle_create_pool(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
+    if !can_contribute(&inner.accounts_db,&acc.user_id) {
+        return (StatusCode::FORBIDDEN,"游客仅可浏览，请先申请认证").into_response();
+    }
     let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
     if visibility == "campus_verified" && !prof.edu_verified {
         return (
             StatusCode::FORBIDDEN,
-            "创建「仅本校已认证成员可见」的校内私密池需先通过通道 1（.edu.cn 教育邮箱认证）。",
+            "创建「仅本校已认证成员可见」的校内私密池需先通过教育邮箱（.edu.cn 教育邮箱认证）。",
         )
             .into_response();
     }
@@ -1388,14 +1482,14 @@ async fn handle_list_pool_papers(
         .optional()
         .unwrap_or(None);
     let Some((visibility, pool_uni)) = pool_meta else {
-        return (StatusCode::NOT_FOUND, "文库池不存在。").into_response();
+        return (StatusCode::NOT_FOUND, "文库不存在。").into_response();
     };
     // Strict Channel 1 gate for campus_verified pools
     if visibility == "campus_verified" {
         let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
             return (
                 StatusCode::FORBIDDEN,
-                "该校内私密池仅对本校 .edu.cn 已认证成员开放，请先登录并完成通道 1 认证。",
+                "该校内私密池仅对本校 .edu.cn 已认证成员开放，请先登录并完成教育邮箱 认证。",
             )
                 .into_response();
         };
@@ -1403,7 +1497,7 @@ async fn handle_list_pool_papers(
         if !prof.edu_verified || prof.edu_university != pool_uni {
             return (
                 StatusCode::FORBIDDEN,
-                format!("该校内私密池仅对「{pool_uni}」通过通道 1（.edu.cn 教育邮箱）认证的成员可见。"),
+                format!("该校内私密池仅对「{pool_uni}」通过教育邮箱（.edu.cn 教育邮箱）认证的成员可见。"),
             )
                 .into_response();
         }
@@ -1456,6 +1550,9 @@ async fn handle_add_pool_paper(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
+    if !can_contribute(&inner.accounts_db,&acc.user_id) {
+        return (StatusCode::FORBIDDEN,"游客仅可浏览，请先申请认证").into_response();
+    }
     let pool_meta: Option<(String, String)> = inner
         .accounts_db
         .query_row(
@@ -1466,14 +1563,14 @@ async fn handle_add_pool_paper(
         .optional()
         .unwrap_or(None);
     let Some((visibility, pool_uni)) = pool_meta else {
-        return (StatusCode::NOT_FOUND, "文库池不存在。").into_response();
+        return (StatusCode::NOT_FOUND, "文库不存在。").into_response();
     };
     if visibility == "campus_verified" {
         let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
         if !prof.edu_verified || prof.edu_university != pool_uni {
             return (
                 StatusCode::FORBIDDEN,
-                format!("仅「{pool_uni}」通过通道 1（.edu.cn）认证的成员可向该校内私密池投稿。"),
+                format!("仅「{pool_uni}」通过教育邮箱（.edu.cn）认证的成员可向该校内私密池投稿。"),
             )
                 .into_response();
         }
@@ -1713,6 +1810,9 @@ async fn handle_create_post(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
+    if visibility!="draft" && !can_contribute(&inner.accounts_db,&acc.user_id) {
+        return (StatusCode::FORBIDDEN,"游客仅可浏览，请先申请认证").into_response();
+    }
     for sql in [
         "ALTER TABLE blog_posts ADD COLUMN folder_id TEXT",
         "ALTER TABLE blog_posts ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''",
@@ -1844,6 +1944,9 @@ async fn handle_create_comment(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
+    if !can_contribute(&inner.accounts_db,&acc.user_id) {
+        return (StatusCode::FORBIDDEN,"游客仅可浏览，请先申请认证").into_response();
+    }
     let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
     let id = Uuid::new_v4().to_string();
     let ts = now();
@@ -1894,6 +1997,9 @@ async fn handle_toggle_like(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
+    if !can_contribute(&inner.accounts_db,&acc.user_id) {
+        return (StatusCode::FORBIDDEN,"游客仅可浏览，请先申请认证").into_response();
+    }
     let existed: bool = inner
         .accounts_db
         .query_row(

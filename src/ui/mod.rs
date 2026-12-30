@@ -95,7 +95,6 @@ impl PaperApp {
     }
 
     fn workspace_buttons(&mut self, ui: &mut egui::Ui, p:&ThemePalette, is_zh:bool) {
-        use crate::theme::Workspace;
         // 1. App Logo first
         let (logo_rect, logo_resp) =
             ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::click());
@@ -133,12 +132,6 @@ impl PaperApp {
             self.sidebar_collapsed = !self.sidebar_collapsed;
         }
         // 3. Workspace switchers: Library, Groups, Public Community
-        let current = if self.lan.active.is_some() { Workspace::Groups } else { Workspace::Library };
-        match crate::theme::workspace_buttons(ui,p,is_zh,Some(current)) {
-            Some(Workspace::Library) => self.lan.personal(),
-            Some(Workspace::Groups) => self.go_to_group(),
-            None => {}
-        }
         if self.reader_hidden && self.reader.is_some() {
             let tabs = self.reader_tab_count();
             if icon_button(
@@ -183,6 +176,15 @@ impl PaperApp {
             }
         }
     }
+    #[cfg(test)]
+    pub(super) fn draw_group_components(&mut self,ctx:&egui::Context){
+        let p=crate::theme::ThemePalette::for_mode(false);
+        egui::SidePanel::left("test_group_tree").exact_width(225.).show(ctx,|ui|self.group_sidebar(ui,&p,true));
+        self.group_toolbar(ctx,&p,true);
+        self.group_library(ctx,&p,true);
+        self.group_dialogs(ctx,&p,true);
+    }
+
     pub(super) fn draw_frame(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.persist_main_window_rect(ctx);
@@ -203,11 +205,7 @@ impl PaperApp {
             .groups
             .iter()
             .map(|g| {
-                let members = self
-                    .lan
-                    .members
-                    .get(&g.id)
-                    .map(|m| m.len())
+                let members = self.lan.member_totals.get(&g.id).copied()
                     .unwrap_or(0)
                     .max(1);
                 let owner = if g.role == "host" {
@@ -351,24 +349,15 @@ impl PaperApp {
             }
         }
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O)) {
-            if self.lan.active.is_some() {
-                self.pick_group_files();
-            } else {
-                self.import_pdfs();
-            }
+            self.import_pdfs();
         }
-        if self.lan.active.is_none()
-            && ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::S))
+        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::S))
         {
             if let Err(error) = self.save_selected() {
                 self.notice = error;
             }
         }
-        if self.lan.active.is_none() {
-            self.paper_shortcuts(ctx);
-        } else {
-            self.group_shortcuts(ctx);
-        }
+        self.paper_shortcuts(ctx);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let dropped_paths: Vec<PathBuf> = dropped
             .into_iter()
@@ -379,106 +368,14 @@ impl PaperApp {
             })
             .collect();
         if !dropped_paths.is_empty() {
-            if let Some(group) = self.lan.active.clone() {
-                if !self.lan.trash {
-                    self.upload_files(&group, self.lan.folder.clone(), dropped_paths);
-                }
-            } else {
-                self.queue_import(dropped_paths);
-            }
+            self.queue_import(dropped_paths);
         }
-
-        if self.lan.active.is_some() {
-            self.group_toolbar(ctx, &p, is_zh);
-        } else {
-            self.toolbar(ctx, p, is_zh);
-        }
+        self.toolbar(ctx, p, is_zh);
         self.sidebar(ctx, p, is_zh);
         self.clear_stale_selection();
-        if self.lan.active.is_none() {
-            self.details_panel(ctx, p, is_zh);
-        }
+        self.details_panel(ctx, p, is_zh);
         self.status_bar(ctx, p, is_zh);
-        if let Some(change) = self.pending_moves.last() {
-            let label = match change {
-                PendingMove::Local {
-                    removed,
-                    added,
-                    target,
-                } => {
-                    let target_name = self
-                        .collections
-                        .iter()
-                        .find(|c| Some(c.id) == *target)
-                        .map_or_else(|| "文库".to_owned(), |c| self.collection_display_name(c));
-                    if !removed.is_empty() {
-                        format!("已移动 {} 篇 → {}", removed.len(), target_name)
-                    } else {
-                        format!("已复制 {} 篇 → {}", added.len(), target_name)
-                    }
-                }
-                PendingMove::CollectionMove { id, new_parent, .. } => {
-                    let name = self
-                        .collections
-                        .iter()
-                        .find(|c| c.id == *id)
-                        .map_or_else(|| "合集".to_owned(), |c| self.collection_display_name(c));
-                    let dst = new_parent
-                        .and_then(|pid| self.collections.iter().find(|c| c.id == pid))
-                        .map_or_else(|| "顶层根目录".to_owned(), |c| self.collection_display_name(c));
-                    format!("已移动合集「{name}」→ {dst}")
-                }
-                PendingMove::CollectionRename {
-                    old_name, new_name, ..
-                } => format!("已重命名合集「{old_name}」→「{new_name}」"),
-                PendingMove::Group(p, _) => format!("群组移动 · {}", p.title),
-                PendingMove::GroupFolderMove { .. } => "已调整群组文件夹层级".to_owned(),
-            };
-            egui::TopBottomPanel::bottom("move_review")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(p.sidebar)
-                        .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                        .inner_margin(egui::Margin::symmetric(14, 6)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if compact_button(ui, &p, if is_zh { "确认" } else { "Keep" }).clicked() {
-                            self.pending_moves.pop();
-                        }
-                        if secondary_button(ui, &p, if is_zh { "撤销 (Ctrl+Z)" } else { "Undo" })
-                            .clicked()
-                        {
-                            if let Err(e) = self.undo_move() {
-                                self.set_notice(NoticeKind::Error, e);
-                            }
-                        }
-                        if !self.redo_moves.is_empty()
-                            && secondary_button(
-                                ui,
-                                &p,
-                                if is_zh { "重做 (Ctrl+Y)" } else { "Redo" },
-                            )
-                            .clicked()
-                        {
-                            if let Err(e) = self.redo_move() {
-                                self.set_notice(NoticeKind::Error, e);
-                            }
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(label).size(TEXT_SM).color(p.muted),
-                            )
-                            .truncate(),
-                        );
-                    });
-                });
-        }
-        if self.lan.active.is_some() {
-            self.group_library(ctx, &p, is_zh);
-        } else {
-            self.paper_list(ctx, p, is_zh);
-        }
+        self.paper_list(ctx, p, is_zh);
         self.modals(ctx, p, is_zh);
         self.group_dialogs(ctx, &p, is_zh);
         self.ai_windows(ctx, &p, is_zh);
@@ -495,4 +392,13 @@ impl PaperApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
+}
+
+fn select_rename_text(response:&egui::Response,len:usize){
+    use egui::text::{CCursor,CCursorRange};
+    if let Some(mut state)=egui::TextEdit::load_state(&response.ctx,response.id){
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0),CCursor::new(len))));
+        state.store(&response.ctx,response.id);
+    }
+    response.request_focus();
 }

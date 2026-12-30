@@ -792,3 +792,49 @@ fn qa_r2_t08_cloud_server_blog_visibility_and_v3_validation() {
 
     drop(srv);
 }
+
+#[test]
+fn developer_binding_guest_review_and_invite_limits() {
+    use super::cloud_server::start_test_cloud_server;
+    use serde_json::json;
+    let lab=Lab::new();
+    let dir=lab.root.join("verification");
+    let server=start_test_cloud_server(&dir,None).unwrap();
+    let register=|name:&str|auth_register(&server.addr,&AuthRegisterRequest{
+        username:name.into(),password:"examplePass123".into(),display_name:"shiscool".into(),
+        user_color:"#1F6E5C".into(),existing_user_id:None,claim_proofs:vec![]
+    }).unwrap().1;
+    let admin=register("shiscool");
+    let guest=register("guest01");
+    let student=register("student01");
+    let endpoint="/api/community/verification";
+    let status=json!({"action":"status"});
+    assert_eq!(verification_call(&server.addr,&admin.auth_token,endpoint,&status).unwrap()["admin"],false);
+    drop(server);
+    // Simulate upgrading a database that already contained the developer account.
+    let db=rusqlite::Connection::open(dir.join("accounts.sqlite3")).unwrap();
+    db.execute("DROP TABLE developer_binding",[]).unwrap();
+    drop(db);
+    let srv=start_test_cloud_server(&dir,None).unwrap();
+    let call=|who:&AuthResponse,path:&str,req|verification_call(&srv.addr,&who.auth_token,path,&req);
+    assert_eq!(call(&admin,endpoint,status.clone()).unwrap()["admin"],true);
+    assert_eq!(call(&guest,endpoint,status.clone()).unwrap()["admin"],false);
+    let create="/api/auth/endorse/create";
+    let invite=json!({"lab_name":"","max_uses":9});
+    assert!(call(&guest,create,invite.clone()).is_err());
+    let applied=call(&guest,endpoint,json!({"action":"apply","university":"清华大学"})).unwrap();
+    let approve=json!({"action":"approve","id":applied["requests"][0]["id"]});
+    assert!(call(&student,endpoint,approve.clone()).is_err());
+    call(&admin,endpoint,approve.clone()).unwrap();
+    assert!(call(&admin,endpoint,approve).is_err());
+    let code=call(&guest,create,invite.clone()).unwrap();
+    assert_eq!(code["max_uses"],1);
+    call(&guest,endpoint,json!({"action":"revoke","code":code["code"]})).unwrap();
+    assert!(call(&guest,create,invite.clone()).is_err());
+    let cross=call(&admin,create,invite.clone()).unwrap();
+    call(&admin,create,invite).unwrap();
+    let redeem="/api/auth/endorse/redeem";
+    assert!(call(&student,redeem,json!({"code":cross["code"]})).is_err());
+    let profile=call(&student,redeem,json!({"code":cross["code"],"university":"北京大学"})).unwrap();
+    assert_eq!(profile["endorsed_university"],"北京大学");
+}

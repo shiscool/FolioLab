@@ -218,8 +218,7 @@ impl PaperApp {
                             );
                             if self.sidebar_library_open {
                                 ui.add_space(4.0);
-                                let all_active = self.lan.active.is_none()
-                                    && self.selected_collection.is_none()
+                                let all_active = self.selected_collection.is_none()
                                     && self.status_filter.is_none()
                                     && self.tag_filter.is_none()
                                     && !self.show_trash
@@ -240,7 +239,7 @@ impl PaperApp {
                                     }
                                 }
                                 if all_item.clicked() {
-                                    self.lan.personal();
+
                                     self.selected_collection = None;
                                     self.status_filter = None;
                                     self.tag_filter = None;
@@ -298,8 +297,7 @@ impl PaperApp {
                                         "read" => Some("Read"),
                                         _ => None,
                                     };
-                                    let active = self.lan.active.is_none()
-                                        && self.selected_collection.is_none()
+                                    let active = self.selected_collection.is_none()
                                         && self.tag_filter.is_none()
                                         && self.show_recent == recent
                                         && self.show_duplicates == duplicates
@@ -320,7 +318,7 @@ impl PaperApp {
                                     )
                                     .clicked()
                                     {
-                                        self.lan.personal();
+
                                         self.selected_collection = None;
                                         self.tag_filter = None;
                                         self.show_recent = recent;
@@ -332,7 +330,7 @@ impl PaperApp {
                             }
 
                             ui.add_space(10.0);
-                            self.group_sidebar(ui, &p, is_zh);
+
                             ui.add_space(10.0);
                             let col_hdr_rect = {
                                 let before = ui.cursor().min;
@@ -417,8 +415,7 @@ impl PaperApp {
                                         .pending_ai_links
                                         .iter()
                                         .any(|&(_, cid)| cid == collection.id);
-                                    let selected = self.lan.active.is_none()
-                                        && self.selected_collection == Some(collection.id);
+                                    let selected = self.selected_collection == Some(collection.id);
                                     let display_name = self.collection_display_name(&collection);
 
                                     let indent = (depth.min(4) as f32) * 14.0;
@@ -536,7 +533,7 @@ impl PaperApp {
                                             }
                                         }
                                         let icon_x = rect.left() + 24.0 + indent;
-                                        let icon_color = if selected { p.primary } else { p.muted };
+                                        let icon_color = super::paper_list::folder_depth_color(depth, &p);
                                         paint_icon(
                                             ui.painter(),
                                             egui::Rect::from_center_size(
@@ -588,8 +585,9 @@ impl PaperApp {
                                             self.expanded_collections.insert(collection.id);
                                         }
                                     } else if response.clicked() {
-                                        self.lan.personal();
+
                                         self.selected_collection = Some(collection.id);
+                                        self.f2_focus_collection = true;
                                         // Unified with Group folder interaction:
                                         // first click selects & expands; second click on already-selected expanded folder collapses.
                                         if has_children {
@@ -666,6 +664,7 @@ impl PaperApp {
                                         .clicked()
                                         {
                                             self.rename_collection_id = Some(collection.id);
+                                            self.rename_collection_focus_pending=true;
                                             self.new_collection_name =
                                                 self.collection_display_name(&collection);
                                             ui.close_menu();
@@ -782,59 +781,88 @@ impl PaperApp {
                                         }
                                     });
                                     if self.rename_collection_id == Some(collection.id) {
-                                        centered_row(ui, |ui| {
-                                            ui.add_space(indent + 12.0);
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.new_collection_name,
-                                                )
-                                                .desired_width((panel_w - indent - 88.0).max(50.0)),
-                                            );
-                                            if ui
-                                                .small_button(tr(self.language, "save_short"))
-                                                .clicked()
-                                            {
-                                                let name = self.new_collection_name.clone();
-                                                if let Err(error) =
-                                                    self.rename_collection(collection.id, &name)
-                                                {
-                                                    self.set_notice(NoticeKind::Error, error);
+                                        let panel_w = ui.available_width().min(panel_w);
+                                        let row_indent = (indent + 8.0).min((panel_w - 110.0).max(0.0));
+                                        let input_w = (panel_w - row_indent - 66.0).clamp(44.0, 220.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(panel_w, 28.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(panel_w);
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if row_indent > 0.0 {
+                                                    ui.add_space(row_indent);
                                                 }
-                                            }
-                                            if ui.small_button("×").clicked() {
-                                                self.rename_collection_id = None;
-                                            }
-                                        });
+                                                let te = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.new_collection_name,
+                                                    )
+                                                    .desired_width(input_w),
+                                                );
+                                                if std::mem::take(&mut self.rename_collection_focus_pending) {
+                                                    super::select_rename_text(&te,self.new_collection_name.chars().count());
+                                                }
+                                                let enter = !crate::win_hooks::is_ime_composing()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                    && (te.has_focus() || te.lost_focus());
+                                                let esc = !crate::win_hooks::is_ime_composing()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                                if ui.small_button("✓").clicked() || enter {
+                                                    let name = self.new_collection_name.clone();
+                                                    if let Err(error) =
+                                                        self.rename_collection(collection.id, &name)
+                                                    {
+                                                        self.set_notice(NoticeKind::Error, error);
+                                                    }
+                                                }
+                                                if ui.small_button("×").clicked() || esc {
+                                                    self.rename_collection_id = None;
+                                                }
+                                            },
+                                        );
                                     }
                                     if self.new_subcollection_parent == Some(collection.id) {
-                                        centered_row(ui, |ui| {
-                                            ui.add_space(indent + 16.0);
-                                            ui.label(if is_zh { "子合集" } else { "Child" });
-                                            let te = ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.new_subcollection_name,
-                                                )
-                                                .desired_width((panel_w - indent - 146.0).max(50.0)),
-                                            );
-                                            focus_collection_input(&te, Some(collection.id));
-                                            let enter = te.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            if ui.small_button("+").clicked() || enter {
-                                                let name = self.new_subcollection_name.clone();
-                                                if let Err(err) = self
-                                                    .add_subcollection(Some(collection.id), &name)
-                                                {
-                                                    self.set_notice(NoticeKind::Error, err);
-                                                } else {
+                                        let panel_w = ui.available_width().min(panel_w);
+                                        let row_indent = (indent + 8.0).min((panel_w - 110.0).max(0.0));
+                                        let input_w = (panel_w - row_indent - 66.0).clamp(44.0, 220.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(panel_w, 28.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(panel_w);
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if row_indent > 0.0 {
+                                                    ui.add_space(row_indent);
+                                                }
+                                                let te = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.new_subcollection_name,
+                                                    )
+                                                    .desired_width(input_w),
+                                                );
+                                                focus_collection_input(&te, Some(collection.id));
+                                                let enter = !crate::win_hooks::is_ime_composing()
+                                                    && te.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                let esc = !crate::win_hooks::is_ime_composing()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                                if ui.small_button("+").clicked() || enter {
+                                                    let name = self.new_subcollection_name.clone();
+                                                    if let Err(err) = self
+                                                        .add_subcollection(Some(collection.id), &name)
+                                                    {
+                                                        self.set_notice(NoticeKind::Error, err);
+                                                    } else {
+                                                        self.new_subcollection_parent = None;
+                                                        self.new_subcollection_name.clear();
+                                                    }
+                                                }
+                                                if ui.small_button("×").clicked() || esc {
                                                     self.new_subcollection_parent = None;
                                                     self.new_subcollection_name.clear();
                                                 }
-                                            }
-                                            if ui.small_button("×").clicked() {
-                                                self.new_subcollection_parent = None;
-                                                self.new_subcollection_name.clear();
-                                            }
-                                        });
+                                            },
+                                        );
                                     }
                                 }
                                 ui.add_space(6.0);
@@ -905,8 +933,7 @@ impl PaperApp {
                             if self.sidebar_tags_open {
                                 ui.add_space(4.0);
                                 for tag in self.tags.clone() {
-                                    let active = self.lan.active.is_none()
-                                        && self.tag_filter.as_deref() == Some(&tag.name);
+                                    let active = self.tag_filter.as_deref() == Some(&tag.name);
                                     let response = centered_row(ui, |ui| {
                                         let (dot, _) = ui.allocate_exact_size(
                                             egui::vec2(8.0, 8.0),
@@ -1018,7 +1045,7 @@ impl PaperApp {
                                     if resp.clicked() {
                                         self.tag_filter =
                                             if active { None } else { Some(tag.name.clone()) };
-                                        self.lan.personal();
+
                                         self.selected_collection = None;
                                         self.status_filter = None;
                                         self.show_trash = false;

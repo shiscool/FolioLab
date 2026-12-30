@@ -476,12 +476,9 @@ impl PaperApp {
                 "Title cannot be empty.".to_owned()
             });
         }
-        self.db
-            .execute(
-                "UPDATE papers SET title=?1 WHERE id=?2",
-                params![title, paper_id],
-            )
-            .map_err(|e| e.to_string())?;
+        let updated = self.db.execute("UPDATE papers SET title=?1 WHERE id=?2",params![title,paper_id])
+            .map_err(|e|e.to_string())?;
+        if updated!=1 { return Err("文献不存在，重命名未保存".into()); }
         if let Some(sel) = self.selected.as_mut().filter(|p| p.id == paper_id) {
             sel.title = title.to_owned();
         }
@@ -546,7 +543,7 @@ impl PaperApp {
             return;
         }
         // Native egui integrations may translate keys into clipboard events.
-        let (copy, cut, paste, undo, redo, select_all, rename_key, delete_key) = ctx.input(|i| {
+        let (copy, cut, paste, undo, redo, select_all, rename_key, delete_key, back_key) = ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
             (
@@ -562,6 +559,7 @@ impl PaperApp {
                 cmd && i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Backspace),
             )
         });
         if undo {
@@ -581,7 +579,30 @@ impl PaperApp {
             self.selection_group = self.selected_collection;
             return;
         }
+        if back_key {
+            if let Some(cid) = self.selected_collection {
+                if let Some(parent_id) = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .and_then(|c| c.parent_id)
+                {
+                    self.selected_collection = Some(parent_id);
+                }
+            }
+            return;
+        }
         if rename_key {
+            if self.f2_focus_collection {
+                if let Some(cid) = self.selected_collection {
+                    if let Some(col) = self.collections.iter().find(|c| c.id == cid) {
+                        self.rename_collection_id = Some(cid);
+                        self.rename_collection_focus_pending=true;
+                        self.new_collection_name = self.collection_display_name(col);
+                        return;
+                    }
+                }
+            }
             if let Some(p) = self.selected.clone() {
                 self.rename_paper_id = Some(p.id);
                 self.rename_paper_title = p.title;

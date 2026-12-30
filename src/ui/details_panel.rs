@@ -671,26 +671,6 @@ impl PaperApp {
                     });
                 }
             });
-            ui.allocate_ui_with_layout(
-                egui::vec2(input_w, 28.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        egui::RichText::new(tr(self.language, "page"))
-                            .size(TEXT_SM)
-                            .color(p.muted),
-                    );
-                    ui.add(egui::DragValue::new(&mut paper.current_page).range(1..=99999));
-                    if let Some(last_read) = &paper.last_read_at {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(last_read).size(TEXT_XS).color(p.muted_soft),
-                            )
-                            .truncate(),
-                        );
-                    }
-                },
-            );
             ui.collapsing(
                 if is_zh {
                     "批注与摘录"

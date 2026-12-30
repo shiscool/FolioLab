@@ -189,6 +189,8 @@ pub(crate) enum WsMessage {
     },
     /// Live presence broadcast of online group members.
     Presence {
+        #[serde(default)]
+        total: usize,
         members: Vec<OnlineMember>,
         #[serde(default)]
         admins: Option<Admins>,

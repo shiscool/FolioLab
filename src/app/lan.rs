@@ -106,6 +106,7 @@ pub(super) struct Lan {
     pub jobs: HashMap<String, Job>,
     order: std::collections::VecDeque<String>,
     pub online: HashSet<String>,
+    pub member_totals: HashMap<String,usize>,
     pub members: HashMap<String, Vec<OnlineMember>>,
     pub status: HashMap<String, String>,
     pub connections: HashMap<String, CollabConnection>,
@@ -938,7 +939,8 @@ impl PaperApp {
                     shared::acknowledge(&self.db, group, &request_id)?;
                     self.set_notice(NoticeKind::Error, reason);
                 }
-                WsMessage::Presence { members, admins } => {
+                WsMessage::Presence { members, admins, total } => {
+                    self.lan.member_totals.insert(group.into(),total.max(members.len()));
                     if let Some(grants) = admins {
                         self.lan.admins.insert(group.to_owned(), grants);
                     } else {
@@ -979,7 +981,7 @@ impl PaperApp {
                 self.connect_group(g);
             }
             Outcome::CloudCreated(g, server_addr) => {
-                self.cloud_server_addr = server_addr;
+                if self.cloud_auth_token.is_empty() { self.cloud_server_addr = server_addr; }
                 self.save_prefs();
                 shared::save_group(&self.db, &g)?;
                 self.groups = database::groups(&self.db)?;
@@ -992,7 +994,7 @@ impl PaperApp {
             }
             Outcome::Joined(g, server_addr) => {
                 if g.host_addr.contains("/g/") {
-                    self.cloud_server_addr = server_addr;
+                    if self.cloud_auth_token.is_empty() { self.cloud_server_addr = server_addr; }
                     self.save_prefs();
                 }
                 shared::save_group(&self.db, &g)?;
