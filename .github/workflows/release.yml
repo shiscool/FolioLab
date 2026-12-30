@@ -1,0 +1,81 @@
+name: Publish FolioLab
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version in Cargo.toml (e.g. 0.6.14)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-foliolab
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release version
+        shell: pwsh
+        run: |
+          if ($env:VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected x.y.z' }
+          foreach ($file in 'Cargo.toml','server/Cargo.toml') {
+            if ((Get-Content $file) -notcontains ('version = "' + $env:VERSION + '"')) {
+              throw "Version mismatch in $file"
+            }
+          }
+          $tags = git ls-remote --tags origin "refs/tags/v$env:VERSION"
+          if ($LASTEXITCODE -ne 0 -or $tags) { throw 'Tag check failed or tag already exists' }
+      - name: Install verified PDFium
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'pdfium-win-x64.tgz'
+          Invoke-WebRequest 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8244/pdfium-win-x64.tgz' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '10b05c6add7e0cdc5d675321b794215356c3ec48bff410c673d62a83538b798b') {
+            throw 'PDFium checksum mismatch'
+          }
+          New-Item -ItemType Directory -Force runtime/windows-x64 | Out-Null
+          tar -xzf $archive -C runtime/windows-x64 --strip-components 1 bin/pdfium.dll
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path runtime/windows-x64/pdfium.dll)) { throw 'Missing PDFium' }
+      - name: Build desktop and package server sources
+        shell: pwsh
+        run: |
+          cargo +stable build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/FolioLab.exe dist/
+          git archive --format=zip "-o" "dist/FolioLab-server-$env:VERSION-source.zip" HEAD server src/models.rs src/database.rs src/database src/collab deploy LICENSE tests/fixtures/two-pages.pdf
+          if ($LASTEXITCODE -ne 0) { throw 'Archive failed' }
+          ./release-windows.ps1 -Mode PrepareUnsigned -Directory dist
+          ./release-windows.ps1 -Mode Verify -Directory dist
+      - name: Stage, verify and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:VERSION"
+          $files = (Get-ChildItem dist -File).FullName
+          $notes = @('--generate-notes')
+          if (Test-Path "docs/releases/$tag.md") { $notes = @('--notes-file', "docs/releases/$tag.md") }
+          gh release create $tag --draft --target $env:GITHUB_SHA --title "FolioLab $tag" @notes @files
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed' }
+          $id = gh release view $tag --json databaseId --jq .databaseId
+          if ($LASTEXITCODE -ne 0 -or !$id) { throw 'Draft lookup failed' }
+          $assets = gh api "repos/$env:GITHUB_REPOSITORY/releases/$id/assets" | ConvertFrom-Json
+          foreach ($file in $files) {
+            $asset = $assets | Where-Object name -eq (Split-Path $file -Leaf)
+            if ($asset.digest -ne "sha256:$((Get-FileHash $file).Hash)") { throw "Digest mismatch for $file" }
+          }
+          gh release edit $tag --draft=false --latest
