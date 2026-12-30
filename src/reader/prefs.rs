@@ -25,6 +25,7 @@ fn zero_schema() -> u8 {
 pub(crate) struct ReaderPrefs {
     #[serde(default = "zero_schema")]
     pub schema_version: u8,
+    pub restore_workspace: bool,
     pub translate_engine: TranslateEngine,
     pub translate_split: TranslateSplitLayout,
     pub key_pan: String,
@@ -55,6 +56,7 @@ impl Default for ReaderPrefs {
     fn default() -> Self {
         Self {
             schema_version: 2,
+            restore_workspace: true,
             translate_engine: TranslateEngine::Google,
             translate_split: TranslateSplitLayout::SideBySide,
             key_pan: "Ctrl+1".to_owned(),
@@ -84,12 +86,34 @@ impl Default for ReaderPrefs {
 }
 
 impl ReaderPrefs {
+    // Explicit bindings from an older profile take precedence over new defaults.
+    pub fn uses_pressed_key(&self, ctx: &egui::Context) -> bool {
+        [
+            &self.key_pan,
+            &self.key_select,
+            &self.key_highlight,
+            &self.key_underline,
+            &self.key_strikeout,
+            &self.key_area,
+            &self.key_note,
+            &self.key_copy,
+            &self.key_translate,
+            &self.key_ask_ai,
+            &self.key_explain,
+            &self.key_undo,
+            &self.key_redo,
+        ]
+        .iter()
+        .any(|spec| shortcut_pressed(ctx, spec))
+    }
+
     /// Migrate v1 single-key defaults to v2 Ctrl+ combo defaults while preserving menu toggles.
     pub fn migrate(mut self) -> Self {
         let looks_like_v1 = self.schema_version < 2
             || (self.key_pan == "1" && self.key_highlight == "H" && self.key_translate == "T");
         if looks_like_v1 {
             let mut upgraded = Self::default();
+            upgraded.restore_workspace = self.restore_workspace;
             upgraded.translate_engine = self.translate_engine;
             upgraded.translate_split = self.translate_split;
             upgraded.menu_copy = self.menu_copy;

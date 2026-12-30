@@ -603,7 +603,9 @@ impl PaperApp {
         }
         if trigger_clear_selection {
             self.selected_ids.clear();
-            self.selected = None;
+            if let Err(e) = self.select_for_edit(None) {
+                self.set_notice(NoticeKind::Error, e);
+            }
         }
         if let Some((txt, msg)) = copy_text {
             ui.ctx().copy_text(txt);

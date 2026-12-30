@@ -1,5 +1,13 @@
+#[cfg(not(feature = "server-only"))]
+pub(crate) mod ai_history;
 #[cfg_attr(feature = "server-only", path = "database/annotations.rs")]
 mod annotations;
+#[cfg(not(feature = "server-only"))]
+pub(crate) mod bookmarks;
+#[cfg(not(feature = "server-only"))]
+pub(crate) mod drafts;
+#[cfg(not(feature = "server-only"))]
+mod library;
 #[cfg(not(feature = "server-only"))]
 pub(crate) mod organize;
 #[cfg_attr(feature = "server-only", path = "database/shared.rs")]
@@ -195,6 +203,12 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
             )
             .map_err(|error| error.to_string())?;
         }
+    }
+    #[cfg(not(feature = "server-only"))]
+    {
+        ai_history::initialize(db).map_err(|e| e.to_string())?;
+        bookmarks::initialize(db).map_err(|e| e.to_string())?;
+        library::initialize(db).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

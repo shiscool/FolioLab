@@ -4,16 +4,6 @@ pub enum Language {
     Chinese,
 }
 
-impl Language {
-    #[cfg(test)]
-    pub fn toggle(&mut self) {
-        *self = match self {
-            Self::English => Self::Chinese,
-            Self::Chinese => Self::English,
-        };
-    }
-}
-
 pub fn text(language: Language, key: &str) -> &str {
     match (language, key) {
         (Language::Chinese, "all") => "全部文献",
@@ -162,6 +152,18 @@ pub fn text(language: Language, key: &str) -> &str {
         (Language::English, "status_to_read") => "To read",
         (Language::English, "status_reading") => "Reading",
         (Language::English, "status_read") => "Read",
+        (Language::Chinese, "trash_changed") => "回收站内容已改变，请重新选择要删除的文献。",
+        (Language::English, "trash_changed") => "The trash changed. Select the papers again.",
+        (Language::Chinese, "attachment_retained") => "文献记录已删除，部分附件未移除，请检查文库目录。",
+        (Language::English, "attachment_retained") => "Records deleted. Some files were retained. Check the library folder.",
+        (Language::Chinese, "missing_draft_base") => "找不到原文献，未覆盖当前编辑内容。",
+        (Language::English, "missing_draft_base") => "Original paper not found. Your current edits were kept.",
+        (Language::Chinese, "lookup_changed") => "检索期间标题或 DOI 已修改，请重新检索。",
+        (Language::English, "lookup_changed") => "The title or DOI changed. Please search again.",
+        (Language::Chinese, "lookup_no_blanks") => "未找到可补全的空字段，已保留现有内容。",
+        (Language::English, "lookup_no_blanks") => "No empty fields to fill. Existing values were kept.",
+        (Language::Chinese, "lookup_failed") => "联网检索意外结束，请重试。",
+        (Language::English, "lookup_failed") => "Metadata lookup stopped unexpectedly. Please retry.",
         (_, _) => key,
     }
 }

@@ -1,52 +1,48 @@
 use super::*;
 
 impl PaperApp {
-    pub(super) fn refresh_counts(&mut self) {
-        let count_query = |sql: &str| -> usize {
-            self.db
-                .query_row(sql, [], |row| row.get::<_, i64>(0))
-                .unwrap_or(0)
-                .max(0) as usize
-        };
-        let mut counts = LibraryCounts {
-            all: count_query("SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL"),
-            recent: count_query(
-                "SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL AND last_read_at IS NOT NULL",
-            ),
-            to_read: count_query(
-                "SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL AND reading_status = 'To read'",
-            ),
-            reading: count_query(
-                "SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL AND reading_status = 'Reading'",
-            ),
-            read: count_query(
-                "SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL AND reading_status = 'Read'",
-            ),
-            duplicates: count_query(
-                "SELECT COUNT(*) FROM papers WHERE deleted_at IS NULL AND (
-                    (doi != '' AND doi IN (SELECT doi FROM papers WHERE deleted_at IS NULL AND doi != '' GROUP BY doi HAVING COUNT(*) > 1))
-                    OR (LOWER(title) IN (SELECT LOWER(title) FROM papers WHERE deleted_at IS NULL AND title != '' GROUP BY LOWER(title) HAVING COUNT(*) > 1))
-                )",
-            ),
-            trash: count_query("SELECT COUNT(*) FROM papers WHERE deleted_at IS NOT NULL"),
-            collections: HashMap::new(),
-        };
-        if let Ok(mut stmt) = self.db.prepare(
-            "SELECT pc.collection_id, COUNT(*)
-             FROM paper_collections pc
-             JOIN papers p ON p.id = pc.paper_id
-             WHERE p.deleted_at IS NULL
-             GROUP BY pc.collection_id",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
-            }) {
-                for (cid, cnt) in rows.flatten() {
-                    counts.collections.insert(cid, cnt);
-                }
-            }
+    fn refresh_counts(&mut self) -> Result<(), String> {
+        let mut counts = self
+            .db
+            .query_row(
+                "SELECT COUNT(*) FILTER (WHERE deleted_at IS NULL),
+                    COUNT(*) FILTER (WHERE deleted_at IS NULL AND last_read_at IS NOT NULL),
+                    COUNT(*) FILTER (WHERE deleted_at IS NULL AND reading_status = 'To read'),
+                    COUNT(*) FILTER (WHERE deleted_at IS NULL AND reading_status = 'Reading'),
+                    COUNT(*) FILTER (WHERE deleted_at IS NULL AND reading_status = 'Read'),
+                    COUNT(*) FILTER (WHERE deleted_at IS NOT NULL),
+                    (SELECT COUNT(*) FROM duplicate_paper_ids)
+               FROM papers",
+                [],
+                |r| {
+                    Ok(LibraryCounts {
+                        all: r.get(0)?,
+                        recent: r.get(1)?,
+                        to_read: r.get(2)?,
+                        reading: r.get(3)?,
+                        read: r.get(4)?,
+                        trash: r.get(5)?,
+                        duplicates: r.get(6)?,
+                        collections: HashMap::new(),
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        // The recursive UNION eliminates repeated (ancestor, paper) pairs,
+        // including direct + nested memberships and overlapping branches.
+        let mut stmt = self
+            .db
+            .prepare("SELECT ancestor, COUNT(*) FROM collection_members GROUP BY ancestor")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (id, count) = row.map_err(|e| e.to_string())?;
+            counts.collections.insert(id, count);
         }
         self.counts = counts;
+        Ok(())
     }
 
     fn read_paper(row: &rusqlite::Row<'_>) -> rusqlite::Result<Paper> {
@@ -105,7 +101,11 @@ impl PaperApp {
         Ok(())
     }
     pub(super) fn reload(&mut self) -> Result<(), String> {
-        self.refresh_counts();
+        if self.show_trash != self.loaded_trash {
+            self.select_for_edit(None)?;
+        }
+        self.clear_stale_selection();
+        self.refresh_counts()?;
         self.refresh_summary_index();
         self.tags = {
             let mut stmt = self
@@ -144,38 +144,6 @@ impl PaperApp {
                 .map_err(|e| e.to_string())?
         };
         self.reader_catalog_dirty = true;
-        // Propagate descendant counts upward so parent collections show total papers in their subtree.
-        let mut children_map: HashMap<i64, Vec<i64>> = HashMap::new();
-        for c in &self.collections {
-            if let Some(pid) = c.parent_id {
-                children_map.entry(pid).or_default().push(c.id);
-            }
-        }
-        fn subtree_sum(
-            id: i64,
-            direct: &HashMap<i64, usize>,
-            children: &HashMap<i64, Vec<i64>>,
-            depth: usize,
-        ) -> usize {
-            if depth > 12 {
-                return 0;
-            }
-            let mut total = direct.get(&id).copied().unwrap_or(0);
-            if let Some(kids) = children.get(&id) {
-                for &kid in kids {
-                    total += subtree_sum(kid, direct, children, depth + 1);
-                }
-            }
-            total
-        }
-        let direct_counts = self.counts.collections.clone();
-        for c in &self.collections {
-            if children_map.contains_key(&c.id) {
-                let total = subtree_sum(c.id, &direct_counts, &children_map, 0);
-                self.counts.collections.insert(c.id, total);
-            }
-        }
-
         let pattern = format!("%{}%", self.search.trim());
         self.papers = {
             let mut stmt = self
@@ -183,23 +151,21 @@ impl PaperApp {
                 .prepare(&format!(
                     "WITH RECURSIVE subcols(id) AS (
                          SELECT ?1 WHERE ?1 IS NOT NULL
-                         UNION ALL
+                         UNION
                          SELECT c.id FROM collections c JOIN subcols s ON c.parent_id = s.id
                      )
-                     SELECT DISTINCT p.id, p.title, p.authors, p.year, p.journal,
+                     SELECT p.id, p.title, p.authors, p.year, p.journal,
                             p.doi, p.abstract_text, p.pdf_path, p.reading_status, p.rating, p.notes,
                             p.volume, p.issue, p.pages, p.current_page, p.last_read_at,
                             COALESCE(p.file_hash, ''), COALESCE(p.source_path, '')
                      FROM papers p
-                     LEFT JOIN paper_collections pc ON pc.paper_id = p.id
-                     WHERE (?1 IS NULL OR pc.collection_id IN (SELECT id FROM subcols))
+                     WHERE (?1 IS NULL OR p.id IN (
+                         SELECT paper_id FROM paper_collections
+                         WHERE collection_id IN (SELECT id FROM subcols)))
                        AND (?3 IS NULL OR p.reading_status = ?3)
                        AND ((?4 = 1 AND p.deleted_at IS NOT NULL) OR (?4 = 0 AND p.deleted_at IS NULL))
                        AND (?5 = 0 OR p.last_read_at IS NOT NULL)
-                       AND (?6 = 0 OR (p.doi <> '' AND EXISTS
-                           (SELECT 1 FROM papers d WHERE d.id <> p.id AND d.deleted_at IS NULL AND lower(trim(d.doi)) = lower(trim(p.doi))))
-                           OR EXISTS (SELECT 1 FROM papers d WHERE d.id <> p.id AND d.deleted_at IS NULL
-                               AND lower(trim(d.title)) = lower(trim(p.title)) AND p.title <> ''))
+                       AND (?6 = 0 OR p.id IN (SELECT id FROM duplicate_paper_ids))
                        AND (?7 IS NULL OR EXISTS (SELECT 1 FROM paper_tags pt JOIN tags t ON t.id=pt.tag_id WHERE pt.paper_id=p.id AND t.name=?7))
                        AND (?2 = '%%' OR p.title LIKE ?2 OR p.authors LIKE ?2
                             OR p.year LIKE ?2 OR p.journal LIKE ?2 OR p.doi LIKE ?2
@@ -264,6 +230,12 @@ impl PaperApp {
             .enumerate()
             .map(|(i, p)| (p.id, i))
             .collect();
+        // Ordinary searches intentionally allow collecting papers across
+        // filters for AI organization. A destructive view is always scoped.
+        if self.show_trash {
+            self.selected_ids
+                .retain(|id| rows.get(id).is_some_and(|&i| i < visible_len));
+        }
         if !rows.is_empty() {
             let mut tags = self
                 .db
@@ -302,6 +274,7 @@ impl PaperApp {
                 }
             }
         }
+        self.rebase_editor();
         self.hidden_original = if self.papers.len() > visible_len {
             self.papers.pop()
         } else {
@@ -336,7 +309,8 @@ impl PaperApp {
         let Some(paper) = self.selected.clone() else {
             return Ok(());
         };
-        self.db
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let updated = tx
             .execute(
                 "UPDATE papers SET title=?1, authors=?2, year=?3, journal=?4,
                     doi=?5, abstract_text=?6, reading_status=?7, rating=?8, notes=?9,
@@ -363,8 +337,10 @@ impl PaperApp {
             )
             .map_err(|e| e.to_string())?;
 
-        self.db
-            .execute("DELETE FROM paper_tags WHERE paper_id=?1", [paper.id])
+        if updated != 1 {
+            return Err(tr(self.language, "missing_draft_base").into());
+        }
+        tx.execute("DELETE FROM paper_tags WHERE paper_id=?1", [paper.id])
             .map_err(|e| e.to_string())?;
         for tag in paper
             .tags
@@ -372,25 +348,21 @@ impl PaperApp {
             .map(str::trim)
             .filter(|t| !t.is_empty())
         {
-            self.db
-                .execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [tag])
+            tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [tag])
                 .map_err(|e| e.to_string())?;
-            let tag_id: i64 = self
-                .db
+            let tag_id: i64 = tx
                 .query_row("SELECT id FROM tags WHERE name=?1", [tag], |row| row.get(0))
                 .map_err(|e| e.to_string())?;
-            self.db
-                .execute(
-                    "INSERT OR IGNORE INTO paper_tags (paper_id, tag_id) VALUES (?1, ?2)",
-                    params![paper.id, tag_id],
-                )
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT OR IGNORE INTO paper_tags (paper_id, tag_id) VALUES (?1, ?2)",
+                params![paper.id, tag_id],
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         // Keep unchanged membership rows intact so their AI undo records survive saving notes.
         let previous: Vec<i64> = {
-            let mut q = self
-                .db
+            let mut q = tx
                 .prepare("SELECT collection_id FROM paper_collections WHERE paper_id=?1")
                 .map_err(|e| e.to_string())?;
             let rows = q
@@ -400,27 +372,31 @@ impl PaperApp {
         };
         for cid in previous {
             if !paper.collection_ids.contains(&cid) {
-                self.db
-                    .execute(
-                        "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
-                        [paper.id, cid],
-                    )
-                    .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
+                    [paper.id, cid],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         for collection_id in paper.collection_ids {
-            self.db
-                .execute(
-                    "INSERT OR IGNORE INTO paper_collections (paper_id, collection_id) VALUES (?1, ?2)",
-                    params![paper.id, collection_id],
-                )
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT OR IGNORE INTO paper_collections (paper_id, collection_id) VALUES (?1, ?2)",
+                params![paper.id, collection_id],
+            )
+            .map_err(|e| e.to_string())?;
         }
-        let duplicate: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM papers WHERE id<>?1 AND deleted_at IS NULL AND
-             ((?2<>'' AND lower(trim(title))=lower(trim(?2))) OR (?3<>'' AND lower(trim(doi))=lower(trim(?3)))))",
-            params![paper.id, paper.title, paper.doi], |row| row.get(0)
-        ).map_err(|e| e.to_string())?;
+        database::drafts::clear(&tx, paper.id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.mark_form_saved();
+        let duplicate: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM duplicate_paper_ids WHERE id=?1)",
+                [paper.id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         self.notice = if duplicate {
             "Saved. A paper with a matching title or DOI already exists."
         } else {
@@ -429,6 +405,7 @@ impl PaperApp {
         .to_owned();
         self.reload()?;
         self.selected = self.saved_paper(paper.id).cloned();
+        self.mark_form_saved();
         Ok(())
     }
 
@@ -439,6 +416,9 @@ impl PaperApp {
     }
 
     pub(super) fn remove_to_trash(&mut self, paper_id: i64) -> Result<(), String> {
+        if self.selected.as_ref().is_some_and(|p| p.id == paper_id) {
+            self.select_for_edit(None)?;
+        }
         self.db
             .execute(
                 "UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",
@@ -449,44 +429,20 @@ impl PaperApp {
     }
 
     pub(super) fn restore_from_trash(&mut self, paper_id: i64) -> Result<(), String> {
-        self.db
-            .execute("UPDATE papers SET deleted_at=NULL WHERE id=?1", [paper_id])
-            .map_err(|e| e.to_string())?;
-        self.reload()
-    }
-
-    pub(super) fn delete_forever(&mut self, paper_id: i64) -> Result<(), String> {
-        let path: Option<String> = self
-            .db
-            .query_row(
-                "SELECT pdf_path FROM papers WHERE id=?1",
-                [paper_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        self.db
-            .execute("DELETE FROM papers WHERE id=?1", [paper_id])
-            .map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(self.summary_path(paper_id));
-        if let Some(path) = path {
-            let still_used: bool = self
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM papers WHERE pdf_path=?1)",
-                    [&path],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if !still_used {
-                let _ = fs::remove_file(path);
-            }
+        if self.selected.as_ref().is_some_and(|p| p.id == paper_id) {
+            self.select_for_edit(None)?;
         }
-        self.selected = None;
+        self.db
+            .execute(
+                "UPDATE papers SET deleted_at=NULL WHERE id=?1 AND deleted_at IS NOT NULL",
+                [paper_id],
+            )
+            .map_err(|e| e.to_string())?;
         self.reload()
     }
 
     pub(super) fn create_empty_paper(&mut self) -> Result<(), String> {
+        self.checkpoint_form()?;
         self.db.execute("INSERT INTO papers (title, created_at) VALUES ('Untitled paper', CURRENT_TIMESTAMP)", [])
             .map_err(|e| e.to_string())?;
         let id = self.db.last_insert_rowid();
@@ -495,8 +451,7 @@ impl PaperApp {
                 .map_err(|e| e.to_string())?;
         }
         self.reload()?;
-        self.selected = self.papers.iter().find(|paper| paper.id == id).cloned();
-        Ok(())
+        self.select_for_edit(self.papers.iter().find(|paper| paper.id == id).cloned())
     }
 
     pub(super) fn set_paper_status(&mut self, paper_id: i64, status: &str) -> Result<(), String> {
@@ -1005,10 +960,8 @@ impl PaperApp {
         }
         self.reload()?;
         if paste {
-            self.selected = self.papers.iter().find(|p| p.id == first).cloned();
+            self.select_for_edit(self.papers.iter().find(|p| p.id == first).cloned())?;
             self.scroll_to_paper_id = Some(first);
-            self.annotation_page = self.selected.as_ref().map_or(1, |p| p.current_page.max(1));
-            self.load_annotations(first)?;
         } else if let Some(p) = &mut self.selected {
             if linked.contains(&p.id) {
                 p.collection_ids
@@ -1127,7 +1080,7 @@ impl PaperApp {
         self.reload()?;
         if let Some(selected) = &mut self.selected {
             if removed.contains(&selected.id) {
-                self.selected = None;
+                self.select_for_edit(None)?;
             } else if let Some(updated) = self.papers.iter().find(|p| p.id == selected.id) {
                 selected.collection_ids = updated.collection_ids.clone();
             }
@@ -1157,10 +1110,17 @@ impl PaperApp {
     }
 
     pub(super) fn batch_trash(&mut self) -> Result<(), String> {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|p| self.selected_ids.contains(&p.id))
+        {
+            self.select_for_edit(None)?;
+        }
         for id in &self.selected_ids {
             self.db
                 .execute(
-                    "UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1",
+                    "UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",
                     [id],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1435,34 +1395,6 @@ impl PaperApp {
         self.scroll_to_paper_id = Some(id);
         Ok(())
     }
-    pub(super) fn selected_is_dirty(&self) -> bool {
-        let Some(sel) = &self.selected else {
-            return false;
-        };
-        let Some(orig) = self.saved_paper(sel.id) else {
-            return false;
-        };
-        sel.title != orig.title
-            || sel.authors != orig.authors
-            || sel.year != orig.year
-            || sel.journal != orig.journal
-            || sel.volume != orig.volume
-            || sel.issue != orig.issue
-            || sel.pages != orig.pages
-            || sel.doi != orig.doi
-            || sel.reading_status != orig.reading_status
-            || sel.rating != orig.rating
-            || sel.tags != orig.tags
-            || sel.notes != orig.notes
-            || sel.abstract_text != orig.abstract_text
-            || sel.current_page.max(1) != orig.current_page.max(1)
-            || sel.collection_ids.len() != orig.collection_ids.len()
-            || !sel
-                .collection_ids
-                .iter()
-                .all(|id| orig.collection_ids.contains(id))
-    }
-
     pub(super) fn load_annotations(&mut self, paper_id: i64) -> Result<(), String> {
         let mut stmt = self
             .db

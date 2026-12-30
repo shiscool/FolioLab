@@ -113,13 +113,6 @@ impl AiConfig {
             Ok(base.to_owned())
         }
     }
-
-    pub fn local(&self) -> bool {
-        url::Url::parse(self.base_url.trim())
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"))
-    }
 }
 
 pub(crate) fn list_models(client: &Client) -> Result<Vec<String>, String> {

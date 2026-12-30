@@ -270,8 +270,9 @@ impl PaperApp {
                 }
                 if ui.button(tr(self.language, "delete_forever")).clicked() {
                     ui.close_menu();
-                    self.delete_target = None;
-                    self.delete_confirmation = true;
+                    if let Err(error) = self.request_delete(None) {
+                        self.set_notice(NoticeKind::Error, error);
+                    }
                 }
             } else {
                 if ui
@@ -1075,7 +1076,7 @@ impl PaperApp {
                 let has_clipboard = !self.clipboard_paper_ids.is_empty();
                 let rename_lbl = tr(self.language, "rename");
                 let mut open_summary_action: Option<i64> = None;
-                let pending_summary_id = self.ai.pending_summary.as_ref().map(|(pid, _)| *pid);
+                let pending_summary_id = self.ai.pending_summary.as_ref().map(|item| item.paper_id);
                 let row_count = groups.as_ref().map_or(self.papers.len(), Vec::len);
                 let mut toggle_group = None;
                 let mut selection_area=SelectionArea::default();
@@ -1904,8 +1905,9 @@ impl PaperApp {
                                         )
                                         .clicked()
                                     {
-                                        self.delete_target = Some(paper.id);
-                                        self.delete_confirmation = true;
+                                        if let Err(error) = self.request_delete(Some(paper.id)) {
+                                                    self.set_notice(NoticeKind::Error, error);
+                                                }
                                         ui.close_menu();
                                     }
                                 } else {
@@ -1913,20 +1915,6 @@ impl PaperApp {
                                         if let Err(error) = self.remove_to_trash(paper.id) {
                                             self.set_notice(NoticeKind::Error, error);
                                         }
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(tr(
-                                                self.language,
-                                                "delete_forever",
-                                            ))
-                                            .color(p.error),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.delete_target = Some(paper.id);
-                                        self.delete_confirmation = true;
                                         ui.close_menu();
                                     }
                                 }
@@ -1950,12 +1938,11 @@ impl PaperApp {
                                     ui.data_mut(|d|d.insert_temp(key,(source,paper.id,pos,now)));
                                 }
                             }
-                            if row_clicked {self.show_details_panel=true;}
+                            if row_clicked { self.show_details_panel = true; }
                             if row_clicked && !is_selected {
-                                self.selected = Some(paper.clone());
-                                self.annotation_page = paper.current_page.max(1);
-                                if let Err(error) = self.load_annotations(paper.id) {
+                                if let Err(error) = self.select_for_edit(Some(paper.clone())) {
                                     self.set_notice(NoticeKind::Error, error);
+                                    return;
                                 }
                             }
                             if row_double_clicked {

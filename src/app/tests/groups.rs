@@ -8,7 +8,10 @@ use crate::{
 use uuid::Uuid;
 
 #[track_caller]
-fn await_state(apps: &mut [&mut PaperApp], condition: impl Fn(&[&mut PaperApp]) -> bool) {
+pub(super) fn await_state(
+    apps: &mut [&mut PaperApp],
+    condition: impl Fn(&[&mut PaperApp]) -> bool,
+) {
     // Hosted Windows runners can stall during concurrent group startup and imports.
     let seconds = if std::env::var_os("GITHUB_ACTIONS").is_some() {
         60
@@ -49,7 +52,7 @@ fn await_state_with_timeout(
     }
 }
 
-fn host_lab(profile: &TestProfile) -> PaperApp {
+pub(super) fn host_lab(profile: &TestProfile) -> PaperApp {
     let mut host = profile.open();
     host.apply_identity("群主", "#AA6622").unwrap();
     host.create_group("Photon Lab");
@@ -58,7 +61,7 @@ fn host_lab(profile: &TestProfile) -> PaperApp {
     host.lan.dialog = None;
     host
 }
-fn join(profile: &TestProfile, host: &PaperApp, name: &str) -> PaperApp {
+pub(super) fn join(profile: &TestProfile, host: &PaperApp, name: &str) -> PaperApp {
     let g = &host.groups[0];
     let mut peer = profile.open();
     peer.apply_identity(name, "#008877").unwrap();
@@ -848,4 +851,173 @@ fn root_folder_and_admin_buttons_work_from_child_directory() {
         apps[1].group_rights(&group).folders
     });
     assert!(!peer.group_rights(&group).purge);
+}
+
+#[test]
+fn personal_bookmark_in_group_survives_reopen_and_is_not_published() {
+    use crate::database::bookmarks::{Bookmark, Change};
+    use crate::reader::ReaderAction;
+    let home = TestProfile::create();
+    let member = TestProfile::create();
+    let mut a = host_lab(&home);
+    let mut b = join(&member, &a, "Bob");
+    let gid = a.groups[0].id.clone();
+    a.upload_files(&gid, None, vec![fixture()]);
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps.iter().all(|app| app.lan.papers.len() == 1)
+    });
+    let paper = b.lan.papers[0].clone();
+    b.download_pdf(paper.clone(), Download::Read);
+    await_state(&mut [&mut a, &mut b], |apps| apps[1].reader.is_some());
+    let seq = b.groups[0].last_seq;
+    b.reader.as_mut().unwrap().view.page_count = 2;
+    b.reader_actions(ReaderAction {
+        bookmark: Some(Change::Add(Bookmark {
+            page: 1,
+            title: "private bookmark".into(),
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(b.reader.as_ref().unwrap().view.bookmarks.len(), 1);
+    assert!(shared::pending(&b.db, &gid).unwrap().is_empty());
+    b.leave_reader();
+    b.download_pdf(paper.clone(), Download::Read);
+    await_state(&mut [&mut a, &mut b], |apps| apps[1].reader.is_some());
+    assert_eq!(
+        b.reader.as_ref().unwrap().view.bookmarks[0].title,
+        "private bookmark"
+    );
+    assert_eq!(a.groups[0].last_seq, seq);
+    assert_eq!(
+        a.db.query_row("SELECT count(*) FROM personal_bookmarks", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    b.download_pdf(paper, Download::Collect);
+    await_state(&mut [&mut a, &mut b], |apps| apps[1].papers.len() == 1);
+    b.open_paper(&b.papers[0].clone()).unwrap();
+    assert!(b.reader.as_ref().unwrap().personal_id.is_some());
+    assert!(b.reader.as_ref().unwrap().view.bookmarks.is_empty());
+}
+
+#[test]
+fn cached_group_and_personal_workspace_restore_without_new_download_or_follow_and_keep_ai_private()
+{
+    use crate::database::ai_history;
+    use crate::reader::ReaderAction;
+    use std::sync::Arc;
+    let home = TestProfile::create();
+    let member = TestProfile::create();
+    let mut a = host_lab(&home);
+    let mut b = join(&member, &a, "Bob");
+    let g = a.groups[0].id.clone();
+    a.upload_files(&g, None, vec![fixture()]);
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps.iter().all(|app| app.lan.papers.len() == 1)
+    });
+    let shared = b.lan.papers[0].clone();
+    b.download_pdf(shared.clone(), Download::Collect);
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1].papers.len() == 1 && apps[1].lan.jobs.is_empty()
+    });
+    let personal = b.papers[0].clone();
+    b.open_paper(&personal).unwrap();
+    b.reader_actions(ReaderAction {
+        close_reader: true,
+        ..Default::default()
+    })
+    .unwrap();
+    b.download_pdf(shared.clone(), Download::Read);
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1]
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.view.room_id.is_some())
+    });
+    assert_eq!(b.reader_tab_count(), 2);
+    assert_eq!(b.reader_tabs_left[0].personal_id, Some(personal.id));
+    let group_key = format!("reader:group:{}:{}:{}", g, shared.id, shared.sha256);
+    let personal_key = format!("reader:personal:{}:{}", personal.id, personal.file_hash);
+    b.ai.client.request = Arc::new(|_, _, _| {
+        Ok(serde_json::json!({"choices":[{"message":{"content":"private group reading answer"}}]}))
+    });
+    b.ask_with_history(
+        group_key.clone(),
+        "group content".into(),
+        None,
+        "private group reading question".into(),
+    );
+    b.switch_reader_tab(0);
+    b.activate_saved_chat(&personal_key);
+    let ctx = egui::Context::default();
+    let until = Instant::now() + Duration::from_secs(8);
+    while b.ai.job.is_some() {
+        b.poll_ai(&ctx);
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(b.ai.chat_history.is_empty());
+    assert_eq!(
+        a.db.query_row("SELECT count(*) FROM ai_turns", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(crate::database::shared::pending(&b.db, &g)
+        .unwrap()
+        .is_empty());
+    b.switch_reader_tab(1);
+    let r = &mut b.reader.as_mut().unwrap().view;
+    r.go_to(1, None);
+    r.follow_presenter = true;
+    r.follow_user_id = Some(a.identity.user_id.clone());
+    r.show_invite_popup = true;
+    r.chat_draft = "never send this".into();
+    b.checkpoint_workspace().unwrap();
+    let seq = b.groups[0].last_seq;
+    drop(b);
+    let mut b = member.open();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while b.workspace.restoring() {
+        b.poll_workspace(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert_eq!(b.reader_tab_count(), 2);
+    assert!(b.lan.jobs.is_empty());
+    assert!(b.lan.invitations.is_empty());
+    assert_eq!(b.groups[0].last_seq, seq);
+    let v = &b.reader.as_ref().unwrap().view;
+    assert_eq!(v.current_page, 1);
+    assert_eq!(v.room_id.as_ref(), Some(&shared.id));
+    assert!(
+        !v.is_presenter
+            && !v.follow_presenter
+            && !v.show_invite_popup
+            && v.follow_user_id.is_none()
+    );
+    assert!(v.chat_draft.is_empty());
+    b.activate_saved_chat(&group_key);
+    assert_eq!(b.ai.chat_history.len(), 2);
+    assert_eq!(b.ai.chat_history[1].content, "private group reading answer");
+    b.activate_saved_chat(&personal_key);
+    assert!(b.ai.chat_history.is_empty());
+    assert_eq!(
+        ai_history::page(&b.db, &b.identity.user_id, Some(&group_key), "", 0, 8)
+            .unwrap()
+            .len(),
+        1
+    );
+    b.reader_actions(ReaderAction {
+        close_reader: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(b.reader_hidden);
+    assert_eq!(b.reader_tab_count(), 1);
+    assert_eq!(b.reader.as_ref().unwrap().personal_id, Some(personal.id));
+    b.checkpoint_workspace().unwrap();
+    b.open_paper(&personal).unwrap();
+    assert!(!b.reader_hidden);
 }

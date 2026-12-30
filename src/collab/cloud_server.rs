@@ -381,10 +381,18 @@ pub(crate) fn start_test_cloud_server(
                 }
             };
             let actual = listener.local_addr().unwrap();
+            let app = cloud_router(state);
+            // Exercise the same local transport as the desktop hub on Windows.
+            // The TCP listener remains available for the standalone server.
+            #[cfg(all(windows, not(feature = "server-only")))]
+            if let Err(err) = super::transport::local::serve(actual.port(), app.clone()) {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
             let _ = ready_tx.send(Ok(actual));
             let _ = axum::serve(
                 listener,
-                cloud_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;

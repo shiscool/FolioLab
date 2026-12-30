@@ -2,22 +2,34 @@
 //! text positions and outline entries cross into the egui thread.
 use super::bilingual::{extract_layout_blocks, PageLayoutBlock};
 use super::geometry::Glyph;
+use super::search::index::{Results, Scan};
+mod text;
 use crate::models::NormRect;
 use eframe::egui;
 use pdfium_render::prelude::*;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc, OnceLock,
 };
 use std::time::Duration;
+pub(crate) use text::{PdfTextReader, VerifiedPdf};
 
 #[cfg(embedded_pdfium)]
 fn extract_embedded_pdfium() -> Option<PathBuf> {
     const BYTES: &[u8] = include_bytes!(env!("EMBEDDED_PDFIUM_PATH"));
-    let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
-    let runtime_dir = base.join("LocalPaperVault").join("runtime");
+    // Use the same profile boundary as PaperApp, including isolated demo/test runs.
+    let profile = std::env::var_os("LPV_DATA_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("LocalPaperVault")
+        });
+    let runtime_dir = profile.join("runtime");
     std::fs::create_dir_all(&runtime_dir).ok()?;
     let target = runtime_dir.join("pdfium.dll");
     let needs_write = std::fs::metadata(&target)
@@ -211,7 +223,8 @@ enum Request {
         Option<usize>,
         Sender<Result<Vec<(usize, Vec<PageLayoutBlock>, String)>, String>>,
     ),
-    ExtractFileText(PathBuf, Sender<Result<String, String>>),
+    Text(text::Operation),
+    Search(DocumentId, Scan),
     Close(DocumentId),
 }
 
@@ -220,7 +233,28 @@ fn worker(inbox: Receiver<Request>) {
     // Declared after the library so documents drop before the library.
     let mut documents: HashMap<DocumentId, (PdfDocument<'_>, Sender<Reply>, std::sync::Weak<()>)> =
         HashMap::new();
-    while let Ok(request) = inbox.recv() {
+    let mut texts: HashMap<DocumentId, PdfDocument<'_>> = HashMap::new();
+    let mut searches: VecDeque<(DocumentId, Scan)> = VecDeque::new();
+    loop {
+        let request = if searches.is_empty() {
+            let Ok(request) = inbox.recv() else { break };
+            request
+        } else {
+            match inbox.try_recv() {
+                Ok(request) => request,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some((key, mut scan)) = searches.pop_front() {
+                        if let Some((doc, _, alive)) = documents.get(&key) {
+                            if alive.strong_count() > 0 && scan.step(doc) {
+                                searches.push_back((key, scan));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
         match request {
             Request::Open(key, path, replies, alive) => {
                 if alive.upgrade().is_none() {
@@ -305,39 +339,12 @@ fn worker(inbox: Receiver<Request>) {
                 };
                 let _ = tx.send(res);
             }
-            Request::ExtractFileText(path, tx) => {
-                let res = library.as_ref().map_err(Clone::clone).and_then(|pdfium| {
-                    let doc = pdfium
-                        .load_pdf_from_file(&path, None)
-                        .map_err(|e| format!("无法读取 PDF 正文：{e}"))?;
-                    let total = doc.pages().len() as usize;
-                    let mut out = String::new();
-                    let mut total_chars = 0usize;
-                    const MAX_CHARS: usize = 38_000;
-                    for idx in 0..total {
-                        if total_chars >= MAX_CHARS {
-                            out.push_str("\n\n（后续页面因长度限制已截断）");
-                            break;
-                        }
-                        if let Ok(page) = doc.pages().get(idx as u16) {
-                            let raw = page.text().map(|t| t.all()).unwrap_or_default();
-                            let cleaned = crate::ai::clean_pdf_text(&raw);
-                            if !cleaned.is_empty() {
-                                let header = format!("\n\n--- 第 {} 页 ---\n", idx + 1);
-                                out.push_str(&header);
-                                let remain = MAX_CHARS.saturating_sub(total_chars);
-                                let piece: String = cleaned.chars().take(remain).collect();
-                                total_chars += piece.chars().count();
-                                out.push_str(&piece);
-                            }
-                        }
-                    }
-                    Ok(out.trim().to_owned())
-                });
-                let _ = tx.send(res);
-            }
+            Request::Text(operation) => operation.process(&library, &mut texts),
+            Request::Search(key, scan) => searches.push_back((key, scan)),
             Request::Close(key) => {
+                searches.retain(|(id, _)| *id != key);
                 documents.remove(&key);
+                texts.remove(&key);
             }
         }
     }
@@ -357,20 +364,10 @@ fn dispatcher() -> Result<Sender<Request>, String> {
         .clone()
 }
 
-/// Extract clean full-document text from a PDF file on the dedicated PDFium worker thread.
-pub(crate) fn extract_pdf_full_text(path: PathBuf) -> Result<String, String> {
-    let tx_worker = dispatcher()?;
-    let (tx, rx) = mpsc::channel();
-    tx_worker
-        .send(Request::ExtractFileText(path, tx))
-        .map_err(|_| "PDF 文本提取服务已停止。".to_owned())?;
-    rx.recv_timeout(Duration::from_secs(20))
-        .map_err(|_| "提取 PDF 全文超时。".to_owned())?
-}
-
 pub(super) struct PdfEngine {
     key: DocumentId,
-    _alive: Arc<()>,
+    alive: Arc<()>,
+    pending: Option<(PathBuf, Sender<Reply>)>,
     requests: Option<Sender<Request>>,
     replies: Receiver<Reply>,
     outstanding: bool,
@@ -391,23 +388,22 @@ impl Drop for PdfEngine {
 }
 
 impl PdfEngine {
-    pub fn open(path: PathBuf) -> Self {
+    #[cfg(test)]
+    fn open(path: PathBuf) -> Self {
+        let mut engine = Self::deferred(path);
+        engine.begin();
+        engine
+    }
+
+    // A restored but inactive tab does not allocate native handles, read every
+    // page or delay rendering the document the user is looking at.
+    pub fn deferred(path: PathBuf) -> Self {
         let (sender, replies) = mpsc::channel();
-        let key = DocumentId::new_v4();
-        let alive = Arc::new(());
-        let launched = dispatcher().and_then(|tx| {
-            tx.send(Request::Open(key, path, sender, Arc::downgrade(&alive)))
-                .map_err(|_| "PDF 渲染服务已停止。".to_owned())?;
-            Ok(tx)
-        });
-        let (requests, error) = match launched {
-            Ok(tx) => (Some(tx), None),
-            Err(e) => (None, Some(e)),
-        };
         Self {
-            key,
-            _alive: alive,
-            requests,
+            key: DocumentId::new_v4(),
+            alive: Arc::new(()),
+            pending: Some((path, sender)),
+            requests: None,
             replies,
             outstanding: false,
             pages: HashMap::new(),
@@ -415,8 +411,38 @@ impl PdfEngine {
             outline: vec![],
             page_aspects: vec![],
             count: 0,
-            error,
+            error: None,
         }
+    }
+
+    fn begin(&mut self) {
+        let Some((path, tx)) = self.pending.take() else {
+            return;
+        };
+        match dispatcher().and_then(|requests| {
+            requests
+                .send(Request::Open(
+                    self.key,
+                    path,
+                    tx,
+                    Arc::downgrade(&self.alive),
+                ))
+                .map_err(|_| "PDF 渲染服务已停止。".to_owned())?;
+            Ok(requests)
+        }) {
+            Ok(requests) => self.requests = Some(requests),
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    pub fn search(&self, query: &str) -> Result<Results, String> {
+        let (scan, results) = Scan::new(query);
+        self.requests
+            .as_ref()
+            .ok_or("PDF 渲染服务不可用。")?
+            .send(Request::Search(self.key, scan))
+            .map_err(|_| "PDF 渲染服务已停止。".to_owned())?;
+        Ok(results)
     }
 
     pub fn extract_layouts(
@@ -442,6 +468,7 @@ impl PdfEngine {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.begin();
         loop {
             match self.replies.try_recv() {
                 Ok(Reply::Metadata(count, outline, aspects)) => {
@@ -606,6 +633,58 @@ mod tests {
             };
             assert_eq!((page, width), (i % 2, 365 + i as u32));
             assert_eq!(rendered.image.size[0], width as usize);
+        }
+    }
+
+    #[test]
+    fn search_geometry_tracks_real_glyphs_in_rotated_and_cjk_pages() {
+        if !available() {
+            return;
+        }
+        let engine = PdfEngine::open(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-long.pdf"),
+        );
+        let Reply::Metadata(count, _, _) = reply(&engine) else {
+            panic!()
+        };
+        for (needle, page) in [("光子计数", 0), ("RotatedPassage", 2), ("TailMarker", 21)] {
+            let feed = engine.search(needle).unwrap();
+            let mut hits = vec![];
+            for _ in 0..count {
+                let batch = feed.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(!batch.failed);
+                hits.extend(batch.hits);
+            }
+            assert_eq!(hits.len(), 1, "{needle}");
+            let hit = hits.pop().unwrap();
+            assert_eq!(hit.page, page);
+            assert!(!hit.rects.is_empty(), "{needle}");
+            for width in [432, 913] {
+                render_request(&engine, page, width);
+                let Reply::Page(_, _, Ok(rendered)) = reply(&engine) else {
+                    panic!()
+                };
+                let bounds = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width as f32, rendered.image.size[1] as f32),
+                );
+                let inside: String = rendered
+                    .glyphs
+                    .iter()
+                    .filter(|g| {
+                        hit.rects.iter().any(|r| {
+                            r.screen(bounds)
+                                .expand(1.)
+                                .contains(g.area.screen(bounds).center())
+                        })
+                    })
+                    .map(|g| g.ch)
+                    .collect();
+                assert!(
+                    inside.contains(needle),
+                    "expected {needle}, covered {inside:?}"
+                );
+            }
         }
     }
 

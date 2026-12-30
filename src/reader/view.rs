@@ -204,21 +204,46 @@ impl ReaderState {
         self.engine.poll(ctx);
         if self.page_count == 0 && self.engine.count > 0 {
             self.page_count = self.engine.count;
+            let offset = self.restore_offset;
+            let mark = self.source.take();
+            let focus = self.focus_rect;
             self.go_to(self.current_page, self.selected_annotation_id.clone());
+            self.restore_offset = offset;
+            self.focus_rect = focus;
+            self.source = mark.filter(|s| s.page == self.current_page);
+        }
+        if !data.block_reader_keys && !crate::win_hooks::is_ime_composing() {
+            if self.source.is_some()
+                && !self.find.open
+                && !ctx.wants_keyboard_input()
+                && self.edit.is_none()
+                && self.pending_note_pos.is_none()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.source = None;
+            }
+            self.find_key(ctx, data.prefs);
+            self.bookmark_key(ctx, is_zh, data.prefs, &mut action);
         }
         self.toolbar(ctx, p, is_zh, &data, &mut action);
+        self.find_strip(ctx, p, is_zh, &data);
+        self.source_strip(ctx, p, is_zh);
         if self.show_outline {
             egui::SidePanel::left("pdf_outline")
                 .default_width(248.)
                 .width_range(190.0..=360.0)
                 .frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(12))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        ui.spacing_mut().button_padding.x = 4.;
                         if ui
                             .selectable_label(
                                 self.left_tab == ReaderLeftTab::Library,
                                 if is_zh {
                                     format!("文库 ({})", data.library_entries.len())
+                                } else if ui.available_width() < 240. {
+                                    "Library".into()
                                 } else {
                                     format!("Library ({})", data.library_entries.len())
                                 },
@@ -235,6 +260,15 @@ impl ReaderState {
                             .clicked()
                         {
                             self.left_tab = ReaderLeftTab::Outline;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.left_tab == ReaderLeftTab::Bookmarks,
+                                if is_zh { "书签" } else { "Bookmarks" },
+                            )
+                            .clicked()
+                        {
+                            self.left_tab = ReaderLeftTab::Bookmarks;
                         }
                     });
                     ui.separator();
@@ -299,13 +333,14 @@ impl ReaderState {
                                     }
                                 });
                         }
+                        ReaderLeftTab::Bookmarks => self.bookmark_drawer(ui, p, is_zh, &mut action),
                         ReaderLeftTab::Outline => {
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 if self.engine.outline.is_empty() {
                                     ui.weak(if is_zh {
-                                        "此文档没有书签，按页浏览"
+                                        "此文档没有大纲，按页浏览"
                                     } else {
-                                        "No bookmarks. Browse by page."
+                                        "No outline. Browse by page."
                                     });
                                     egui::ScrollArea::vertical()
                                         .id_salt("page_numbers")
@@ -526,6 +561,8 @@ impl ReaderState {
                     {
                         self.show_outline = !self.show_outline;
                     }
+                    self.find_button(ui, p, is_zh);
+                    self.bookmark_button(ui, p, is_zh);
                     ui.separator();
 
                     // Multi-document tab strip (pixel-aligned 28px fixed height tabs)
@@ -809,7 +846,7 @@ impl ReaderState {
                     }
                 });
             });
-        if !ctx.wants_keyboard_input() {
+        if !ctx.wants_keyboard_input() && !data.block_reader_keys {
             if prefs::shortcut_pressed(ctx, &prefs.key_undo) {
                 action.undo_annotation = true;
             } else if prefs::shortcut_pressed(ctx, &prefs.key_redo)
@@ -891,8 +928,7 @@ impl ReaderState {
                     }
                 } else if prefs::shortcut_pressed(ctx, &prefs.key_explain) {
                     if let Some(sel) = &self.selection {
-                        action.ai_text =
-                            Some((crate::ai::clean_pdf_text(&sel.selected_text), false));
+                        action.explain_text(sel, !self.selection_on_translated);
                     }
                 } else if prefs::shortcut_pressed(ctx, &prefs.key_highlight) {
                     if let Some(mut sel) = self.selection.take() {

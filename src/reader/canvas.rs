@@ -122,10 +122,10 @@ fn hit_test_annotation<'a>(
 }
 
 impl ReaderState {
-    fn page_top_y(&self, page_index: usize, width: f32) -> f32 {
+    fn page_top_y(&self, page_index: usize, width: f32, item_gap: f32) -> f32 {
         let mut y = TOP_PAD;
         for i in 0..page_index.min(self.page_count) {
-            y += width * self.engine.page_aspect(i) + PAGE_GAP;
+            y += width * self.engine.page_aspect(i) + PAGE_GAP + item_gap;
         }
         y
     }
@@ -617,7 +617,7 @@ impl ReaderState {
         }
         if ctx_explain {
             if let Some(sel) = &self.selection {
-                action.ai_text = Some((crate::ai::clean_pdf_text(&sel.selected_text), false));
+                action.explain_text(sel, !self.selection_on_translated);
             }
         }
         if let Some(tool) = ctx_apply_tool {
@@ -698,7 +698,12 @@ impl ReaderState {
                     } else {
                         (ui.available_width() - 36.0).max(240.0)
                     };
-                    self.zoom = (pane_w / 720.).clamp(0.45, 2.5);
+                    let fit = (pane_w / 720.).clamp(0.45, 2.5);
+                    if (self.zoom - fit).abs() > 0.0005 && self.scroll_to_page.is_none() {
+                        self.scroll_to_page = Some(self.current_page);
+                        self.restore_offset = self.viewport_offset;
+                    }
+                    self.zoom = fit;
                 }
                 let width = 720. * self.zoom;
                 let target = (width * ctx.pixels_per_point()).round().clamp(360., 3200.) as u32;
@@ -708,8 +713,17 @@ impl ReaderState {
                 }
 
                 // Consume programmatic page jump (toolbar < >, outline, annotation Go, initial start page)
-                if let Some(jump_page) = self.scroll_to_page.take() {
-                    let target_y = (self.page_top_y(jump_page, width) - 6.0).max(0.0);
+                let jump = self.scroll_to_page.take();
+                let focus = self.focus_rect.take();
+                let restored = self.restore_offset.take();
+                if let Some(jump_page) = jump {
+                    self.pinned_page = true;
+                    let top = self.page_top_y(jump_page, width, ui.spacing().item_spacing.y);
+                    let target_y = restored
+                        .map_or(top - 6., |(_, dy)| {
+                            top + dy * width * self.engine.page_aspect(jump_page)
+                        })
+                        .max(0.0);
                     self.sync_orig_scroll_y = Some(target_y);
                     if split_active {
                         self.sync_trans_scroll_y = Some(target_y);
@@ -757,11 +771,41 @@ impl ReaderState {
                 // Continuous-scroll Original PDF canvas
                 crate::theme::apply_reader_scroll_style(ui);
                 let mut scroll = egui::ScrollArea::both()
-                    .id_salt(("pdf_canvas", &self.paper_sha256))
+                    .id_salt(("pdf_canvas", &self.paper_sha256, &self.group_id))
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     );
+                if let Some((dx, _)) = restored {
+                    scroll = scroll.horizontal_scroll_offset((dx * width).max(0.));
+                }
+                if let (Some(page), Some(area)) = (jump, focus) {
+                    // Center horizontally even in a zoomed or split view. Use the
+                    // same vertical focus line as the continuous page tracker.
+                    let top = self.page_top_y(page, width, ui.spacing().item_spacing.y);
+                    let y = top + (area.y + area.h * 0.5) * width * self.engine.page_aspect(page);
+                    let offset = (y - (ui.available_height() * 0.35).min(240.)).max(top - 6.);
+                    self.sync_orig_scroll_y = Some(offset);
+                    if split_active {
+                        self.sync_trans_scroll_y = Some(offset);
+                    }
+                    // A line-wrapped quote may begin at the far right and end
+                    // on the left. Keep both lines in frame whenever they fit.
+                    let mut horizontal = area.x + area.w * 0.5;
+                    if let Some(mark) = self.source.as_ref().filter(|s| s.page == page) {
+                        let (left, right) = mark
+                            .rects
+                            .iter()
+                            .fold((area.x, area.x + area.w), |(l, r), b| {
+                                (l.min(b.x), r.max(b.x + b.w))
+                            });
+                        if (right - left) * width + 12. <= ui.available_width() {
+                            horizontal = (left + right) * 0.5;
+                        }
+                    }
+                    let x = width * horizontal - ui.available_width() * 0.5;
+                    scroll = scroll.horizontal_scroll_offset(x.max(0.));
+                }
                 if let Some(sync_y) = self.sync_orig_scroll_y.take() {
                     scroll = scroll.vertical_scroll_offset(sync_y);
                     self.last_orig_scroll_y = sync_y;
@@ -769,9 +813,14 @@ impl ReaderState {
                 let now = ctx.input(|i| i.time);
                 let mut visible_anchor_page: Option<usize> = None;
                 let mut best_dist = f32::MAX;
+                let mut page_top = 0.;
                 let shown = scroll.show(ui, |ui| {
                     let clip = ui.clip_rect();
                     let focus_y = clip.top() + (clip.height() * 0.35).min(240.0);
+                    // Center within the scrollable page width. Centering an
+                    // oversized page in a smaller viewport moves its left edge
+                    // to a negative coordinate that scrolling cannot reach.
+                    ui.set_min_width(width);
                     ui.vertical_centered(|ui| {
                         ui.add_space(TOP_PAD);
                         for page_idx in 0..self.page_count {
@@ -781,15 +830,23 @@ impl ReaderState {
                                 ui.allocate_exact_size(page_size, egui::Sense::click_and_drag());
 
                             // Determine active page as user scrolls continuously
-                            let dist =
-                                if focus_y >= page_rect.top() && focus_y <= page_rect.bottom() {
-                                    0.0
-                                } else {
-                                    (page_rect.center().y - focus_y).abs()
-                                };
+                            // At low zoom several pages fit at once. A jump to the
+                            // last page can be clamped by the bottom of the scroll area.
+                            // Keep the explicitly chosen page until the user scrolls.
+                            let dist = if self.pinned_page
+                                && self.current_page == page_idx
+                                && ui.is_rect_visible(page_rect)
+                            {
+                                -1.
+                            } else if focus_y >= page_rect.top() && focus_y <= page_rect.bottom() {
+                                0.0
+                            } else {
+                                (page_rect.center().y - focus_y).abs()
+                            };
                             if dist < best_dist {
                                 best_dist = dist;
                                 visible_anchor_page = Some(page_idx);
+                                page_top = page_rect.top() - ui.min_rect().top();
                             }
 
                             if ui.is_rect_visible(page_rect.expand(120.0)) {
@@ -809,6 +866,8 @@ impl ReaderState {
                                             ),
                                             egui::Color32::WHITE,
                                         );
+                                        self.find.paint(ui, page_idx, page_rect);
+                                        self.paint_source(ui, page_idx, page_rect);
                                         let pointer = response.interact_pointer_pos();
                                         if let Some(hover_pos) = response.hover_pos() {
                                             if hit_test_annotation(
@@ -1045,8 +1104,16 @@ impl ReaderState {
                     });
                 });
 
+                if jump.is_none() && (shown.state.offset.y - self.last_orig_scroll_y).abs() > 1.0 {
+                    self.pinned_page = false;
+                }
                 // Update current_page continuously as user scrolls
                 if let Some(p_idx) = visible_anchor_page {
+                    let page_height = width * self.engine.page_aspect(p_idx);
+                    self.viewport_offset = Some((
+                        (shown.state.offset.x / width).clamp(0., 1.),
+                        ((shown.state.offset.y - page_top) / page_height).clamp(-1., 1.),
+                    ));
                     if p_idx != self.current_page {
                         self.current_page = p_idx;
                         if !ctx.wants_keyboard_input() {
@@ -1632,7 +1699,7 @@ impl Reference<'_> {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     );
                 if let Some(page) = doc.scroll_to_page.take() {
-                    doc.sync_orig_scroll_y = Some((doc.page_top_y(page, w) - 6.).max(0.));
+                    doc.sync_orig_scroll_y = Some((doc.page_top_y(page, w, 0.) - 6.).max(0.));
                 }
                 if let Some(y) = doc.sync_orig_scroll_y.take() {
                     area = area.vertical_scroll_offset(y);

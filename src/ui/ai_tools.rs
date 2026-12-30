@@ -7,7 +7,12 @@ impl PaperApp {
         if let Some(job) = &self.ai.job {
             ui.spinner();
             let message = job.progress.map_or_else(
-                || job.label.clone(),
+                || {
+                    job.source_stage
+                        .as_ref()
+                        .map(|s| s.label(zh))
+                        .unwrap_or_else(|| job.label.clone())
+                },
                 |(n, total)| {
                     if zh {
                         format!("正在分析 {n}/{total} 篇文献…")
@@ -188,9 +193,9 @@ impl PaperApp {
             ui.add_space(4.);
             ui.label(
                 egui::RichText::new(if zh {
-                    "填写你的 API 地址、模型名和 Key 即可使用 AI 问答、全文总结与一键整理；仅发送当前论文文本与提问。"
+                    "问答会将问题、相关原文、笔记、批注及当前对话最近 10 条消息发给所选模型。长文总结或难以直接定位的问题可能分批发送全文，产生多次请求。"
                 } else {
-                    "Enter your Base URL, model ID, and API key to enable AI chat, summaries, and organization."
+                    "Questions may include passages, notes, annotations and up to 10 recent messages. Long summaries or questions without a clear match may send the full text to the model in multiple requests."
                 })
                 .size(TEXT_XS)
                 .color(p.muted),
@@ -362,6 +367,14 @@ impl PaperApp {
             {
                 ai_prefs_dirty = true;
             }
+            ui.add_space(6.);
+            let mut history_enabled = self.ai.history.enabled;
+            if ui.checkbox(&mut history_enabled, if zh { "将 AI 问答历史保存在本机文库" }
+                else { "Save AI chats in this local library" }).changed() {
+                self.set_history_enabled(history_enabled);
+            }
+            ui.label(egui::RichText::new(if zh { "本机历史随文库备份。关闭后不再保存新问答，旧记录可在「历史」中清空。" }
+                else { "Local history is included in backups. Turn this off to stop saving new chats. Clear existing chats in History." }).size(11.5).color(p.muted));
             if ai_prefs_dirty {
                 self.save_ai_prefs_only();
             }
@@ -427,14 +440,12 @@ impl PaperApp {
         paper_context: &str,
         pdf_path: Option<PathBuf>,
     ) {
-        if self.ai.chat_paper_key != paper_key && !self.ai.chat_paper_key.is_empty() {
-            self.ai.chat_history.clear();
-            self.ai.chat_paper_key = paper_key.to_owned();
-        }
+        self.activate_saved_chat(paper_key);
         let ready = !self.ai.client.config.model.trim().is_empty()
             && self.ai.client.config.endpoint().is_ok();
         let busy = self.ai.job.is_some();
         let mut send_question: Option<String> = None;
+        let mut source_link = None;
 
         // Minimal paper context title bar (no cluttered dropdowns or buttons at top!)
         if !paper_title.trim().is_empty() || !self.ai.chat_history.is_empty() {
@@ -443,7 +454,7 @@ impl PaperApp {
                     if !self.ai.chat_history.is_empty()
                         && ui.small_button(if zh { "清空" } else { "Clear" }).clicked()
                     {
-                        self.ai.chat_history.clear();
+                        self.show_history(paper_key, true);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let title_text = if paper_title.trim().is_empty() {
@@ -576,7 +587,7 @@ impl PaperApp {
                                             .button(if zh { "清空对话" } else { "Clear chat" })
                                             .clicked()
                                     {
-                                        self.ai.chat_history.clear();
+                                        self.show_history(paper_key, true);
                                         ui.close_menu();
                                     }
                                     if ui
@@ -790,15 +801,28 @@ impl PaperApp {
                                 }),
                             );
                             ui.add_space(2.);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&msg.content)
-                                        .size(TEXT_SM)
-                                        .color(if is_err { p.error } else { p.ink }),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
+                            if msg.role == "assistant" && msg.trace.is_some() {
+                                if let Some(link) = crate::evidence::ui::answer(
+                                    ui,
+                                    p,
+                                    zh,
+                                    &msg.content,
+                                    msg.trace.as_ref(),
+                                    TEXT_SM,
+                                ) {
+                                    source_link = Some(link);
+                                }
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&msg.content)
+                                            .size(TEXT_SM)
+                                            .color(if is_err { p.error } else { p.ink }),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
                         });
                     ui.add_space(6.);
                 }
@@ -807,9 +831,11 @@ impl PaperApp {
                 }
             });
 
+        if let Some(link) = source_link {
+            self.follow_source(paper_key, link);
+        }
         if let Some(q) = send_question {
-            self.ai
-                .ask_question(paper_key.to_owned(), paper_context.to_owned(), pdf_path, q);
+            self.ask_with_history(paper_key.to_owned(), paper_context.to_owned(), pdf_path, q);
         }
     }
 
@@ -826,6 +852,7 @@ impl PaperApp {
     }
 
     pub(super) fn ai_windows(&mut self, ctx: &egui::Context, p: &ThemePalette, zh: bool) {
+        self.history_window(ctx, p, zh);
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if self.ai.choose_scope {
             let mut open = !esc;

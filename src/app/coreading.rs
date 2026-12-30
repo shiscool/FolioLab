@@ -20,7 +20,7 @@ impl PaperApp {
             .reader
             .as_ref()
             .map(|r| &r.view)
-            .filter(|r| r.group_id.as_deref() == Some(group));
+            .filter(|r| !self.reader_hidden && r.group_id.as_deref() == Some(group));
         if self.lan.online.contains(group) {
             let _ = self.lan.send(
                 group,
@@ -33,9 +33,10 @@ impl PaperApp {
     }
 
     pub(super) fn leave_reader(&mut self) {
-        if let Some(group) = self.reader.as_ref().and_then(|r| r.view.group_id.clone()) {
+        if self.reader.is_some() {
+            // Leaving a room returns to the library without orphaning other tabs.
+            self.reader_hidden = true;
             self.close_reader_tab(self.reader_tabs_left.len());
-            self.report_reading(&group);
         }
     }
 
@@ -46,6 +47,7 @@ impl PaperApp {
         }) {
             self.reader_hidden = false;
             r.view.right_tab = ReaderRightTab::Chat;
+            self.report_reading(&invite.group);
             return Ok(());
         }
         let paper = shared::paper(&self.db, &invite.group, &invite.room)?
@@ -141,9 +143,12 @@ impl PaperApp {
             self.lan
                 .invitations
                 .retain(|i| i.group != group || &i.room != id);
-            if self.reader.as_ref().is_some_and(|r| {
-                r.view.group_id.as_deref() == Some(group) && r.view.room_id.as_ref() == Some(id)
-            }) {
+            let keep = |r: &reading::Reading| {
+                r.view.group_id.as_deref() != Some(group) || r.view.room_id.as_ref() != Some(id)
+            };
+            self.reader_tabs_left.retain(keep);
+            self.reader_tabs_right.retain(keep);
+            if self.reader.as_ref().is_some_and(|r| !keep(r)) {
                 self.leave_reader();
                 self.set_notice(NoticeKind::Info, "这篇群组论文已移入回收站。");
             }

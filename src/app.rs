@@ -35,19 +35,25 @@ use crate::{database, pdf_tools};
 
 mod citation;
 mod coreading;
+mod editor;
 mod files;
+mod history;
 mod intelligence;
 mod lan;
 mod library;
 mod maintenance;
+mod metadata;
 #[cfg(test)]
 mod metadata_tests;
 mod reading;
+mod sources;
 #[cfg(test)]
 mod tests;
 mod transfers;
+mod trash;
 #[path = "ui/mod.rs"]
 mod ui;
+mod workspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoticeKind {
@@ -160,7 +166,7 @@ pub(super) enum BatchEnrichEvent {
         title: String,
     },
     Updated {
-        paper_id: i64,
+        original: Box<Paper>,
         meta: pdf_tools::ScannedMetadata,
     },
     Failed {
@@ -168,8 +174,6 @@ pub(super) enum BatchEnrichEvent {
         paper_id: i64,
     },
     Finished {
-        updated: usize,
-        failed: usize,
         cancelled: bool,
     },
 }
@@ -244,6 +248,8 @@ pub(crate) struct PaperApp {
     redo_moves: Vec<PendingMove>,
     search_open: bool,
     reader_hidden: bool,
+    workspace: workspace::Workspace,
+    sources: sources::Sources,
     open_rx: Option<Receiver<Result<Paper, String>>>,
     ai: intelligence::Intelligence,
     lan: lan::Lan,
@@ -255,6 +261,8 @@ pub(crate) struct PaperApp {
     selected: Option<Paper>,
     hidden_original: Option<Paper>,
     split_reader: Option<egui::Id>,
+    editor: editor::Editor,
+    lookup_start: Option<Paper>,
     search: String,
     loaded_search: String,
     loaded_collection: Option<i64>,
@@ -299,8 +307,7 @@ pub(crate) struct PaperApp {
     annotation_page: i64,
     annotation_quote: String,
     annotation_note: String,
-    delete_confirmation: bool,
-    delete_target: Option<i64>,
+    pending_delete: Option<trash::DeleteRequest>,
     tags: Vec<Tag>,
     tag_filter: Option<String>,
     loaded_tag_filter: Option<String>,
@@ -403,6 +410,8 @@ impl PaperApp {
             redo_moves: Vec::new(),
             search_open: false,
             reader_hidden: false,
+            workspace: workspace::Workspace::default(),
+            sources: sources::Sources::default(),
             open_rx: None,
             ai: intelligence::Intelligence::load(&db),
             lan: lan::Lan::default(),
@@ -417,6 +426,8 @@ impl PaperApp {
             selected: None,
             hidden_original: None,
             split_reader: None,
+            editor: editor::Editor::default(),
+            lookup_start: None,
             search: String::new(),
             loaded_search: String::new(),
             loaded_collection: None,
@@ -461,8 +472,7 @@ impl PaperApp {
             annotation_page: 1,
             annotation_quote: String::new(),
             annotation_note: String::new(),
-            delete_confirmation: false,
-            delete_target: None,
+            pending_delete: None,
             tags: Vec::new(),
             tag_filter: None,
             loaded_tag_filter: None,
@@ -528,13 +538,9 @@ impl PaperApp {
         app.load_citation_history();
         app.migrate_legacy_ai_summaries();
         app.reload()?;
-        if app.selected.is_none() {
-            if let Some(first) = app.papers.first().cloned() {
-                let first_id = first.id;
-                app.annotation_page = first.current_page.max(1);
-                app.selected = Some(first);
-                let _ = app.load_annotations(first_id);
-            }
+        app.select_for_edit(app.papers.first().cloned())?;
+        if let Err(err) = app.start_workspace_restore() {
+            app.set_notice(NoticeKind::Error, err);
         }
         app.resume_groups();
         #[cfg(not(test))]
@@ -1009,7 +1015,12 @@ impl PaperApp {
                     Ok(crate::updater::UpdateDownloadEvent::ReadyToRestart(tmp_exe, expected)) => {
                         finished = true;
                         self.update_downloading = false;
-                        match crate::updater::apply_update_and_relaunch(&tmp_exe, &expected) {
+                        // The native updater exits the old process immediately, so eframe's
+                        // normal on_exit callback cannot save the current workspace here.
+                        let result = self.checkpoint_profile().and_then(|_| {
+                            crate::updater::apply_update_and_relaunch(&tmp_exe, &expected)
+                        });
+                        match result {
                             Ok(()) => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 std::process::exit(0);
@@ -1116,6 +1127,7 @@ impl PaperApp {
             return;
         };
         let (tx, rx) = mpsc::channel();
+        self.lookup_start = Some(paper.clone());
         self.searching_online = true;
         self.online_rx = Some(rx);
         self.set_notice(
@@ -1141,54 +1153,6 @@ impl PaperApp {
             let _ = tx.send((paper_id, res));
         });
     }
-
-    fn apply_online_metadata(&mut self, paper_id: i64, meta: pdf_tools::ScannedMetadata) {
-        if let Some(paper) = self.selected.as_mut().filter(|p| p.id == paper_id) {
-            if let Some(t) = meta.title {
-                let cleaned = pdf_tools::clean_metadata_title(&t);
-                if !cleaned.is_empty() {
-                    paper.title = cleaned;
-                }
-            }
-            if let Some(v) = meta.authors {
-                paper.authors = v;
-            }
-            if let Some(v) = meta.year {
-                paper.year = v;
-            }
-            if let Some(v) = meta.journal {
-                paper.journal = v;
-            }
-            if let Some(v) = meta.volume {
-                paper.volume = v;
-            }
-            if let Some(v) = meta.issue {
-                paper.issue = v;
-            }
-            if let Some(v) = meta.pages {
-                paper.pages = v;
-            }
-            if let Some(v) = meta.doi {
-                paper.doi = v;
-            }
-            if let Some(v) = meta.abstract_text {
-                paper.abstract_text = v;
-            }
-            if let Err(err) = self.save_selected() {
-                self.set_notice(NoticeKind::Error, err);
-            } else {
-                self.set_notice(
-                    NoticeKind::Success,
-                    if self.language == Language::Chinese {
-                        "已联网补全元数据与摘要并自动保存。"
-                    } else {
-                        "Online metadata & abstract fetched and saved."
-                    },
-                );
-            }
-        }
-    }
-
     pub(super) fn paper_needs_online_enrich(p: &Paper) -> bool {
         let title = p.title.trim();
         pdf_tools::is_junk_pdf_title(title)
@@ -1333,7 +1297,7 @@ impl PaperApp {
                 ) {
                     Ok(meta) => {
                         let _ = tx.send(BatchEnrichEvent::Updated {
-                            paper_id: paper.id,
+                            original: Box::new(paper),
                             meta,
                         });
                     }
@@ -1347,157 +1311,8 @@ impl PaperApp {
                 }
                 std::thread::sleep(Duration::from_millis(650));
             }
-            let _ = tx.send(BatchEnrichEvent::Finished {
-                updated: 0,
-                failed: 0,
-                cancelled,
-            });
+            let _ = tx.send(BatchEnrichEvent::Finished { cancelled });
         });
-    }
-
-    fn apply_batch_paper_metadata(
-        &mut self,
-        paper_id: i64,
-        meta: pdf_tools::ScannedMetadata,
-    ) -> bool {
-        let current: Option<(
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-        )> = self
-            .db
-            .query_row(
-                "SELECT title, authors, year, journal, volume, issue, pages, doi, abstract_text
-                     FROM papers WHERE id=?1",
-                [paper_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                    ))
-                },
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let Some((
-            mut title,
-            mut authors,
-            mut year,
-            mut journal,
-            mut volume,
-            mut issue,
-            mut pages,
-            mut doi,
-            mut abstract_text,
-        )) = current
-        else {
-            return false;
-        };
-        let orig = (
-            title.clone(),
-            authors.clone(),
-            year.clone(),
-            journal.clone(),
-            volume.clone(),
-            issue.clone(),
-            pages.clone(),
-            doi.clone(),
-            abstract_text.clone(),
-        );
-        if let Some(t) = meta.title {
-            let cleaned = pdf_tools::clean_metadata_title(&t);
-            if !cleaned.is_empty() {
-                title = cleaned;
-            }
-        }
-        if let Some(v) = meta.authors {
-            authors = v;
-        }
-        if let Some(v) = meta.year {
-            year = v;
-        }
-        if let Some(v) = meta.journal {
-            journal = v;
-        }
-        if let Some(v) = meta.volume {
-            volume = v;
-        }
-        if let Some(v) = meta.issue {
-            issue = v;
-        }
-        if let Some(v) = meta.pages {
-            pages = v;
-        }
-        if let Some(v) = meta.doi {
-            doi = v;
-        }
-        if let Some(v) = meta.abstract_text {
-            abstract_text = v;
-        }
-        let changed = (
-            &title,
-            &authors,
-            &year,
-            &journal,
-            &volume,
-            &issue,
-            &pages,
-            &doi,
-            &abstract_text,
-        ) != (
-            &orig.0, &orig.1, &orig.2, &orig.3, &orig.4, &orig.5, &orig.6, &orig.7, &orig.8,
-        );
-        if !changed {
-            return false;
-        }
-        let _ = self.db.execute(
-            "UPDATE papers
-             SET title=?1, authors=?2, year=?3, journal=?4, volume=?5, issue=?6, pages=?7, doi=?8, abstract_text=?9
-             WHERE id=?10",
-            params![
-                title,
-                authors,
-                year,
-                journal,
-                volume,
-                issue,
-                pages,
-                doi,
-                abstract_text,
-                paper_id
-            ],
-        );
-        for target in self
-            .papers
-            .iter_mut()
-            .filter(|p| p.id == paper_id)
-            .chain(self.selected.as_mut().filter(|p| p.id == paper_id))
-        {
-            target.title = title.clone();
-            target.authors = authors.clone();
-            target.year = year.clone();
-            target.journal = journal.clone();
-            target.volume = volume.clone();
-            target.issue = issue.clone();
-            target.pages = pages.clone();
-            target.doi = doi.clone();
-            target.abstract_text = abstract_text.clone();
-        }
-        true
     }
 
     pub(super) fn poll_batch_enrich(&mut self, ctx: &egui::Context) {
@@ -1510,15 +1325,15 @@ impl PaperApp {
                         state.done = index;
                         state.current_title = title;
                     }
-                    BatchEnrichEvent::Updated { paper_id, meta } => {
+                    BatchEnrichEvent::Updated { original, meta } => {
                         state.done = (state.done + 1).min(state.total);
-                        events.push((paper_id, meta));
+                        events.push((original, meta));
                     }
                     BatchEnrichEvent::Failed { .. } => {
                         state.done = (state.done + 1).min(state.total);
                         state.failed += 1;
                     }
-                    BatchEnrichEvent::Finished { cancelled, .. } => {
+                    BatchEnrichEvent::Finished { cancelled } => {
                         finished_cancelled = Some(cancelled);
                     }
                 }
@@ -1527,11 +1342,14 @@ impl PaperApp {
         }
         let mut newly_updated = 0usize;
         let mut newly_unchanged = 0usize;
-        for (pid, meta) in events {
-            if self.apply_batch_paper_metadata(pid, meta) {
-                newly_updated += 1;
-            } else {
-                newly_unchanged += 1;
+        for (original, meta) in events {
+            match self.apply_batch_paper_metadata(&original, meta) {
+                Ok(true) => newly_updated += 1,
+                Ok(false) => newly_unchanged += 1,
+                Err(err) => {
+                    newly_unchanged += 1;
+                    self.set_notice(NoticeKind::Error, err);
+                }
             }
         }
         if let Some(state) = self.batch_enrich.as_mut() {

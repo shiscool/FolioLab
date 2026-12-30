@@ -1229,7 +1229,7 @@ impl PaperApp {
                     .ai
                     .pending_summary
                     .as_ref()
-                    .is_some_and(|(pid, _)| *pid == paper_id);
+                    .is_some_and(|item| item.paper_id == paper_id);
                 let paper_title = self
                     .papers
                     .iter()
@@ -1240,6 +1240,8 @@ impl PaperApp {
                 let md_path = self.summary_path(paper_id);
                 let can_undo_md = self.ai.last_summary_undo.is_some();
                 let mut open = true;
+                let mut summary_link = None;
+                let mut do_append = false;
                 let mut do_confirm = false;
                 let mut do_discard = false;
                 let mut do_save_edit = false;
@@ -1383,20 +1385,39 @@ impl PaperApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(580.0);
                                     if self.ai.summary_viewer_edit_mode && !is_pending {
-                                        ui.add(
-                                            egui::TextEdit::multiline(
-                                                &mut self.ai.summary_viewer_draft,
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::multiline(
+                                                    &mut self.ai.summary_viewer_draft,
+                                                )
+                                                .frame(false)
+                                                .desired_width(ui.available_width())
+                                                .desired_rows(18),
                                             )
-                                            .frame(false)
-                                            .desired_width(ui.available_width())
-                                            .desired_rows(18),
-                                        );
+                                            .changed()
+                                        {
+                                            // Editing prose can leave every page label at the
+                                            // same byte offset. A valid label alone is not proof.
+                                            self.ai.summary_viewer_trace = None;
+                                        }
                                     } else {
                                         crate::theme::render_markdown_notes(
                                             ui,
                                             &p,
                                             &self.ai.summary_viewer_draft,
                                         );
+                                        if let Some(trace) =
+                                            self.ai.summary_viewer_trace.as_ref().filter(|t| {
+                                                t.validate(&self.ai.summary_viewer_draft)
+                                            })
+                                        {
+                                            summary_link = crate::evidence::ui::notes(
+                                                ui,
+                                                &p,
+                                                is_zh,
+                                                std::slice::from_ref(trace),
+                                            );
+                                        }
                                     }
                                 });
                         });
@@ -1419,9 +1440,18 @@ impl PaperApp {
                             if secondary_button(
                                 ui,
                                 &p,
-                                if is_zh { "撤销放弃" } else { "Discard" },
+                                if is_zh {
+                                    "追加到笔记"
+                                } else {
+                                    "Add to notes"
+                                },
                             )
                             .clicked()
+                            {
+                                do_append = true;
+                            }
+                            if secondary_button(ui, &p, if is_zh { "撤销放弃" } else { "Discard" })
+                                .clicked()
                             {
                                 do_discard = true;
                             }
@@ -1451,7 +1481,16 @@ impl PaperApp {
                         self.summarize(paper);
                     }
                 }
-                if do_confirm {
+                if let Some(link) = summary_link {
+                    self.ai.summary_viewer_paper_id = None;
+                    self.follow_source(&format!("paper:{paper_id}"), link);
+                }
+                if do_append {
+                    match self.append_pending_summary() {
+                        Ok(()) => self.ai.summary_viewer_paper_id = None,
+                        Err(err) => self.set_notice(NoticeKind::Error, err),
+                    }
+                } else if do_confirm {
                     if let Err(err) = self.confirm_pending_summary() {
                         self.set_notice(NoticeKind::Error, err);
                     }
@@ -1488,48 +1527,42 @@ impl PaperApp {
                 }
             }
         }
-        if self.delete_confirmation {
-            if esc {
-                self.delete_confirmation = false;
-                self.delete_target = None;
+        if let Some(request) = self.pending_delete.take() {
+            if esc || !self.show_trash || self.lan.active.is_some() {
+                return;
             }
+            let mut confirm = false;
+            let mut cancel = false;
             crate::theme::modal_window(
                 ctx,
                 &p,
-                egui::RichText::new(tr(self.language, "delete_title")).size(15.0).strong().color(p.ink),
+                egui::RichText::new(tr(self.language, "delete_title"))
+                    .size(15.0)
+                    .strong()
+                    .color(p.ink),
             )
-                .show(ctx, |ui| {
-                    ui.set_min_width(380.0);
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                    ui.label(tr(self.language, "delete_warning"));
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if danger_button(ui, &p, tr(self.language, "delete_done")).clicked() {
-                                if let Some(id) = self.delete_target {
-                                    if let Err(error) = self.delete_forever(id) {
-                                        self.notice = error;
-                                    }
-                                } else {
-                                    for id in self.selected_ids.clone() {
-                                        if let Err(error) = self.delete_forever(id) {
-                                            self.notice = error;
-                                        }
-                                    }
-                                    self.selected_ids.clear();
-                                }
-                                self.delete_confirmation = false;
-                                self.delete_target = None;
-                            }
-                            if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
-                                self.delete_confirmation = false;
-                                self.delete_target = None;
-                            }
-                        });
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(tr(self.language, "delete_warning"))
+                    .on_hover_text(&request.summary);
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        confirm = danger_button(ui, &p, tr(self.language, "delete_done")).clicked();
+                        cancel = secondary_button(ui, &p, tr(self.language, "cancel")).clicked();
                     });
                 });
+            });
+            if confirm {
+                if let Err(error) = self.delete_forever(request) {
+                    self.set_notice(NoticeKind::Error, error);
+                }
+            } else if !cancel {
+                self.pending_delete = Some(request);
+            }
         }
     }
 
@@ -1935,6 +1968,34 @@ impl PaperApp {
         ui.add_space(14.0);
 
         let mut changed = false;
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "恢复上次阅读工作区"
+            } else {
+                "Restore reading workspace"
+            },
+            if is_zh {
+                "启动时恢复标签、阅读位置和缩放。只打开本机已有的 PDF。"
+            } else {
+                "Restore tabs, position and zoom using local PDFs only."
+            },
+            |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut self.reader_prefs.restore_workspace,
+                        if is_zh {
+                            "自动恢复"
+                        } else {
+                            "Restore on start"
+                        },
+                    )
+                    .changed();
+            },
+        );
+        ui.add_space(8.);
         // Card 0: Translation engine & split-screen bilingual layout
         setting_card(
             ui,
@@ -2159,6 +2220,12 @@ impl PaperApp {
                         changed = true;
                     }
                 };
+                ui.label(egui::RichText::new(if is_zh {
+                    "Ctrl+F 查找全文，Ctrl+B 添加书签。若与自定义快捷键冲突，优先使用自定义设置。"
+                } else {
+                    "Ctrl+F finds text and Ctrl+B bookmarks the page. Custom assignments take precedence."
+                }).size(12.).color(p.muted));
+                ui.add_space(6.);
                 egui::Grid::new("reader_shortcuts_grid")
                     .num_columns(4)
                     .min_col_width(82.0)

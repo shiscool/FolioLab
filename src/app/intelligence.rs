@@ -6,25 +6,32 @@ use std::sync::{
     Arc,
 };
 
+use crate::ai::grounding::{self, Stage};
+use crate::evidence::Answer;
+
 const BATCH: usize = 12;
 
 enum Output {
     Models(Vec<String>),
     Preview(Preview),
-    Summary(i64, String, String),
+    Summary(i64, String, Answer),
     Selection(String, String, bool),
-    ChatReply(String),
+    ChatReply(Answer),
     PagesTranslated(usize),
 }
 enum Event {
     Progress(usize, usize),
+    SourceStage(Stage),
     PageTranslated(String, usize, crate::reader::TranslatedPage),
     Finished(Result<Output, String>),
 }
 pub(super) struct Job {
     pub label: String,
+    pub source_stage: Option<Stage>,
+    pub(super) turn: Option<i64>,
     pub progress: Option<(usize, usize)>,
-    pub is_chat: bool,
+    chat_key: Option<String>,
+    selection_key: Option<String>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Event>,
 }
@@ -35,9 +42,35 @@ impl Drop for Job {
 }
 
 #[derive(Default)]
+struct Session {
+    history: Vec<ai::AiChatMessage>,
+    draft: String,
+    selection: String,
+    result: String,
+    translated: bool,
+}
+
+impl Session {
+    fn is_empty(&self) -> bool {
+        self.history.is_empty()
+            && self.draft.is_empty()
+            && self.selection.is_empty()
+            && self.result.is_empty()
+    }
+}
+
+pub(super) struct PendingSummary {
+    pub paper_id: i64,
+    pub created: String,
+    pub text: String,
+    pub trace: Option<crate::evidence::Trace>,
+}
+
+#[derive(Default)]
 pub(super) struct Intelligence {
     pub client: Client,
     pub remember: bool,
+    pub history: history::History,
     pub models: Vec<String>,
     pub visible_models: Vec<String>,
     pub visible_models_search: String,
@@ -51,7 +84,8 @@ pub(super) struct Intelligence {
     pub choose_scope: bool,
     pub preview: Option<Preview>,
     pub explanation: Option<(String, bool)>,
-    pub pending_summary: Option<(i64, String)>,
+    pub pending_summary: Option<Arc<PendingSummary>>,
+    pub summary_viewer_trace: Option<crate::evidence::Trace>,
     pub last_summary_undo: Option<(i64, Option<String>)>,
     pub summary_viewer_paper_id: Option<i64>,
     pub summary_viewer_draft: String,
@@ -60,6 +94,7 @@ pub(super) struct Intelligence {
     pub can_undo: bool,
     pub pending_ai_links: HashSet<(i64, i64)>,
     pub feedback: String,
+    inactive: HashMap<String, Session>,
     pub chat_history: Vec<ai::AiChatMessage>,
     pub chat_draft: String,
     pub chat_paper_key: String,
@@ -67,7 +102,7 @@ pub(super) struct Intelligence {
     pub selection_result: String,
     pub selection_is_translate: bool,
     pub page_translations: HashMap<String, HashMap<usize, crate::reader::TranslatedPage>>,
-    pub pdf_text_cache: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pub pdf_text_cache: grounding::SharedCache,
 }
 
 impl Intelligence {
@@ -112,6 +147,10 @@ impl Intelligence {
         let custom_tree_spec = pref("ai_custom_tree_spec").unwrap_or_default();
         Self {
             remember: !config.api_key.is_empty(),
+            history: history::History {
+                enabled: pref("ai_history_enabled").as_deref() != Some("0"),
+                ..Default::default()
+            },
             models,
             visible_models,
             organize_mode,
@@ -140,10 +179,123 @@ impl Intelligence {
         out
     }
 
+    /// One session per library paper or reader context. The pending job holds
+    /// the sending key, so navigating does not redirect a late answer.
+    pub fn activate_chat(&mut self, key: &str) {
+        if self.chat_paper_key == key {
+            return;
+        }
+        let prev = Session {
+            history: std::mem::take(&mut self.chat_history),
+            draft: std::mem::take(&mut self.chat_draft),
+            selection: std::mem::take(&mut self.selection_source),
+            result: std::mem::take(&mut self.selection_result),
+            translated: self.selection_is_translate,
+        };
+        let old_key = std::mem::replace(&mut self.chat_paper_key, key.to_owned());
+        if !old_key.is_empty() && !prev.is_empty() {
+            self.inactive.insert(old_key, prev);
+        }
+        let current = self.inactive.remove(key).unwrap_or_default();
+        self.chat_history = current.history;
+        self.chat_draft = current.draft;
+        self.selection_source = current.selection;
+        self.selection_result = current.result;
+        self.selection_is_translate = current.translated;
+    }
+
+    fn deliver_chat(&mut self, key: &str, role: &str, answer: Answer) {
+        let history = if self.chat_paper_key == key {
+            &mut self.chat_history
+        } else {
+            &mut self.inactive.entry(key.to_owned()).or_default().history
+        };
+        history.push(ai::AiChatMessage {
+            role: role.to_owned(),
+            content: answer.text,
+            trace: answer.trace,
+        });
+    }
+
+    pub fn clear_chat(&mut self) {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.chat_key.as_ref() == Some(&self.chat_paper_key))
+        {
+            self.job = None;
+        }
+        self.chat_history.clear();
+    }
+
+    pub(super) fn clear_all_chats(&mut self) {
+        if self.job.as_ref().is_some_and(|j| j.chat_key.is_some()) {
+            self.job = None;
+        }
+        self.chat_history.clear();
+        for session in self.inactive.values_mut() {
+            session.history.clear();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.selection_key.as_ref() == Some(&self.chat_paper_key))
+        {
+            self.job = None;
+        }
+        self.selection_source.clear();
+        self.selection_result.clear();
+    }
+
+    pub fn forget_paper(&mut self, id: i64, hash: &str) {
+        if self
+            .pending_summary
+            .as_ref()
+            .is_some_and(|s| s.paper_id == id)
+        {
+            self.pending_summary = None;
+        }
+        if self.summary_viewer_paper_id == Some(id) {
+            self.summary_viewer_paper_id = None;
+            self.summary_viewer_trace = None;
+            self.summary_viewer_draft.clear();
+        }
+        if self
+            .last_summary_undo
+            .as_ref()
+            .is_some_and(|(pid, _)| *pid == id)
+        {
+            self.last_summary_undo = None;
+        }
+        for key in [
+            format!("paper:{id}"),
+            format!("reader:personal:{id}:{hash}"),
+        ] {
+            if self.job.as_ref().is_some_and(|j| {
+                j.chat_key.as_ref() == Some(&key) || j.selection_key.as_ref() == Some(&key)
+            }) {
+                self.job = None;
+            }
+            self.inactive.remove(&key);
+            self.history.loaded.remove(&key);
+            self.history.refresh();
+            if self.chat_paper_key == key {
+                self.chat_history.clear();
+                self.chat_draft.clear();
+                self.selection_source.clear();
+                self.selection_result.clear();
+                self.chat_paper_key.clear();
+            }
+        }
+    }
+
     fn start_slot(
         client: Client,
         label: &str,
-        is_chat: bool,
+        chat_key: Option<String>,
         run: impl FnOnce(Client, Arc<AtomicBool>, &mpsc::Sender<Event>) -> Result<Output, String>
             + Send
             + 'static,
@@ -159,8 +311,11 @@ impl Intelligence {
         });
         Job {
             label: label.into(),
+            source_stage: None,
+            turn: None,
             progress: None,
-            is_chat,
+            chat_key,
+            selection_key: None,
             cancel,
             rx,
         }
@@ -177,7 +332,7 @@ impl Intelligence {
             return;
         }
         self.feedback.clear();
-        self.job = Some(Self::start_slot(self.client.clone(), label, false, run));
+        self.job = Some(Self::start_slot(self.client.clone(), label, None, run));
     }
 
     pub fn cancel(&mut self) {
@@ -198,6 +353,9 @@ impl Intelligence {
     }
 
     pub fn explain(&mut self, text: String, translate: bool, prefer_google: bool) {
+        if self.job.is_some() {
+            return;
+        }
         self.selection_source = text.clone();
         self.selection_result.clear();
         self.selection_is_translate = translate;
@@ -217,6 +375,9 @@ impl Intelligence {
                     .map(|res| Output::Selection(src, res, translate))
             },
         );
+        if let Some(job) = &mut self.job {
+            job.selection_key = Some(self.chat_paper_key.clone());
+        }
     }
 
     pub fn translate_pages(
@@ -237,7 +398,7 @@ impl Intelligence {
         self.translate_job = Some(Self::start_slot(
             self.client.clone(),
             label,
-            false,
+            None,
             move |client, cancel, tx| {
                 let mut pages = layouts_rx
                     .recv_timeout(Duration::from_secs(25))
@@ -308,55 +469,66 @@ impl Intelligence {
         ));
     }
 
+    #[cfg(test)]
     pub fn ask_question(
         &mut self,
-        paper_key: String,
-        paper_context: String,
-        pdf_path: Option<PathBuf>,
+        key: String,
+        context: String,
+        path: Option<PathBuf>,
         question: String,
+    ) {
+        self.ask_verified(key, context, path, question, None);
+    }
+
+    pub fn ask_verified(
+        &mut self,
+        key: String,
+        context: String,
+        path: Option<PathBuf>,
+        question: String,
+        expected: Option<String>,
     ) {
         let q = question.trim().to_owned();
         if q.is_empty() || self.job.is_some() {
             return;
         }
-        if self.chat_paper_key != paper_key {
-            self.chat_history.clear();
-            self.chat_paper_key = paper_key;
-        }
-        let history = self.chat_history.clone();
-        self.chat_history.push(ai::AiChatMessage {
-            role: "user".to_owned(),
-            content: q.clone(),
-        });
+        self.activate_chat(&key);
+        let mut history: Vec<_> = self
+            .chat_history
+            .iter()
+            .rev()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .take(10)
+            .map(|m| ai::AiChatMessage::plain(&m.role, m.content.clone()))
+            .collect();
+        history.reverse();
+        self.chat_history
+            .push(ai::AiChatMessage::plain("user", q.clone()));
         self.feedback.clear();
         let cache = self.pdf_text_cache.clone();
         self.job = Some(Self::start_slot(
             self.client.clone(),
-            "AI 正在结合整篇论文思考…",
-            true,
-            move |client, _, _| {
-                let mut full_ctx = paper_context;
-                if let Some(path) = pdf_path.filter(|p| !p.as_os_str().is_empty() && p.is_file()) {
-                    let key = path.to_string_lossy().to_string();
-                    let cached = cache.lock().ok().and_then(|m| m.get(&key).cloned());
-                    let body = match cached {
-                        Some(text) => Some(text),
-                        None => match crate::reader::extract_pdf_full_text(path) {
-                            Ok(text) if !text.trim().is_empty() => {
-                                if let Ok(mut m) = cache.lock() {
-                                    m.insert(key, text.clone());
-                                }
-                                Some(text)
-                            }
-                            _ => None,
+            "AI 正在处理问题…",
+            Some(key),
+            move |client, cancel, tx| {
+                grounding::generate(
+                    &client,
+                    grounding::Request {
+                        path: path.as_deref(),
+                        expected: expected.as_deref(),
+                        context: &context,
+                        question: Some(&q),
+                        history: &history,
+                    },
+                    &cache,
+                    grounding::Work {
+                        cancel: &cancel,
+                        progress: &|s| {
+                            let _ = tx.send(Event::SourceStage(s));
                         },
-                    };
-                    if let Some(text) = body {
-                        full_ctx.push_str("\n\n=== 论文完整正文 ===\n");
-                        full_ctx.push_str(&text);
-                    }
-                }
-                ai::ask_paper(&client, &full_ctx, &history, &q).map(Output::ChatReply)
+                    },
+                )
+                .map(Output::ChatReply)
             },
         ));
     }
@@ -501,36 +673,36 @@ impl PaperApp {
             }
         };
         let cache = self.ai.pdf_text_cache.clone();
-        self.ai.start("正在读取全文并生成 AI 总结…", move |client, _, _| {
-            let full_text = if !paper.pdf_path.trim().is_empty() {
-                let path = PathBuf::from(&paper.pdf_path);
-                if path.is_file() {
-                    let key = paper.pdf_path.clone();
-                    let cached = cache.lock().ok().and_then(|m| m.get(&key).cloned());
-                    match cached {
-                        Some(text) => Some(text),
-                        None => match crate::reader::extract_pdf_full_text(path) {
-                            Ok(text) if !text.trim().is_empty() => {
-                                if let Ok(mut m) = cache.lock() {
-                                    m.insert(key, text.clone());
-                                }
-                                Some(text)
-                            }
-                            _ => None,
+        self.ai.start(
+            "正在读取全文并生成 AI 总结…",
+            move |client, cancel, tx| {
+                let metadata = ai::paper_metadata(&paper);
+                let path = (!paper.pdf_path.trim().is_empty()).then(|| Path::new(&paper.pdf_path));
+                let expected =
+                    crate::models::valid_hash(&paper.file_hash).then_some(paper.file_hash.as_str());
+                grounding::generate(
+                    &client,
+                    grounding::Request {
+                        path,
+                        expected,
+                        context: &metadata,
+                        question: None,
+                        history: &[],
+                    },
+                    &cache,
+                    grounding::Work {
+                        cancel: &cancel,
+                        progress: &|s| {
+                            let _ = tx.send(Event::SourceStage(s));
                         },
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            ai::summarize_paper(&client, &paper, full_text.as_deref())
+                    },
+                )
                 .map(|result| Output::Summary(paper.id, stamp, result))
-        });
+            },
+        );
     }
 
-    fn finish_ai(&mut self, result: Output) -> Result<(), String> {
+    fn finish_ai(&mut self, result: Output, origin: Option<&str>) -> Result<(), String> {
         match result {
             Output::Models(models) => {
                 let config = &mut self.ai.client.config;
@@ -555,14 +727,33 @@ impl PaperApp {
                     format!("已生成 {n} 篇文献的整理建议，确认后才会归类。"),
                 );
             }
-            Output::Summary(id, _stamp, text) => {
-                self.ai.pending_summary = Some((id, text));
+            Output::Summary(paper_id, created, answer) => {
+                if organize::stamp(&self.db, paper_id)? != created {
+                    return Err("文献已改变，请重新生成总结。".into());
+                }
+                self.ai.pending_summary = Some(Arc::new(PendingSummary {
+                    paper_id,
+                    created,
+                    text: answer.text,
+                    trace: answer.trace,
+                }));
                 self.set_notice(
                     NoticeKind::Success,
-                    "AI Markdown 总结已生成，请在右侧预览后点击「确认保存」或「撤销」。",
+                    if self.language == Language::Chinese {
+                        "总结已生成。请预览后保存为 Markdown、追加到笔记或撤销。"
+                    } else {
+                        "Review the summary before saving it to Markdown or notes."
+                    },
                 );
             }
             Output::Selection(src, text, translate) => {
+                if let Some(key) = origin.filter(|key| *key != self.ai.chat_paper_key) {
+                    let session = self.ai.inactive.entry(key.to_owned()).or_default();
+                    session.selection = src;
+                    session.result = text;
+                    session.translated = translate;
+                    return Ok(());
+                }
                 self.ai.selection_source = src;
                 self.ai.selection_result = text.clone();
                 self.ai.selection_is_translate = translate;
@@ -579,10 +770,11 @@ impl PaperApp {
                 );
             }
             Output::ChatReply(reply) => {
-                self.ai.chat_history.push(ai::AiChatMessage {
-                    role: "assistant".to_owned(),
-                    content: reply,
-                });
+                self.ai.deliver_chat(
+                    origin.ok_or("AI response has no conversation")?,
+                    "assistant",
+                    reply,
+                );
             }
         }
         Ok(())
@@ -595,6 +787,7 @@ impl PaperApp {
             loop {
                 match job.rx.try_recv() {
                     Ok(Event::Progress(n, total)) => job.progress = Some((n, total)),
+                    Ok(Event::SourceStage(stage)) => job.source_stage = Some(stage),
                     Ok(Event::PageTranslated(sha, page_idx, page)) => {
                         self.ai
                             .page_translations
@@ -617,17 +810,32 @@ impl PaperApp {
                 }
             }
             if let Some(result) = finished {
-                let was_chat = self.ai.job.as_ref().is_some_and(|j| j.is_chat);
-                self.ai.job = None;
-                if let Err(err) = result.and_then(|output| self.finish_ai(output)) {
-                    self.ai.feedback = err.clone();
-                    if was_chat {
-                        self.ai.chat_history.push(ai::AiChatMessage {
-                            role: "error".to_owned(),
-                            content: err.clone(),
-                        });
+                let job = self.ai.job.take().expect("completed job");
+                let origin = job.chat_key.as_deref().or(job.selection_key.as_deref());
+                if let (Some(id), Some(key), Ok(Output::ChatReply(answer))) =
+                    (job.turn, job.chat_key.as_deref(), &result)
+                {
+                    if let Err(e) = database::ai_history::finish_traced(
+                        &self.db,
+                        &self.identity.user_id,
+                        key,
+                        id,
+                        &answer.text,
+                        answer.trace.as_ref(),
+                    ) {
+                        self.set_notice(NoticeKind::Error, format!("AI 回复未能保存到历史 · {e}"));
                     }
-                    self.set_notice(NoticeKind::Error, err);
+                    self.ai.history.refresh();
+                }
+                if let Err(err) = result.and_then(|output| self.finish_ai(output, origin)) {
+                    if let Some(key) = job.chat_key.as_deref() {
+                        self.ai
+                            .deliver_chat(key, "error", Answer::plain(err.clone()));
+                    }
+                    if origin.is_none_or(|key| key == self.ai.chat_paper_key) {
+                        self.ai.feedback = err.clone();
+                        self.set_notice(NoticeKind::Error, err);
+                    }
                 }
             }
         }
@@ -638,6 +846,7 @@ impl PaperApp {
             loop {
                 match job.rx.try_recv() {
                     Ok(Event::Progress(n, total)) => job.progress = Some((n, total)),
+                    Ok(Event::SourceStage(stage)) => job.source_stage = Some(stage),
                     Ok(Event::PageTranslated(sha, page_idx, page)) => {
                         self.ai
                             .page_translations
@@ -661,7 +870,7 @@ impl PaperApp {
             }
             if let Some(result) = finished {
                 self.ai.translate_job = None;
-                if let Err(err) = result.and_then(|output| self.finish_ai(output)) {
+                if let Err(err) = result.and_then(|output| self.finish_ai(output, None)) {
                     self.ai.feedback = err.clone();
                     self.set_notice(NoticeKind::Error, err);
                 }
@@ -822,14 +1031,82 @@ impl PaperApp {
         fs::write(&path, content).map_err(|e| format!("无法写入 Markdown 总结文件：{e}"))?;
         self.ai.last_summary_undo = Some((paper_id, prev));
         self.ai.summary_paper_ids.insert(paper_id);
+        if self.ai.summary_viewer_paper_id == Some(paper_id) {
+            self.ai.summary_viewer_trace = self.summary_trace(paper_id, content);
+        }
         Ok(path)
     }
 
-    pub(super) fn confirm_pending_summary(&mut self) -> Result<(), String> {
-        let Some((paper_id, content)) = self.ai.pending_summary.take() else {
+    pub(super) fn append_pending_summary(&mut self) -> Result<(), String> {
+        let Some(pending) = &self.ai.pending_summary else {
             return Ok(());
         };
-        self.save_paper_summary(paper_id, &content)?;
+        let id = pending.paper_id;
+        let stored = organize::save_summary_with_sources(
+            &mut self.db,
+            id,
+            &pending.created,
+            &pending.text,
+            pending.trace.as_ref(),
+        )?;
+        for row in self
+            .papers
+            .iter_mut()
+            .chain(self.hidden_original.iter_mut())
+            .chain(self.editor.base.iter_mut())
+            .filter(|p| p.id == id)
+        {
+            row.notes = stored.clone();
+        }
+        if let Some(draft) = self.selected.as_mut().filter(|p| p.id == id) {
+            draft.notes = organize::append_notes(
+                &draft.notes,
+                &pending.text,
+                pending
+                    .trace
+                    .as_ref()
+                    .is_some_and(|t| t.validate(&pending.text)),
+            );
+        }
+        self.sources.notes = Default::default();
+        self.ai.pending_summary = None;
+        self.set_notice(
+            NoticeKind::Success,
+            if self.language == Language::Chinese {
+                "已将总结追加到个人笔记。"
+            } else {
+                "Summary added to personal notes."
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn confirm_pending_summary(&mut self) -> Result<(), String> {
+        let Some(pending) = self.ai.pending_summary.clone() else {
+            return Ok(());
+        };
+        if organize::stamp(&self.db, pending.paper_id)? != pending.created {
+            return Err("论文已移除，未保存总结。".into());
+        }
+        // Markdown and notes use the same content-bound source records.
+        // Store the record transactionally and keep the preview on a failed save.
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        organize::store_summary_sources(
+            &tx,
+            pending.paper_id,
+            &pending.text,
+            pending.trace.as_ref(),
+        )?;
+        let dir = self.data_dir.join("summaries");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("paper-{}.md", pending.paper_id));
+        let prev = fs::read_to_string(&path).ok();
+        fs::write(&path, &pending.text).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.ai.last_summary_undo = Some((pending.paper_id, prev));
+        self.ai.summary_paper_ids.insert(pending.paper_id);
+        self.ai.pending_summary = None;
+        self.sources.notes = Default::default();
         self.set_notice(
             NoticeKind::Success,
             if self.language == Language::Chinese {
@@ -864,6 +1141,7 @@ impl PaperApp {
                     .map_err(|e| format!("恢复上一版 Markdown 总结失败：{e}"))?;
                 self.ai.summary_paper_ids.insert(paper_id);
                 if self.ai.summary_viewer_paper_id == Some(paper_id) {
+                    self.ai.summary_viewer_trace = self.summary_trace(paper_id, &old_text);
                     self.ai.summary_viewer_draft = old_text;
                 }
             }
@@ -916,7 +1194,8 @@ impl PaperApp {
         let rows: Vec<(i64, String)> = {
             let Ok(mut stmt) = self
                 .db
-                .prepare("SELECT id, notes FROM papers WHERE notes LIKE '%【AI 论文总结】%'")
+                .prepare("SELECT id, notes FROM papers WHERE notes LIKE '%【AI 论文总结】%'
+                    AND NOT EXISTS (SELECT 1 FROM ai_note_sources src WHERE src.paper_id = papers.id)")
             else {
                 return;
             };
@@ -940,8 +1219,8 @@ impl PaperApp {
                 continue;
             }
             let path = self.summary_path(pid);
-            if !path.exists() {
-                let _ = fs::write(&path, summary_body);
+            if path.exists() || fs::write(&path, summary_body).is_err() {
+                continue;
             }
             let _ = self
                 .db
@@ -950,17 +1229,32 @@ impl PaperApp {
         self.refresh_summary_index();
     }
 
+    fn summary_trace(&self, paper_id: i64, text: &str) -> Option<crate::evidence::Trace> {
+        let raw: String = self
+            .db
+            .query_row(
+                "SELECT sources_json FROM ai_note_sources WHERE paper_id=?1 AND answer_hash=?2",
+                params![paper_id, crate::evidence::fingerprint(text)],
+                |row| row.get(0),
+            )
+            .ok()?;
+        crate::evidence::Trace::decode(&raw, text)
+    }
+
     pub(super) fn open_summary_viewer(&mut self, paper_id: i64) {
-        if let Some((pid, ref pending)) = self.ai.pending_summary {
-            if pid == paper_id {
+        self.ai.summary_viewer_trace = None;
+        if let Some(pending) = self.ai.pending_summary.as_ref() {
+            if pending.paper_id == paper_id {
+                self.ai.summary_viewer_trace = pending.trace.clone();
                 self.ai.summary_viewer_paper_id = Some(paper_id);
-                self.ai.summary_viewer_draft = pending.clone();
+                self.ai.summary_viewer_draft.clone_from(&pending.text);
                 self.ai.summary_viewer_edit_mode = false;
                 return;
             }
         }
         if let Some(content) = self.read_paper_summary(paper_id) {
             self.ai.summary_viewer_paper_id = Some(paper_id);
+            self.ai.summary_viewer_trace = self.summary_trace(paper_id, &content);
             self.ai.summary_viewer_draft = content;
             self.ai.summary_viewer_edit_mode = false;
         } else {

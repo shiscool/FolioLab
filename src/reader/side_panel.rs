@@ -92,6 +92,14 @@ impl ReaderState {
                         {
                             self.right_tab = ReaderRightTab::Chat;
                         }
+                    if self.right_tab == ReaderRightTab::AskAi && ui.available_width() > 26. {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::icons::icon_button(ui, crate::icons::Icon::Clock, p.muted, p.surface_card, None, 24.)
+                                .on_hover_text(if is_zh { "AI 历史记录" } else { "AI history" }).clicked() {
+                                action.show_ai_history = true;
+                            }
+                        });
+                    }
                 });
                 ui.separator();
 
@@ -501,6 +509,16 @@ impl ReaderState {
                                                 ui.separator();
                                                 ui.add_space(6.0);
                                             }
+                                            if !data.selection_is_translate && !data.selection_result.trim().is_empty() {
+                                                if let Some(mark)=self.explained.as_ref().filter(|m|
+                                                    m.page<self.page_count && m.excerpt==data.selection_source) {
+                                                    let label=if is_zh {"原选区"}else{"Selection"};
+                                                    if ui.link(egui::RichText::new(format!("{label} [p.{}]",mark.page+1))
+                                                        .size(12.).underline().color(p.primary_active)).clicked() {
+                                                        self.show_source(mark.clone());
+                                                    }
+                                                }
+                                            }
                                             if data.selection_result.trim().is_empty() && data.ai_busy {
                                                 ui.label(
                                                     egui::RichText::new("正在获取译文…")
@@ -754,6 +772,10 @@ impl ReaderState {
                                                         }
                                                     }
                                                     ui.separator();
+                                                    if ui.button(if is_zh { "AI 历史记录" } else { "AI history" }).clicked() {
+                                                        action.show_ai_history = true;
+                                                        ui.close_menu();
+                                                    }
                                                     if !data.ai_messages.is_empty()
                                                         && ui
                                                             .button(if is_zh {
@@ -979,15 +1001,21 @@ impl ReaderState {
                                                 }),
                                             );
                                             ui.add_space(2.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&msg.content)
-                                                        .size(12.5)
-                                                        .color(if is_err { p.error } else { p.ink }),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
+                                            if msg.role == "assistant" && msg.trace.is_some() {
+                                                if let Some(link)=crate::evidence::ui::answer(ui,p,is_zh,&msg.content,msg.trace.as_ref(),12.5) {
+                                                    action.source_link=Some(link);
+                                                }
+                                            } else {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&msg.content)
+                                                            .size(12.5)
+                                                            .color(if is_err { p.error } else { p.ink }),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                            }
                                         });
                                     ui.add_space(5.0);
                                 }

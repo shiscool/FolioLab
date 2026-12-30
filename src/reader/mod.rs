@@ -10,16 +10,20 @@ use std::path::PathBuf;
 use uuid::Uuid;
 mod annotation_editor;
 pub(crate) mod bilingual;
+mod bookmarks;
 mod canvas;
 mod geometry;
 mod paint;
 mod pdf_engine;
 pub(crate) mod prefs;
+mod search;
 mod side_panel;
+mod sources;
 mod view;
 pub(crate) use bilingual::{PageLayoutBlock, TranslatedBlock, TranslatedPage};
-pub(crate) use pdf_engine::extract_pdf_full_text;
+pub(crate) use pdf_engine::{PdfTextReader, VerifiedPdf};
 pub(crate) use prefs::{ReaderPrefs, TranslateEngine, TranslateSplitLayout};
+pub(crate) use search::index::quote_ranges;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReaderTool {
@@ -46,7 +50,7 @@ impl ReaderTool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ReaderRightTab {
     Annotations,
     Translate,
@@ -54,10 +58,11 @@ pub(crate) enum ReaderRightTab {
     Chat,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ReaderLeftTab {
     Library,
     Outline,
+    Bookmarks,
 }
 
 #[derive(Clone, Debug)]
@@ -87,9 +92,13 @@ pub(crate) struct ReaderAction {
     pub reference_page: Option<(i64, usize)>,
     pub to_group: bool,
     pub to_library: bool,
+    pub bookmark: Option<crate::database::bookmarks::Change>,
     pub ai_text: Option<(String, bool)>,
+    pub explained: Option<crate::evidence::Highlight>,
     pub ask_ai_question: Option<String>,
     pub clear_ai_chat: bool,
+    pub show_ai_history: bool,
+    pub source_link: Option<crate::evidence::Link>,
     pub select_ai_model: Option<String>,
     pub select_reasoning_effort: Option<String>,
     pub refresh_ai_models: bool,
@@ -123,6 +132,7 @@ pub(crate) struct ReaderState {
     pub pdf_path: PathBuf,
     pub group_id: Option<String>,
     pub room_id: Option<String>,
+    pub community_id: Option<String>,
     pub current_page: usize,
     pub page_count: usize,
     pub zoom: f32,
@@ -130,6 +140,8 @@ pub(crate) struct ReaderState {
     pub active_color: String,
     pub left_tab: ReaderLeftTab,
     pub library_search: String,
+    pub bookmarks: Vec<crate::database::bookmarks::Bookmark>,
+    bookmark_editor: bookmarks::Editor,
     pub right_tab: ReaderRightTab,
     pub author_filter: Option<String>,
     pub follow_user_id: Option<String>,
@@ -155,8 +167,15 @@ pub(crate) struct ReaderState {
     pub show_invite_popup: bool,
     pub invite_selected_users: Vec<String>,
     engine: PdfEngine,
+    find: search::Find,
+    focus_rect: Option<NormRect>,
+    pub source: Option<crate::evidence::Highlight>,
+    pub explained: Option<crate::evidence::Highlight>,
     page_jump_input: String,
-    fit_width: bool,
+    pub fit_width: bool,
+    // Normalized offsets from the displayed page, independent of display DPI.
+    pub viewport_offset: Option<(f32, f32)>,
+    pub restore_offset: Option<(f32, f32)>,
     pub show_outline: bool,
     pub show_bilingual_split: bool,
     pub bilingual_plain_mode: bool,
@@ -165,6 +184,7 @@ pub(crate) struct ReaderState {
     sync_orig_scroll_y: Option<f32>,
     sync_trans_scroll_y: Option<f32>,
     scroll_to_page: Option<usize>,
+    pinned_page: bool,
     scroll_to: Option<String>,
     flash_until: f64,
     edit: Option<PdfAnnotation>,
@@ -199,7 +219,7 @@ impl ReaderState {
         group_id: Option<String>,
         room_id: Option<String>,
     ) -> Self {
-        let engine = PdfEngine::open(pdf_path.clone());
+        let engine = PdfEngine::deferred(pdf_path.clone());
         let page_count = 0;
         let clamped_page = start_page.min(u16::MAX as usize);
         Self {
@@ -208,6 +228,7 @@ impl ReaderState {
             pdf_path,
             group_id,
             room_id,
+            community_id: None,
             current_page: clamped_page,
             page_count,
             zoom: 1.0,
@@ -215,6 +236,8 @@ impl ReaderState {
             active_color: "#FDE047".to_owned(),
             left_tab: ReaderLeftTab::Library,
             library_search: String::new(),
+            bookmarks: vec![],
+            bookmark_editor: bookmarks::Editor::default(),
             right_tab: ReaderRightTab::Annotations,
             author_filter: None,
             follow_user_id: None,
@@ -240,7 +263,13 @@ impl ReaderState {
             show_invite_popup: false,
             invite_selected_users: Vec::new(),
             engine,
+            find: search::Find::default(),
+            focus_rect: None,
+            source: None,
+            explained: None,
             fit_width: false,
+            viewport_offset: None,
+            restore_offset: None,
             show_outline: false,
             show_bilingual_split: false,
             bilingual_plain_mode: false,
@@ -249,6 +278,7 @@ impl ReaderState {
             sync_orig_scroll_y: None,
             sync_trans_scroll_y: None,
             scroll_to_page: (clamped_page > 0).then_some(clamped_page),
+            pinned_page: false,
             scroll_to: None,
             flash_until: 0.,
             edit: None,
@@ -277,6 +307,10 @@ impl ReaderState {
         self.selected_annotation_id = id.clone();
         self.scroll_to = id;
         self.scroll_to_page = Some(page);
+        self.focus_rect = None;
+        self.source = None;
+        self.viewport_offset = None;
+        self.restore_offset = None;
         self.drag_start = None;
         self.drag_page = None;
         self.trans_drag_start = None;
@@ -363,6 +397,7 @@ pub(crate) struct ReaderContent<'a> {
     pub can_moderate: bool,
     pub ai_messages: &'a [crate::ai::AiChatMessage],
     pub ai_ready: bool,
+    pub block_reader_keys: bool,
     pub ai_busy: bool,
     pub ai_model: &'a str,
     pub ai_reasoning_effort: &'a str,

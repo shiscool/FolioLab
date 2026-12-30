@@ -22,7 +22,7 @@ pub(crate) struct Tag {
     pub color: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Paper {
     pub id: i64,
     pub title: String,

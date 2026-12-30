@@ -12,6 +12,7 @@ mod community_window;
 mod details_panel;
 mod group_dialogs;
 mod group_library;
+mod history;
 mod invitations;
 mod modals;
 mod paper_list;
@@ -41,6 +42,19 @@ impl eframe::App for PaperApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.draw_frame(ctx);
+        self.checkpoint_frame(ctx);
+        self.workspace_frame(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !matches!(self.maintenance, Some(maintenance::Task::Installing(_))) {
+            if let Err(e) = self.checkpoint_workspace() {
+                eprintln!("Could not save reading workspace: {e}");
+            }
+            if let Err(e) = self.checkpoint_form() {
+                eprintln!("Could not checkpoint editor on exit: {e}");
+            }
+        }
     }
 }
 
@@ -124,6 +138,27 @@ impl PaperApp {
             Some(Workspace::Library) => self.lan.personal(),
             Some(Workspace::Groups) => self.go_to_group(),
             None => {}
+        }
+        if self.reader_hidden && self.reader.is_some() {
+            let tabs = self.reader_tab_count();
+            if icon_button(
+                ui,
+                Icon::BookOpen,
+                p.accent_teal,
+                p.surface_card,
+                Some(p.accent_teal_tint),
+                28.,
+            )
+            .on_hover_text(if is_zh {
+                format!("返回阅读中 ({tabs} 篇)")
+            } else {
+                format!("Return to open PDFs ({tabs})")
+            })
+            .clicked()
+            {
+                self.reader_hidden = false;
+                self.update_tab_presence(None);
+            }
         }
         if icon_button(
             ui,
@@ -245,15 +280,25 @@ impl PaperApp {
 
         // Poll async online metadata lookup worker
         if let Some(rx) = &self.online_rx {
-            if let Ok((paper_id, result)) = rx.try_recv() {
-                self.searching_online = false;
-                self.online_rx = None;
-                match result {
-                    Ok(meta) => self.apply_online_metadata(paper_id, meta),
-                    Err(err) => self.set_notice(NoticeKind::Error, err),
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80))
                 }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(80));
+                result => {
+                    self.searching_online = false;
+                    self.online_rx = None;
+                    match result {
+                        Ok((paper_id, Ok(meta))) => self.apply_online_metadata(paper_id, meta),
+                        other => {
+                            self.lookup_start = None;
+                            let msg = match other {
+                                Ok((_, Err(e))) => e,
+                                _ => tr(self.language, "lookup_failed").to_owned(),
+                            };
+                            self.set_notice(NoticeKind::Error, msg);
+                        }
+                    }
+                }
             }
         }
 
@@ -276,6 +321,8 @@ impl PaperApp {
         self.poll_update(ctx);
         self.invitation_bar(ctx, &p, is_zh);
         self.poll_reader_open(ctx);
+        self.poll_workspace(ctx);
+        self.poll_source(ctx);
         self.draw_detached(ctx, &p, is_zh);
         self.draw_community_window(ctx, &p, is_zh);
         if self.reader.is_some() && !self.reader_hidden {
@@ -347,6 +394,7 @@ impl PaperApp {
             self.toolbar(ctx, p, is_zh);
         }
         self.sidebar(ctx, p, is_zh);
+        self.clear_stale_selection();
         if self.lan.active.is_none() {
             self.details_panel(ctx, p, is_zh);
         }

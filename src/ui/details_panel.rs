@@ -57,6 +57,11 @@ impl PaperApp {
                             };
                         ui.horizontal(|ui| {
                             section_header(ui, &p, "AI");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if compact_button(ui, &p, if is_zh { "历史" } else { "History" }).clicked() {
+                                        self.show_history(&paper_key, false);
+                                    }
+                                });
                         });
                         ui.add_space(6.0);
                         self.ask_ai_panel(
@@ -132,6 +137,9 @@ impl PaperApp {
         let mut open_batch_enrich = false;
         let mut locate = false;
         let mut open_summary_id: Option<i64> = None;
+        let mut jump = None;
+        let mut note_error = None;
+        let mut append_summary = false;
         let mut confirm_summary = false;
         let mut discard_summary = false;
         let mut undo_summary = false;
@@ -210,9 +218,9 @@ impl PaperApp {
                     }),
                 )
                 .on_hover_text(if is_zh {
-                    "按 DOI、arXiv ID 或标题联网补全此文献元数据"
+                    "按 DOI、arXiv ID 或标题补全空字段，保留已有内容"
                 } else {
-                    "Fetch metadata online by DOI, arXiv ID, or title"
+                    "Fill empty fields by DOI, arXiv ID or title. Preserve existing edits."
                 })
                 .clicked()
                 {
@@ -448,7 +456,7 @@ impl PaperApp {
                     }
                 }
                 if last_summary_undo_id == Some(paper.id)
-                    && pending_summary_clone.as_ref().map(|(pid, _)| *pid) != Some(paper.id)
+                    && pending_summary_clone.as_ref().map(|item| item.paper_id) != Some(paper.id)
                 {
                     if compact_button(ui, &p, if is_zh { "撤销总结" } else { "Undo MD" })
                         .clicked()
@@ -476,7 +484,9 @@ impl PaperApp {
             });
             });
             // Pending AI Markdown summary preview card with Confirm & Undo buttons
-            if let Some((pid, ref pending_md)) = pending_summary_clone {
+            if let Some(pending) = pending_summary_clone {
+                let pid = pending.paper_id;
+                let pending_md = &pending.text;
                 if pid == paper.id {
                     egui::Frame::NONE
                         .fill(p.primary_tint)
@@ -520,9 +530,17 @@ impl PaperApp {
                                 )
                                 .show(ui, |ui| {
                                     crate::theme::render_markdown_notes(ui, &p, pending_md);
+                                    if let Some(link) = crate::evidence::ui::notes(
+                                        ui,
+                                        &p,
+                                        is_zh,
+                                        pending.trace.as_slice(),
+                                    ) {
+                                        jump = Some((format!("paper:{pid}"), link));
+                                    }
                                 });
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if primary_button(
                                     ui,
                                     &p,
@@ -535,6 +553,19 @@ impl PaperApp {
                                 .clicked()
                                 {
                                     confirm_summary = true;
+                                }
+                                if secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh {
+                                        "追加到笔记"
+                                    } else {
+                                        "Add to notes"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    append_summary = true;
                                 }
                                 if secondary_button(ui, &p, if is_zh { "撤销" } else { "Discard" })
                                     .clicked()
@@ -559,20 +590,43 @@ impl PaperApp {
                         .max_height(150.0)
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
-                            if self.notes_preview_mode && !paper.notes.trim().is_empty() {
-                                crate::theme::render_markdown_notes(ui, &p, &paper.notes);
-                            } else {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut paper.notes)
-                                        .frame(false)
-                                        .desired_width(ui.available_width())
-                                        .desired_rows(4)
-                                        .hint_text(if is_zh {
-                                            "记录想法、摘录和后续问题…"
-                                        } else {
-                                            "Ideas, quotes, and follow-up questions…"
-                                        }),
-                                );
+                            let editor =
+                                if self.notes_preview_mode && !paper.notes.trim().is_empty() {
+                                    crate::theme::render_markdown_notes(ui, &p, &paper.notes);
+                                    None
+                                } else {
+                                    Some(
+                                        egui::TextEdit::multiline(&mut paper.notes)
+                                            .frame(false)
+                                            .desired_width(ui.available_width())
+                                            .desired_rows(4)
+                                            .hint_text(if is_zh {
+                                                "记录想法、摘录和后续问题…"
+                                            } else {
+                                                "Ideas, quotes, and follow-up questions…"
+                                            })
+                                            .show(ui),
+                                    )
+                                };
+                            match self.sources.notes.refresh(&self.db, paper) {
+                                Ok(()) => {
+                                    let notes = &self.sources.notes;
+                                    let inline = editor.as_ref().and_then(|output| {
+                                        crate::evidence::ui::inline_notes(
+                                            ui,
+                                            &p,
+                                            is_zh,
+                                            output,
+                                            &notes.inline,
+                                        )
+                                    });
+                                    let below =
+                                        crate::evidence::ui::notes(ui, &p, is_zh, &notes.visible);
+                                    if let Some(link) = inline.or(below) {
+                                        jump = Some((format!("paper:{}", paper.id), link));
+                                    }
+                                }
+                                Err(e) => note_error = Some(e),
                             }
                         });
                 });
@@ -730,8 +784,19 @@ impl PaperApp {
                     }
                 });
         }
+        if let Some((key, link)) = jump {
+            self.follow_source(&key, link);
+        }
+        if let Some(e) = note_error {
+            self.set_notice(NoticeKind::Error, e);
+        }
         if let Some(paper) = summary {
             self.summarize(paper);
+        }
+        if append_summary {
+            if let Err(err) = self.append_pending_summary() {
+                self.set_notice(NoticeKind::Error, err);
+            }
         }
         if confirm_summary {
             if let Err(err) = self.confirm_pending_summary() {

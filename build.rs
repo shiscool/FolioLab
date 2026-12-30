@@ -6,6 +6,8 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/app.ico");
         if icon_path.exists() {
             let mut res = winresource::WindowsResource::new();
+            res.set("ProductName", "FolioLab");
+            res.set("FileDescription", "FolioLab");
             res.set_icon("assets/app.ico");
             if let Err(err) = res.compile() {
                 println!("cargo:warning=Failed to embed Windows icon: {err}");

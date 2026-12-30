@@ -1,6 +1,9 @@
 use super::*;
 mod ai_flow;
+mod evidence_v070;
+mod features_v067;
 mod groups;
+mod regression_v066;
 
 struct TestProfile(PathBuf);
 

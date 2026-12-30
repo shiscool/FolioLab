@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>FolioLab · Leaves and a ribbon</title>
+  <defs>
+    <linearGradient id="clay" x1="0.25" y1="0" x2="0.75" y2="1">
+      <stop offset="0" stop-color="#ED9872"/>
+      <stop offset="0.5" stop-color="#D66D4B"/>
+      <stop offset="1" stop-color="#AC402B"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0.3" y1="0" x2="0.75" y2="1">
+      <stop offset="0" stop-color="#FFCFA4"/>
+      <stop offset="0.44" stop-color="#E78059"/>
+      <stop offset="1" stop-color="#8D3729"/>
+    </linearGradient>
+    <linearGradient id="pages" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0" stop-color="#FFDFB4"/>
+      <stop offset="1" stop-color="#EAA570"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0.35" x2="1" y2="0.35">
+      <stop offset="0" stop-color="#FFF5DF"/>
+      <stop offset="0.33" stop-color="#FFFDF3"/>
+      <stop offset="0.8" stop-color="#FFF4D9"/>
+      <stop offset="1" stop-color="#F8CF9F"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0.25" x2="1" y2="0.3">
+      <stop offset="0" stop-color="#F1C99D"/>
+      <stop offset="0.22" stop-color="#FFEFCE"/>
+      <stop offset="0.66" stop-color="#FFFCED"/>
+      <stop offset="1" stop-color="#FFF6DE"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="0.52" y2="1">
+      <stop offset="0" stop-color="#204B48"/>
+      <stop offset="0.4" stop-color="#2F7168"/>
+      <stop offset="1" stop-color="#185450"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0.45" y1="0" x2="0.55" y2="1">
+      <stop offset="0" stop-color="#D86D49"/>
+      <stop offset="1" stop-color="#B3432C"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#light)" d="M78 7 H178 C226 7 249 30 249 78 V178 C249 226 226 249 178 249 H78 C30 249 7 226 7 178 V78 C7 30 30 7 78 7 Z"/>
+  <path fill="url(#clay)" d="M78 10 H178 C224 10 247 32 247 78 V176 C247 222 225 245 178 245 H78 C31 245 9 222 9 176 V78 C9 32 31 10 78 10 Z"/>
+  <path fill="#80311F" fill-opacity="0.19" d="M24 95 Q24 83 35 83 Q90 80 128 101 Q166 80 221 83 Q232 83 232 95 V195 Q232 206 220 206 Q169 204 141 219 Q128 225 115 219 Q87 204 36 206 Q24 206 24 195 Z"/>
+  <path fill="#84301F" fill-opacity="0.38" d="M27 90 Q27 80 36 80 Q90 76 128 98 Q166 76 220 80 Q229 80 229 90 V191 Q229 201 219 201 Q167 198 139 214 Q128 220 117 214 Q89 198 37 201 Q27 201 27 191 Z"/>
+  <path fill="#843421" d="M27 86 Q27 76 37 76 Q90 72 128 94 Q166 72 219 76 Q229 76 229 86 V187 Q229 197 219 197 Q167 194 139 210 Q128 216 117 210 Q89 194 37 197 Q27 197 27 187 Z"/>
+  <path fill="url(#pages)" d="M30 83 Q30 74 40 73 Q87 69 128 91 Q169 69 216 73 Q226 74 226 83 V181 Q226 190 217 190 Q168 186 135 205 Q128 209 121 205 Q88 186 39 190 Q30 190 30 181 Z"/>
+  <path fill="#FFF1CB" d="M35 79 Q35 72 43 71 C69 65 101 73 128 92 C155 73 187 65 213 71 Q221 72 221 79 V178 Q221 184 214 184 C182 180 152 187 128 202 C104 187 74 180 42 184 Q35 184 35 178 Z"/>
+  <path fill="#BE7048" fill-opacity="0.55" d="M39 71 L128 84 L217 71 V171 Q217 180 209 179 C175 174 149 183 128 200 C107 183 81 174 47 179 Q39 180 39 171 Z"/>
+  <path fill="url(#left)" d="M43 64 Q43 57 50 56 C79 51 108 60 128 79 V199 C109 177 78 168 50 172 Q43 173 43 165 Z"/>
+  <path fill="url(#right)" d="M213 64 Q213 57 206 56 C177 51 148 60 128 79 V199 C147 177 178 168 206 172 Q213 173 213 165 Z"/>
+  <path fill="#B77949" fill-opacity="0.52" d="M127 78 L128 79 L129 78 L129 198 L128 200 L127 198 Z"/>
+  <path fill="url(#ink)" d="M65 88 C65 85 67 83 70 83 Q89 83 107 92 L107 106 Q93 99 80 98 V111 Q91 112 101 117 V131 Q90 126 80 125 V149 Q72 148 65 148 Z"/>
+  <path fill="#8D533B" fill-opacity="0.20" d="M166 58 Q180 55 195 57 L195 136 L181 125 L166 138 Z"/>
+  <path fill="url(#ribbon)" d="M162 59 Q175 54 192 55 V128 L177 117 L162 130 Z"/>
+  <path fill="#A0D9B7" fill-opacity="0.35" d="M162 59 Q175 54 192 55 V58 Q176 57 162 62 Z"/>
+</svg>

@@ -192,10 +192,7 @@ impl ReaderState {
                                 .small_button(if is_zh { "AI 解释" } else { "AI explain" })
                                 .clicked()
                             {
-                                action.ai_text = Some((
-                                    crate::ai::clean_pdf_text(&ann.selected_text),
-                                    false,
-                                ));
+                                action.explain_text(&ann, true);
                                 done = true;
                             }
                         });

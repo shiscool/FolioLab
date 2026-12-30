@@ -16,11 +16,18 @@ impl PaperApp {
             || self.inserting
             || self.searching_online
             || self.open_rx.is_some()
+            || self.sources.pending.is_some()
         {
             Err("请等后台导入、传输或编辑任务完成后再操作备份。".into())
         } else {
             Ok(())
         }
+    }
+
+    /// Backups and native updates must see the same state as a normal exit.
+    pub(super) fn checkpoint_profile(&mut self) -> Result<(), String> {
+        self.checkpoint_form()?;
+        self.checkpoint_workspace()
     }
 
     pub(super) fn backup_library(&mut self) -> Result<(), String> {
@@ -36,6 +43,10 @@ impl PaperApp {
     }
 
     pub(super) fn start_snapshot(&mut self, parent: PathBuf) {
+        if let Err(error) = self.checkpoint_profile() {
+            self.set_notice(NoticeKind::Error, error);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let dir = self.data_dir.clone();
         self.maintenance = Some(Task::Backup(rx));
@@ -58,6 +69,10 @@ impl PaperApp {
     }
 
     pub(super) fn start_restore(&mut self, source: PathBuf) {
+        if let Err(error) = self.checkpoint_profile() {
+            self.set_notice(NoticeKind::Error, error);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let dir = self.data_dir.clone();
         self.maintenance = Some(Task::Staging(rx));

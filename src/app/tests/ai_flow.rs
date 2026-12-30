@@ -250,7 +250,10 @@ fn model_list_summary_selection_and_private_config() {
     // AI summary is held in pending preview state without cluttering personal notes
     assert_eq!(app.selected.as_ref().unwrap().notes, "private text");
     assert_eq!(
-        app.ai.pending_summary,
+        app.ai
+            .pending_summary
+            .as_ref()
+            .map(|s| (s.paper_id, s.text.clone())),
         Some((1, "研究问题、方法、结论".to_owned()))
     );
     app.confirm_pending_summary().unwrap();
@@ -266,7 +269,10 @@ fn model_list_summary_selection_and_private_config() {
     wait(&mut app);
     assert_eq!(app.selected.as_ref().unwrap().notes, "unsaved edit");
     assert_eq!(
-        app.ai.pending_summary,
+        app.ai
+            .pending_summary
+            .as_ref()
+            .map(|s| (s.paper_id, s.text.clone())),
         Some((2, "研究问题、方法、结论".to_owned()))
     );
     app.confirm_pending_summary().unwrap();

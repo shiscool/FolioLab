@@ -713,12 +713,44 @@ fn qa_r2_t08_cloud_server_blog_visibility_and_v3_validation() {
         attachments: "qa.gif\na.pdf".into(),
         tags: "精读".into(),
     };
-    let created: BlogPost = ureq::post(&format!("http://{base_addr}/api/public/posts"))
-        .set("X-Auth-Token", &alice.auth_token)
-        .send_json(&draft_req)
-        .unwrap()
-        .into_json()
+    // Keep the HTTP requests and status assertions on the same transport as
+    // login. This uses the local desktop pipe on Windows and TCP elsewhere.
+    let posts = |token: Option<&str>, post: Option<&CreateBlogPostRequest>| {
+        use axum::body::{to_bytes, Body};
+        use hyper::Request;
+        let mut builder = Request::builder()
+            .uri("/api/public/posts")
+            .header("Host", &base_addr);
+        if let Some(token) = token {
+            builder = builder.header("X-Auth-Token", token);
+        }
+        let req = if let Some(payload) = post {
+            builder
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::to_vec(payload).unwrap()))
+        } else {
+            builder.method("GET").body(Body::empty())
+        }
         .unwrap();
+        super::transport::run(async {
+            let response = super::transport::request(&base_addr, req).await?;
+            let status = response.status();
+            let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((status, bytes))
+        })
+        .unwrap()
+    };
+    let list_posts = |token: Option<&str>| -> Vec<BlogPost> {
+        let (status, data) = posts(token, None);
+        assert!(status.is_success(), "list posts returned {status}");
+        serde_json::from_slice(&data).unwrap()
+    };
+    let (status, data) = posts(Some(&alice.auth_token), Some(&draft_req));
+    assert!(status.is_success(), "create draft returned {status}");
+    let created: BlogPost = serde_json::from_slice(&data).unwrap();
     assert_eq!(created.visibility, "draft");
     assert_eq!(created.category, "reading");
     assert_eq!(created.pool_id.as_deref(), Some("pool_1"));
@@ -726,41 +758,29 @@ fn qa_r2_t08_cloud_server_blog_visibility_and_v3_validation() {
     assert_eq!(created.attachments, "qa.gif\na.pdf");
 
     // 2. Alice sees her own draft, while Bob and unauthenticated callers MUST NOT see it!
-    let alice_list: Vec<BlogPost> = ureq::get(&format!("http://{base_addr}/api/public/posts"))
-        .set("X-Auth-Token", &alice.auth_token)
-        .call()
-        .unwrap()
-        .into_json()
-        .unwrap();
+    let alice_list = list_posts(Some(&alice.auth_token));
     assert_eq!(alice_list.len(), 1);
     assert_eq!(alice_list[0].visibility, "draft");
     assert_eq!(alice_list[0].attachments, "qa.gif\na.pdf");
 
-    let bob_list: Vec<BlogPost> = ureq::get(&format!("http://{base_addr}/api/public/posts"))
-        .set("X-Auth-Token", &bob.auth_token)
-        .call()
-        .unwrap()
-        .into_json()
-        .unwrap();
-    assert!(bob_list.is_empty(), "Bob must NEVER see Alice's private draft");
+    let bob_list = list_posts(Some(&bob.auth_token));
+    assert!(
+        bob_list.is_empty(),
+        "Bob must NEVER see Alice's private draft"
+    );
 
-    let anon_list: Vec<BlogPost> = ureq::get(&format!("http://{base_addr}/api/public/posts"))
-        .call()
-        .unwrap()
-        .into_json()
-        .unwrap();
-    assert!(anon_list.is_empty(), "anonymous caller must NEVER see Alice's draft");
+    let anon_list = list_posts(None);
+    assert!(
+        anon_list.is_empty(),
+        "anonymous caller must NEVER see Alice's draft"
+    );
 
     // 3. Invalid visibility & urgent without valid <=15d deadline must return HTTP 400
     let bad_vis = CreateBlogPostRequest {
         visibility: Some("invalid_mode".into()),
         ..draft_req.clone()
     };
-    let err_vis = ureq::post(&format!("http://{base_addr}/api/public/posts"))
-        .set("X-Auth-Token", &alice.auth_token)
-        .send_json(&bad_vis)
-        .unwrap_err();
-    assert!(matches!(err_vis, ureq::Error::Status(400, _)));
+    assert_eq!(posts(Some(&alice.auth_token), Some(&bad_vis)).0, 400);
 
     let bad_urgent = CreateBlogPostRequest {
         visibility: Some("public".into()),
@@ -768,11 +788,7 @@ fn qa_r2_t08_cloud_server_blog_visibility_and_v3_validation() {
         expires_at: None,
         ..draft_req
     };
-    let err_urgent = ureq::post(&format!("http://{base_addr}/api/public/posts"))
-        .set("X-Auth-Token", &alice.auth_token)
-        .send_json(&bad_urgent)
-        .unwrap_err();
-    assert!(matches!(err_urgent, ureq::Error::Status(400, _)));
+    assert_eq!(posts(Some(&alice.auth_token), Some(&bad_urgent)).0, 400);
 
     drop(srv);
 }

@@ -397,20 +397,38 @@ pub(crate) fn stamp(db: &Connection, id: i64) -> Result<String, String> {
     .ok_or_else(|| "这篇论文已被移除。".into())
 }
 
-pub(crate) fn append_notes(notes: &str, summary: &str) -> String {
+pub(crate) fn append_notes(notes: &str, summary: &str, with_sources: bool) -> String {
+    // Distinguish explicitly saved plain text from legacy notes that the
+    // upstream library migrates to standalone Markdown files on next launch.
+    let heading = if with_sources {
+        "【AI 论文总结】"
+    } else {
+        "【AI 中文速读】"
+    };
     format!(
-        "{}{}【AI 论文总结】\n{}",
+        "{}{}{heading}\n{}",
         notes,
         if notes.trim().is_empty() { "" } else { "\n\n" },
         summary.trim()
     )
 }
 
+#[cfg(test)]
 pub(crate) fn save_summary(
     db: &mut Connection,
     id: i64,
     created: &str,
     summary: &str,
+) -> Result<String, String> {
+    save_summary_with_sources(db, id, created, summary, None)
+}
+
+pub(crate) fn save_summary_with_sources(
+    db: &mut Connection,
+    id: i64,
+    created: &str,
+    summary: &str,
+    trace: Option<&crate::evidence::Trace>,
 ) -> Result<String, String> {
     let tx = db.transaction().map_err(sql)?;
     let notes: String = tx
@@ -422,14 +440,51 @@ pub(crate) fn save_summary(
         .optional()
         .map_err(sql)?
         .ok_or("论文已移除，没有写入笔记。")?;
-    let updated = append_notes(&notes, summary);
+    let linked = trace.is_some_and(|t| t.validate(summary));
+    let updated = append_notes(&notes, summary, linked);
     tx.execute(
         "UPDATE papers SET notes=?1 WHERE id=?2",
         params![updated, id],
     )
     .map_err(sql)?;
+    super::drafts::append_summary(&tx, id, summary, linked)?;
+    store_summary_sources(&tx, id, summary, trace)?;
     tx.commit().map_err(sql)?;
     Ok(updated)
+}
+
+pub(crate) fn store_summary_sources(
+    db: &Connection,
+    id: i64,
+    summary: &str,
+    trace: Option<&crate::evidence::Trace>,
+) -> Result<(), String> {
+    if let Some(trace) = trace.filter(|t| t.validate(summary)) {
+        let hash: String = db
+            .query_row(
+                "SELECT COALESCE(file_hash,'') FROM papers WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if crate::models::valid_hash(&hash) && !hash.eq_ignore_ascii_case(&trace.file_hash) {
+            return Err("附件已发生变化，未写入旧论文的总结。".into());
+        }
+        let json = serde_json::to_string(trace).map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO ai_note_sources(paper_id,answer_hash,answer_bytes,sources_json)
+            VALUES(?1,?2,?3,?4) ON CONFLICT(paper_id,answer_hash) DO UPDATE
+            SET answer_bytes=excluded.answer_bytes,sources_json=excluded.sources_json",
+            params![
+                id,
+                crate::evidence::fingerprint(summary),
+                summary.len(),
+                json
+            ],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
 }
 
 #[test]

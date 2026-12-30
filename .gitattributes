@@ -1,0 +1,2 @@
+# Preserve PDF byte offsets when checking out the test fixtures on Windows.
+tests/fixtures/*.pdf binary

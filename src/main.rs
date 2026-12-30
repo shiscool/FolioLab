@@ -12,6 +12,7 @@ mod citations;
 mod collab;
 mod community;
 mod database;
+mod evidence;
 mod i18n;
 mod icons;
 #[path = "ui/markdown_editor.rs"]

@@ -170,51 +170,57 @@ impl PaperApp {
                 );
             }
             Download::Read | Download::JoinRoom => {
-                let group = p.group_id.clone();
                 let existing = self
                     .reader_tabs_left
                     .iter()
                     .chain(self.reader.iter())
-                    .chain(self.reader_tabs_right.iter())
+                    .chain(&self.reader_tabs_right)
                     .position(|r| {
-                        r.view.group_id.as_ref() == Some(&group)
+                        r.view.group_id.as_ref() == Some(&p.group_id)
                             && r.view.room_id.as_ref() == Some(&p.id)
+                            && r.view.paper_sha256 == p.sha256
                     });
                 if let Some(index) = existing {
                     self.switch_reader_tab(index);
-                } else {
-                    let messages = shared::messages(&self.db, &group, &p.id)?;
-                    let annotations =
-                        database::annotations(&self.db, &p.sha256, Some(&p.group_id))?;
-                    if let Some(previous) = self.reader.take() {
-                        self.reader_tabs_left.push(previous);
-                    }
-                    self.reader = Some(Reading {
-                        view: ReaderState::open(
-                            p.title,
-                            p.sha256,
-                            path,
-                            0,
-                            Some(p.group_id),
-                            Some(p.id),
-                        ),
-                        personal_id: None,
-                        annotations,
-                        messages,
-                        undo_stack: Vec::new(),
-                        redo_stack: Vec::new(),
-                    });
-                }
-                self.open_rx = None;
-                self.select_group(&group, p.folder_id, false);
-                self.reader_hidden = false;
-                if let Some(reader) = self.reader.as_mut() {
-                    reader.view.active_color = self.identity.user_color.clone();
+                    self.select_group(&p.group_id, p.folder_id, false);
                     if mode == Download::JoinRoom {
-                        reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
+                        if let Some(reader) = self.reader.as_mut() {
+                            reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
+                        }
                     }
+                    self.notice.clear();
+                    return Ok(());
                 }
-                self.report_reading(&group);
+                let previous_group = self.current_group_tab();
+                let messages = shared::messages(&self.db, &p.group_id, &p.id)?;
+                let annotations = database::annotations(&self.db, &p.sha256, Some(&p.group_id))?;
+                self.open_rx = None;
+                self.select_group(&p.group_id, p.folder_id, false);
+                let mut reader = Reading {
+                    view: ReaderState::open(
+                        p.title,
+                        p.sha256,
+                        path,
+                        0,
+                        Some(p.group_id),
+                        Some(p.id),
+                    ),
+                    personal_id: None,
+                    annotations,
+                    messages,
+                    undo_stack: Vec::new(),
+                    redo_stack: Vec::new(),
+                };
+                reader.bookmarks(&self.db, &self.identity.user_id, None)?;
+                reader.view.active_color = self.identity.user_color.clone();
+                if mode == Download::JoinRoom {
+                    reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
+                }
+                if let Some(previous) = self.reader.replace(reader) {
+                    self.reader_tabs_left.push(previous);
+                }
+                self.reader_hidden = false;
+                self.update_tab_presence(previous_group);
                 self.notice.clear();
             }
         }
