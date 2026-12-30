@@ -452,8 +452,8 @@ impl PaperApp {
                             .on_hover_text("发送图片 / GIF")
                             .clicked()
                         {
-                            let picked = self.community.pick_media_files();
-                            self.community.dm_media_draft.extend(picked);
+                            self.community
+                                .start_file_pick(crate::community::FilePickTarget::DmMedia);
                         }
                     });
                     attachment_previews(ui, &mut self.community.media_cache,

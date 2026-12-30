@@ -370,6 +370,12 @@ pub(crate) struct PaperApp {
     reader_prefs: crate::reader::ReaderPrefs,
     applied_theme_mode: Option<(bool, AccentPreset)>,
     applied_window_title: String,
+    minimize_to_tray: bool,
+    auto_start: bool,
+    force_quit_requested: bool,
+    wallpaper_pick_rx: Option<Receiver<Option<PathBuf>>>,
+    confirm_delete_account: bool,
+    delete_account_password: String,
 }
 
 impl PaperApp {
@@ -489,6 +495,12 @@ impl PaperApp {
             accent_preset: AccentPreset::InkTeal,
             applied_theme_mode: None,
             applied_window_title: String::new(),
+            minimize_to_tray: false,
+            auto_start: crate::win_hooks::is_auto_start_enabled(),
+            force_quit_requested: false,
+            wallpaper_pick_rx: None,
+            confirm_delete_account: false,
+            delete_account_password: String::new(),
             app_mode: AppMode::Details,
             target_engine: TargetEngine::MsWord,
             show_details_panel: true,
@@ -697,6 +709,10 @@ impl PaperApp {
                 self.group_nicknames = map;
             }
         }
+        if let Some(v) = self.get_pref("minimize_to_tray") {
+            self.minimize_to_tray = v == "1";
+        }
+        self.auto_start = crate::win_hooks::is_auto_start_enabled();
         if let Some(raw) = self.get_pref("community_win_pos") {
             if let Some((xs, ys)) = raw.split_once(',') {
                 if let (Ok(x), Ok(y)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>()) {
@@ -729,20 +745,24 @@ impl PaperApp {
     }
 
     pub(super) fn persist_main_window_rect(&self, ctx: &egui::Context) {
-        ctx.input(|i| {
+        let (pos, size) = ctx.input(|i| {
             let vp = i.viewport();
             if vp.maximized.unwrap_or(false) || vp.minimized.unwrap_or(false) {
-                return;
+                return (None, None);
             }
-            if let Some(outer) = vp.outer_rect {
-                self.set_pref("main_win_pos", &format!("{},{}", outer.min.x, outer.min.y));
-            }
-            if let Some(inner) = vp.inner_rect {
-                if inner.width() >= 900.0 && inner.height() >= 600.0 {
-                    self.set_pref("main_win_size", &format!("{},{}", inner.width(), inner.height()));
-                }
-            }
+            let pos = vp.outer_rect.map(|r| r.min);
+            let size = vp
+                .inner_rect
+                .filter(|r| r.width() >= 900.0 && r.height() >= 600.0)
+                .map(|r| r.size());
+            (pos, size)
         });
+        if let Some(p) = pos {
+            self.set_pref("main_win_pos", &format!("{},{}", p.x, p.y));
+        }
+        if let Some(s) = size {
+            self.set_pref("main_win_size", &format!("{},{}", s.x, s.y));
+        }
     }
 
     fn save_prefs(&self) {
@@ -820,6 +840,10 @@ impl PaperApp {
         if let Ok(json) = serde_json::to_string(&self.table_columns) {
             self.set_pref("table_columns", &json);
         }
+        self.set_pref(
+            "minimize_to_tray",
+            if self.minimize_to_tray { "1" } else { "0" },
+        );
         self.set_pref("cloud_server_addr", &self.cloud_server_addr);
         self.set_pref("cloud_auth_token", &self.cloud_auth_token);
         self.set_pref("cloud_username", &self.cloud_username);
@@ -1387,5 +1411,11 @@ impl PaperApp {
                 msg,
             );
         }
+    }
+}
+
+impl Drop for PaperApp {
+    fn drop(&mut self) {
+        crate::win_hooks::remove_tray_icon();
     }
 }

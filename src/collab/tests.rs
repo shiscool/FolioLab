@@ -838,3 +838,148 @@ fn developer_binding_guest_review_and_invite_limits() {
     let profile=call(&student,redeem,json!({"code":cross["code"],"university":"北京大学"})).unwrap();
     assert_eq!(profile["endorsed_university"],"北京大学");
 }
+
+#[test]
+fn account_deletion_verifies_password_and_purges_account_data() {
+    use super::cloud_server::start_test_cloud_server;
+    use super::protocol::AuthDeleteAccountRequest;
+    use serde_json::json;
+
+    let lab = Lab::new();
+    let dir = lab.root.join("delete_account");
+    let srv = start_test_cloud_server(&dir, None).unwrap();
+
+    // Register developer-named account + second peer to exercise ALL FK cascades
+    let (_, alice) = auth_register(
+        &srv.addr,
+        &AuthRegisterRequest {
+            username: "shiscool".into(),
+            password: "secretPass123".into(),
+            display_name: "Alice".into(),
+            user_color: "#1F6E5C".into(),
+            existing_user_id: None,
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+    let (_, bob) = auth_register(
+        &srv.addr,
+        &AuthRegisterRequest {
+            username: "bob_peer".into(),
+            password: "bobPassword123".into(),
+            display_name: "Bob".into(),
+            user_color: "#2B5B84".into(),
+            existing_user_id: None,
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+
+    // Populate developer_binding, verification_requests, user_verification, endorse_codes,
+    // public_pools + peer's paper, blog_posts + peer's comment & like!
+    {
+        let db = rusqlite::Connection::open(dir.join("accounts.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO developer_binding(singleton, user_id) VALUES(1, ?1)",
+            [&alice.user_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO verification_requests(id, user_id, university, note, status, created_at)
+             VALUES('vr1', ?1, '清华大学', 'test', 'pending', '2026-01-01T00:00:00Z')",
+            [&alice.user_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO user_verification(user_id, edu_verified, edu_university, updated_at)
+             VALUES(?1, 1, '清华大学', '2026-01-01T00:00:00Z')",
+            [&alice.user_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO endorse_codes(code, creator_user_id, creator_name, university, lab_name, max_uses, used_count, created_at)
+             VALUES('CODE1', ?1, 'Alice', '清华大学', '', 1, 0, '2026-01-01T00:00:00Z')",
+            [&alice.user_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO public_pools(id, title, owner_id, owner_name, created_at)
+             VALUES('pool_a', 'Alice Pool', ?1, 'Alice', '2026-01-01T00:00:00Z')",
+            [&alice.user_id],
+        )
+        .unwrap();
+        // Bob contributes a paper to Alice's pool (FK -> public_pools ON DELETE CASCADE)
+        db.execute(
+            "INSERT INTO public_pool_papers(id, pool_id, title, contributor_id, contributor_name, created_at)
+             VALUES('pp_b', 'pool_a', 'Bob Paper', ?1, 'Bob', '2026-01-01T00:00:00Z')",
+            [&bob.user_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blog_posts(id, title, content_md, author_id, author_name, created_at)
+             VALUES('post_a', 'Alice Post', 'hi', ?1, 'Alice', '2026-01-01T00:00:00Z')",
+            [&alice.user_id],
+        )
+        .unwrap();
+        // Bob comments & likes Alice's post (FK -> blog_posts ON DELETE CASCADE)
+        db.execute(
+            "INSERT INTO blog_comments(id, post_id, author_id, author_name, content, created_at)
+             VALUES('c_b', 'post_a', ?1, 'Bob', 'nice', '2026-01-01T00:00:00Z')",
+            [&bob.user_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blog_likes(post_id, user_id) VALUES('post_a', ?1)",
+            [&bob.user_id],
+        )
+        .unwrap();
+    }
+
+    // Empty & wrong passwords must fail and preserve account & session
+    assert!(auth_delete_account(
+        &srv.addr,
+        &alice.auth_token,
+        &AuthDeleteAccountRequest {
+            password: String::new(),
+        },
+    )
+    .is_err());
+    assert!(auth_delete_account(
+        &srv.addr,
+        &alice.auth_token,
+        &AuthDeleteAccountRequest {
+            password: "wrongPassword".into(),
+        },
+    )
+    .is_err());
+    assert!(auth_groups(&srv.addr, &alice.auth_token).is_ok());
+
+    // Correct password permanently deletes account & cascades cleanly under PRAGMA foreign_keys = ON
+    auth_delete_account(
+        &srv.addr,
+        &alice.auth_token,
+        &AuthDeleteAccountRequest {
+            password: "secretPass123".into(),
+        },
+    )
+    .unwrap();
+    assert!(auth_groups(&srv.addr, &alice.auth_token).is_err());
+    assert!(auth_login(
+        &srv.addr,
+        &AuthLoginRequest {
+            username: "shiscool".into(),
+            password: "secretPass123".into(),
+        },
+    )
+    .is_err());
+    // Bob's account & session must remain completely unaffected
+    assert!(auth_groups(&srv.addr, &bob.auth_token).is_ok());
+    assert!(verification_call(
+        &srv.addr,
+        &bob.auth_token,
+        "/api/community/verification",
+        &json!({"action": "status"}),
+    )
+    .is_ok());
+    drop(srv);
+}

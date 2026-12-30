@@ -24,16 +24,22 @@ fn overlay_id(ctx: &egui::Context, kind: &str) -> egui::Id {
 }
 
 pub(super) fn show_lightbox(ctx: &egui::Context, target: LightboxTarget) {
+    // CRITICAL: Resolve `overlay_id` (which acquires ContextImpl read lock via `viewport_id()`)
+    // BEFORE entering `ctx.data_mut` (which holds a non-reentrant ContextImpl write lock)!
+    let lb_id = overlay_id(ctx, "lightbox");
+    let zoom_id = overlay_id(ctx, "lightbox_zoom");
     ctx.data_mut(|data| {
-        data.insert_temp(overlay_id(ctx, "lightbox"), target);
-        data.remove::<f32>(overlay_id(ctx, "lightbox_zoom"));
+        data.insert_temp(lb_id, target);
+        data.remove::<f32>(zoom_id);
     });
 }
 
 pub(super) fn has_community_overlay(ctx: &egui::Context) -> bool {
+    let lb_id = overlay_id(ctx, "lightbox");
+    let preview_id = overlay_id(ctx, "community_preview");
     ctx.data(|data| {
-        data.get_temp::<LightboxTarget>(overlay_id(ctx, "lightbox")).is_some()
-            || data.get_temp::<CommunityPreview>(overlay_id(ctx, "community_preview")).is_some()
+        data.get_temp::<LightboxTarget>(lb_id).is_some()
+            || data.get_temp::<CommunityPreview>(preview_id).is_some()
     })
 }
 
@@ -85,9 +91,8 @@ impl PaperApp {
     }
 
     pub(super) fn draw_community_overlays(&mut self, ctx: &egui::Context, p: &ThemePalette) {
-        let lightbox_active = ctx.data(|data| {
-            data.get_temp::<LightboxTarget>(overlay_id(ctx, "lightbox")).is_some()
-        });
+        let lb_id = overlay_id(ctx, "lightbox");
+        let lightbox_active = ctx.data(|data| data.get_temp::<LightboxTarget>(lb_id).is_some());
         self.draw_community_preview(ctx, p, !lightbox_active);
         self.draw_community_lightbox(ctx, p);
     }
@@ -95,8 +100,14 @@ impl PaperApp {
     fn draw_community_preview(&mut self, ctx: &egui::Context, p: &ThemePalette, allow_escape: bool) {
         let id = overlay_id(ctx, "community_preview");
         let Some(mut preview) = ctx.data(|data| data.get_temp::<CommunityPreview>(id)) else {
+            self.community.preview_media_pending.clear();
             return;
         };
+        if !self.community.preview_media_pending.is_empty() {
+            preview
+                .media
+                .append(&mut self.community.preview_media_pending);
+        }
         let mut open = !allow_escape || !dialog_escape(ctx);
         let pool = match &preview.target {
             PreviewTarget::Pool(id) => self.community.pools.iter().find(|pool| pool.id == *id).cloned(),
@@ -183,7 +194,8 @@ impl PaperApp {
                     "preview_reply", &directory, &mut preview.media);
                 row_centered(ui, 30., |ui| {
                     if compact_button(ui, p, "添加图片").clicked() {
-                        preview.media.extend(self.community.pick_media_files());
+                        self.community
+                            .start_file_pick(crate::community::FilePickTarget::PreviewReplyMedia);
                     }
                     let has_content = !preview.draft.trim().is_empty() || !preview.media.is_empty();
                     if crate::theme::compact_button_state(ui, p, "发送留言", has_content).clicked() {
@@ -337,4 +349,47 @@ pub(super) fn paint_initial(ui: &egui::Ui, rect: egui::Rect, name: &str, color: 
     let initial = name.chars().next().unwrap_or('U').to_uppercase().to_string();
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial,
         egui::FontId::proportional(rect.width() * 0.4), egui::Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lightbox_and_overlay_checks_never_deadlock_context() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let stop = Arc::new(AtomicBool::new(false));
+            // Stress-test concurrent writer thread calling `request_repaint()` while UI thread calls
+            // `show_lightbox` & `has_community_overlay` (catches parking_lot RwLock write-starvation deadlocks!)
+            let bg_ctx = ctx.clone();
+            let bg_stop = stop.clone();
+            let bg = std::thread::spawn(move || {
+                while !bg_stop.load(Ordering::Relaxed) {
+                    bg_ctx.request_repaint();
+                    std::thread::yield_now();
+                }
+            });
+            for idx in 0..200 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let _ = has_community_overlay(ctx);
+                    show_lightbox(
+                        ctx,
+                        LightboxTarget::Image {
+                            path: format!("emblem_{idx}.png"),
+                        },
+                    );
+                    assert!(has_community_overlay(ctx));
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = bg.join();
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .expect("show_lightbox or has_community_overlay deadlocked ContextImpl under contention");
+    }
 }

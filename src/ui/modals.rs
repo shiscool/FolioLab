@@ -1660,6 +1660,77 @@ impl PaperApp {
         ui.add_space(16.0);
         ui.label(
             egui::RichText::new(if is_zh {
+                "系统托盘与开机自启动"
+            } else {
+                "System Tray & Startup"
+            })
+            .size(TEXT_BASE)
+            .strong()
+            .color(p.ink),
+        );
+        ui.add_space(6.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "关闭窗口时最小化到托盘"
+            } else {
+                "Minimize to System Tray on Close"
+            },
+            if is_zh {
+                "开启后点击关闭按钮将隐藏到任务栏托盘，右键托盘图标可完全退出"
+            } else {
+                "Hide to system tray when closing the main window; right-click tray icon to quit"
+            },
+            |ui| {
+                if crate::theme::toggle_switch(ui, p, &mut self.minimize_to_tray).changed() {
+                    crate::win_hooks::sync_tray_icon(self.minimize_to_tray);
+                    self.save_prefs();
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "开机自动启动"
+            } else {
+                "Launch at Startup"
+            },
+            if is_zh {
+                "登录 Windows 时自动在后台启动 FolioLab"
+            } else {
+                "Automatically launch FolioLab when signing in to Windows"
+            },
+            |ui| {
+                let prev = self.auto_start;
+                if crate::theme::toggle_switch(ui, p, &mut self.auto_start).changed() {
+                    match crate::win_hooks::set_auto_start_enabled(self.auto_start) {
+                        Ok(()) => {
+                            self.set_notice(
+                                NoticeKind::Success,
+                                if self.auto_start {
+                                    "已开启开机自启动。"
+                                } else {
+                                    "已关闭开机自启动。"
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            self.auto_start = prev;
+                            self.set_notice(NoticeKind::Error, err);
+                        }
+                    }
+                }
+            },
+        );
+
+        ui.add_space(16.0);
+        ui.label(
+            egui::RichText::new(if is_zh {
                 "壁纸与动态背景引擎"
             } else {
                 "Wallpaper & Ambient Engine"
@@ -1708,20 +1779,22 @@ impl PaperApp {
                             if is_zh { "选择本地壁纸…" } else { "Choose image…" },
                         )
                         .clicked()
+                            && self.wallpaper_pick_rx.is_none()
                         {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title(if is_zh {
-                                    "选择背景壁纸图片"
-                                } else {
-                                    "Choose Wallpaper Image"
-                                })
-                                .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-                                .pick_file()
-                            {
-                                self.wallpaper.image_path = path.to_string_lossy().to_string();
-                                self.wallpaper.mode = crate::wallpaper::WallpaperMode::CustomImage;
-                                changed = true;
-                            }
+                            let title = if is_zh {
+                                "选择背景壁纸图片"
+                            } else {
+                                "Choose Wallpaper Image"
+                            };
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.wallpaper_pick_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let picked = rfd::FileDialog::new()
+                                    .set_title(title)
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                                    .pick_file();
+                                let _ = tx.send(picked);
+                            });
                         }
                         if !self.wallpaper.image_path.is_empty()
                             && ui.small_button(if is_zh { "清除" } else { "Clear" }).clicked()
@@ -2296,7 +2369,64 @@ impl PaperApp {
                             self.cloud_auth_draft.password.clear();
                             self.cloud_auth_draft.confirm_password.clear();
                         }
+                        if danger_button(ui, p, "注销账号").clicked() {
+                            self.confirm_delete_account = !self.confirm_delete_account;
+                            self.delete_account_password.clear();
+                        }
                     });
+                    if self.confirm_delete_account {
+                        ui.add_space(10.0);
+                        egui::Frame::NONE
+                            .fill(p.error_tint)
+                            .stroke(egui::Stroke::new(1.0_f32, p.error))
+                            .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "注销账号将永久删除云端账号、高校认证、公开文库及博客数据，且不可恢复。",
+                                        )
+                                        .size(TEXT_SM)
+                                        .color(p.error),
+                                    );
+                                    ui.add_space(6.0);
+                                    crate::theme::row_centered(ui, 28.0, |ui| {
+                                        crate::theme::field_label(ui, p, "登录密码", true);
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.delete_account_password,
+                                            )
+                                            .password(true)
+                                            .char_limit(128)
+                                            .desired_width(200.0),
+                                        );
+                                        let deleting = self.lan.jobs.contains_key("auth_delete");
+                                        if danger_button(
+                                            ui,
+                                            p,
+                                            if deleting {
+                                                "注销中…"
+                                            } else {
+                                                "确认永久注销"
+                                            },
+                                        )
+                                        .clicked()
+                                            && !deleting
+                                        {
+                                            let pw = self.delete_account_password.clone();
+                                            if let Err(err) = self.cloud_delete_account(&pw) {
+                                                self.lan.auth_feedback = Some(Err(err));
+                                            }
+                                        }
+                                        if secondary_button(ui, p, "取消").clicked() {
+                                            self.confirm_delete_account = false;
+                                            self.delete_account_password.clear();
+                                        }
+                                    });
+                                });
+                            });
+                    }
                 } else {
                     ui.horizontal(|ui| {
                         if ui
@@ -2339,7 +2469,7 @@ impl PaperApp {
                         });
                     } else {
                         crate::theme::row_centered(ui, 26.0, |ui| {
-                            ui.label("自定义服务器地址（IP:端口）");
+                            crate::theme::field_label(ui, p, "自定义服务器地址（IP:端口）", true);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if compact_button(ui, p, "收起").clicked() {
                                     if self.cloud_auth_draft.server_addr.trim().is_empty() {
@@ -2362,15 +2492,19 @@ impl PaperApp {
                         );
                     }
                     ui.add_space(6.0);
-                    ui.label("账号用户名（用于登录，3–32 位字母、数字或中文，不能含空格）");
+                    crate::theme::field_label(
+                        ui,
+                        p,
+                        "账号用户名（用于登录，3–32 位字母、数字或中文，不能含空格）",
+                        true,
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.cloud_auth_draft.username)
-                            .hint_text("例如 zhangsan")
                             .char_limit(32)
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0);
-                    ui.label("密码（至少 6 位）");
+                    crate::theme::field_label(ui, p, "密码（至少 6 位）", true);
                     let pw_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.cloud_auth_draft.password)
                             .password(true)
@@ -2382,7 +2516,7 @@ impl PaperApp {
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if mode_reg {
                         ui.add_space(6.0);
-                        ui.label("确认密码");
+                        crate::theme::field_label(ui, p, "确认密码", true);
                         let cpw_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.cloud_auth_draft.confirm_password)
                                 .password(true)
@@ -3039,7 +3173,12 @@ impl PaperApp {
             egui::vec2(ui.available_width(), 30.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(if zh { "群组用户名" } else { "Group name" });
+                crate::theme::field_label(
+                    ui,
+                    p,
+                    if zh { "群组用户名" } else { "Group name" },
+                    true,
+                );
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.user_name)
                         .char_limit(40)

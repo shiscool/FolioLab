@@ -3112,6 +3112,62 @@ pub(crate) fn status_pill(
     }
 }
 
+/// Build a clean form field label with a red `*` strictly for required fields (optional fields have no `*`).
+pub(crate) fn field_label_job(
+    p: &ThemePalette,
+    text: &str,
+    required: bool,
+    strong: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(TEXT_SM);
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: if strong { p.ink } else { p.body },
+            ..Default::default()
+        },
+    );
+    if required {
+        job.append(
+            " *",
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: p.error,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+pub(crate) fn field_label(ui: &mut egui::Ui, p: &ThemePalette, text: &str, required: bool) {
+    ui.label(field_label_job(p, text, required, false));
+}
+
+pub(crate) fn field_label_strong(ui: &mut egui::Ui, p: &ThemePalette, text: &str, required: bool) {
+    ui.label(field_label_job(p, text, required, true));
+}
+
+pub(crate) fn field_label_fixed(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    text: &str,
+    required: bool,
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width.max(1.0), 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add(egui::Label::new(field_label_job(p, text, required, false)).truncate());
+        },
+    );
+}
+
 #[cfg(test)]
 mod model_search_tests {
     use super::matches_model_query;

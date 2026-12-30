@@ -65,6 +65,7 @@ pub(in crate::app) enum Download {
 pub(super) enum Outcome {
     Authenticated(AuthResponse, String, bool),
     LoggedOut,
+    AccountDeleted,
     Dissolved(String),
     Hosted(GroupInfo, RunningHub, bool),
     CloudCreated(GroupInfo, String),
@@ -444,6 +445,8 @@ impl PaperApp {
         let token = self.cloud_auth_token.clone();
         self.cloud_auth_token.clear();
         self.cloud_username.clear();
+        self.confirm_delete_account = false;
+        self.delete_account_password.clear();
         self.save_prefs();
         self.lan.auth_feedback =
             Some(Ok("已退出云端账号（本地已保存的群组数据不受影响）。".into()));
@@ -457,6 +460,30 @@ impl PaperApp {
                 },
             );
         }
+    }
+
+    pub(super) fn cloud_delete_account(&mut self, password: &str) -> Result<(), String> {
+        if self.cloud_auth_token.is_empty() || self.cloud_server_addr.is_empty() {
+            return Err("当前未登录云端账号。".into());
+        }
+        if password.is_empty() {
+            return Err("请输入登录密码以确认注销账号。".into());
+        }
+        let server_addr = self.cloud_server_addr.clone();
+        let token = self.cloud_auth_token.clone();
+        let req = crate::collab::protocol::AuthDeleteAccountRequest {
+            password: password.to_owned(),
+        };
+        self.lan.auth_feedback = None;
+        self.lan.spawn(
+            "auth_delete".into(),
+            "正在注销云端账号…".into(),
+            move |_| {
+                client::auth_delete_account(&server_addr, &token, &req)?;
+                Ok(Outcome::AccountDeleted)
+            },
+        );
+        Ok(())
     }
 
     fn apply_authenticated(
@@ -960,6 +987,33 @@ impl PaperApp {
                 self.apply_authenticated(resp, server_addr, silent)?;
             }
             Outcome::LoggedOut => {}
+            Outcome::AccountDeleted => {
+                let old_uid = self.identity.user_id.clone();
+                let new_uid = Uuid::new_v4().to_string();
+                self.cloud_auth_token.clear();
+                self.cloud_username.clear();
+                self.confirm_delete_account = false;
+                self.delete_account_password.clear();
+                self.cloud_auth_draft.username.clear();
+                self.cloud_auth_draft.password.clear();
+                self.cloud_auth_draft.confirm_password.clear();
+                self.identity.user_id = new_uid.clone();
+                let _ = self.db.execute(
+                    "INSERT OR REPLACE INTO app_prefs(key,value) VALUES('user_id',?1)",
+                    [&new_uid],
+                );
+                if let Some(db) = &self.community.db {
+                    let _ = db.execute(
+                        "DELETE FROM user_verification WHERE user_id = ?1",
+                        [&old_uid],
+                    );
+                }
+                self.community.profile_drafts_loaded_for = None;
+                self.community.reload_local(&new_uid);
+                self.save_prefs();
+                self.lan.auth_feedback = Some(Ok("账号已永久注销。".into()));
+                self.set_notice(NoticeKind::Success, "云端账号已永久注销。");
+            }
             Outcome::Dissolved(group_id) => {
                 let name = self
                     .groups
@@ -1041,7 +1095,7 @@ impl PaperApp {
                 if key == "health" {
                     self.lan.health_feedback = Some(Err(e.clone()));
                 }
-                if key == "auth" || key == "auth_sync" {
+                if key == "auth" || key == "auth_sync" || key == "auth_delete" {
                     self.lan.auth_feedback = Some(Err(e.clone()));
                 }
                 if let Some(group) = key.strip_prefix("host:") {

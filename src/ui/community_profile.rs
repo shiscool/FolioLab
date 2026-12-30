@@ -7,7 +7,9 @@
 
 use super::*;
 use super::community_overlays::{full_uv, paint_initial, show_lightbox, PreviewTarget};
-use crate::community::{paint_pool_emblem, pool_card_wallpaper, LightboxTarget};
+use crate::community::{
+    paint_pool_emblem, pool_card_wallpaper, pool_image_wallpaper, FilePickTarget, LightboxTarget,
+};
 use crate::collab::community_proto::VerificationProfile;
 use crate::community::{
     format_short_time, BlogSubTab, BookmarkFilter, CommunitySettingsTab, CommunityTab,
@@ -27,15 +29,15 @@ fn github_avatar_url(raw: &str) -> Option<String> {
     Some(format!("https://github.com/{user}.png?size=512"))
 }
 
-fn profile_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn profile_field(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    required: bool,
+    value: &mut String,
+) {
     crate::theme::row_centered(ui, 28.0, |ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(88.0, 22.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(egui::RichText::new(label).size(TEXT_SM).color(ui.visuals().text_color()));
-            },
-        );
+        crate::theme::field_label_fixed(ui, p, 88.0, label, required);
         ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
     });
 }
@@ -628,7 +630,7 @@ impl PaperApp {
                                         ui.add_space(8.0);
                                         if view_profile.profile_readme.trim().is_empty() {
                                             ui.weak(if is_self {
-                                                "还没有个人主页介绍，点击「编辑 README」或一键导入 GitHub README.md"
+                                                "还没有个人主页介绍，点击「编辑 README」或插入本地 README.md"
                                             } else {
                                                 "该用户尚未填写个人主页介绍"
                                             });
@@ -733,20 +735,33 @@ impl PaperApp {
                         );
                         ui.painter().rect(rect, RADIUS_MD, p.surface_card,
                             egui::Stroke::new(1.0_f32, p.hairline_soft), egui::StrokeKind::Inside);
-                        let theme = self.community.theme_for_university(&pool.university).cloned();
-                        if let Some(wallpaper) = pool_card_wallpaper(
-                            ui.ctx(), rect, theme.as_ref(), &mut self.community.media_cache,
-                            p, self.dark_mode, response.hovered(),
-                        ) {
+                        let is_uni = !pool.university.trim().is_empty();
+                        let theme = is_uni
+                            .then(|| self.community.theme_for_university(&pool.university).cloned())
+                            .flatten();
+                        let wallpaper = if is_uni {
+                            pool_card_wallpaper(
+                                ui.ctx(), rect, theme.as_ref(), &mut self.community.media_cache,
+                                p, self.dark_mode, response.hovered(),
+                            )
+                        } else {
+                            pool_image_wallpaper(
+                                ui.ctx(), rect, &pool.bg_image_path, &mut self.community.media_cache,
+                                p, self.dark_mode, response.hovered(),
+                            )
+                        };
+                        if let Some(wallpaper) = wallpaper {
                             ui.painter().add(wallpaper);
                         }
                         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(9.)), |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(rect.shrink(5.)));
                             ui.spacing_mut().item_spacing.y = 2.0;
                             crate::theme::row_centered(ui, 22., |ui| {
-                                let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(22.), egui::Sense::hover());
-                                paint_pool_emblem(ui.ctx(), ui.painter(), icon, theme.as_ref(),
-                                    &mut self.community.media_cache, p.primary);
+                                if is_uni {
+                                    let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(22.), egui::Sense::hover());
+                                    paint_pool_emblem(ui.ctx(), ui.painter(), icon, theme.as_ref(),
+                                        &mut self.community.media_cache, p.primary);
+                                }
                                 ui.add(egui::Label::new(egui::RichText::new(&pool.title)
                                     .strong().color(p.ink)).truncate());
                             });
@@ -897,22 +912,16 @@ impl PaperApp {
 
                     ui.columns(2, |cols| {
                         let c = &mut self.community;
-                        profile_field(&mut cols[0], "显示昵称", &mut c.nickname_draft);
+                        profile_field(&mut cols[0], p, "显示昵称", true, &mut c.nickname_draft);
                         cols[0].add_space(6.0);
-                        profile_field(&mut cols[0], "学院 / 院系", &mut c.self_dept_draft);
+                        profile_field(&mut cols[0], p, "学院 / 院系", false, &mut c.self_dept_draft);
                         cols[0].add_space(6.0);
-                        profile_field(&mut cols[0], "校区（选填）", &mut c.self_campus_draft);
+                        profile_field(&mut cols[0], p, "校区", false, &mut c.self_campus_draft);
                         cols[0].add_space(6.0);
 
-                        // Fixed 3-choice optional Role selector (老师 / 学生 / 校友 — NOT free-text!)
+                        // Fixed 3-choice optional Role selector (默认不显示)
                         crate::theme::row_centered(&mut cols[0], 28.0, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(88.0, 22.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(egui::RichText::new("身份（选填）").size(TEXT_SM));
-                                },
-                            );
+                            crate::theme::field_label_fixed(ui, p, 88.0, "身份", false);
                             for (val, lbl) in [
                                 ("", "不显示"),
                                 ("老师", "老师"),
@@ -929,21 +938,15 @@ impl PaperApp {
                             }
                         });
                         cols[0].add_space(6.0);
-                        profile_field(&mut cols[0], "实验室/课题组", &mut c.lab_name_draft);
+                        profile_field(&mut cols[0], p, "实验室/课题组", false, &mut c.lab_name_draft);
                         cols[0].add_space(6.0);
-                        profile_field(&mut cols[0], "所在城市", &mut c.location_draft);
+                        profile_field(&mut cols[0], p, "所在城市", false, &mut c.location_draft);
                         cols[0].add_space(6.0);
-                        profile_field(&mut cols[0], "一句话简介", &mut c.bio_draft);
+                        profile_field(&mut cols[0], p, "一句话简介", false, &mut c.bio_draft);
 
                         // Right column: multi-tag Research Directions + split ORCID & Public Email
                         crate::theme::row_centered(&mut cols[1], 28.0, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(88.0, 22.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(egui::RichText::new("研究方向").size(TEXT_SM));
-                                },
-                            );
+                            crate::theme::field_label_fixed(ui, p, 88.0, "研究方向", false);
                             let te = ui.add(
                                 egui::TextEdit::singleline(&mut c.research_tag_input)
                                     .desired_width((ui.available_width() - 62.0).max(90.0)),
@@ -986,22 +989,22 @@ impl PaperApp {
                             }
                         }
                         cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "个人网站", &mut c.website_url_draft);
+                        profile_field(&mut cols[1], p, "个人网站", false, &mut c.website_url_draft);
                         cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "GitHub", &mut c.github_url_draft);
+                        profile_field(&mut cols[1], p, "GitHub", false, &mut c.github_url_draft);
                         cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "Google Scholar", &mut c.scholar_url_draft);
+                        profile_field(&mut cols[1], p, "Google Scholar", false, &mut c.scholar_url_draft);
                         cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "ORCID", &mut c.orcid_draft);
+                        profile_field(&mut cols[1], p, "ORCID", false, &mut c.orcid_draft);
                         cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "公开邮箱", &mut c.public_email_draft);
+                        profile_field(&mut cols[1], p, "公开邮箱", false, &mut c.public_email_draft);
                     });
 
                     ui.add_space(12.0);
                     ui.separator();
                     ui.add_space(8.0);
 
-                    // Clean heading (NO verbose parenthetical note!) + GitHub / Local README.md import
+                    // Local README.md insertion only (GitHub remote README import removed)
                     crate::theme::row_centered(ui, 28.0, |ui| {
                         ui.label(
                             egui::RichText::new("个人主页介绍")
@@ -1010,41 +1013,9 @@ impl PaperApp {
                                 .color(p.ink),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if compact_button(ui, p, "导入本地 README.md").clicked() {
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .add_filter("Markdown", &["md", "markdown", "txt"])
-                                    .pick_file()
-                                {
-                                    if let Ok(content) = std::fs::read_to_string(&file) {
-                                        self.community.profile_readme_draft = content;
-                                        self.community
-                                            .readme_editor_state
-                                            .reset(&self.community.profile_readme_draft);
-                                        self.community
-                                            .set_feedback(true, "已导入本地 README.md");
-                                    }
-                                }
+                            if compact_button(ui, p, "插入 README.md").clicked() {
+                                self.community.start_file_pick(FilePickTarget::LocalReadme);
                             }
-                            let gh_btn_lbl = if self.community.github_importing {
-                                "导入中…"
-                            } else {
-                                "从 GitHub 导入"
-                            };
-                            if compact_button(ui, p, gh_btn_lbl).clicked()
-                                && !self.community.github_importing
-                            {
-                                let src = if !self.community.github_import_input.trim().is_empty() {
-                                    self.community.github_import_input.clone()
-                                } else {
-                                    self.community.github_url_draft.clone()
-                                };
-                                self.community.start_github_import(&src);
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.community.github_import_input)
-                                    .desired_width(145.0),
-                            )
-                            .on_hover_text("输入 GitHub 用户名或主页链接（留空则使用上方 GitHub 字段）");
                         });
                     });
                     ui.add_space(6.0);

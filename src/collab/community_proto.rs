@@ -233,6 +233,8 @@ pub(crate) struct PublicPool {
     pub owner_id: String,
     pub owner_name: String,
     pub owner_edu_verified: bool,
+    #[serde(default)]
+    pub bg_image_path: String,
     pub paper_count: usize,
     pub created_at: String,
 }
