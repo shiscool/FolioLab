@@ -699,11 +699,12 @@ pub(crate) fn paint_university_background(
         painter.add(wallpaper);
     }
     let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 24., rect.center().y), egui::vec2(24., 24.),
+        egui::pos2(rect.left() + 28., rect.center().y), egui::vec2(38., 38.),
     );
-    paint_pool_emblem(ctx, painter, icon, theme, media_cache, p.primary);
+    painter.circle_filled(icon.center(), 19., p.surface_input);
+    paint_pool_emblem(ctx, painter, icon.shrink(3.), theme, media_cache, p.primary);
     painter.text(
-        egui::pos2(rect.left() + 46., rect.center().y), egui::Align2::LEFT_CENTER,
+        egui::pos2(rect.left() + 56., rect.center().y), egui::Align2::LEFT_CENTER,
         uni, egui::FontId::proportional(14.), p.ink,
     );
 }
@@ -3339,7 +3340,49 @@ impl CommunityState {
         if pool.visibility != "campus_verified" {
             return true;
         }
-        self.profile.edu_verified && self.profile.edu_university == pool.university
+        self.is_dev_admin
+            || (self.profile.edu_verified && self.profile.edu_university == pool.university)
+    }
+
+    /// 游客一律禁写；关联了高校的文库仅该高校已认证成员（或开发者管理员）可执行写操作。
+    pub fn can_contribute_to_pool(&self, pool: &PublicPool) -> bool {
+        if self.is_guest_readonly() {
+            return false;
+        }
+        let uni = pool.university.trim();
+        if uni.is_empty() {
+            true
+        } else {
+            self.can_vote_university_theme(uni)
+        }
+    }
+
+    pub fn pool_contribute_denied_reason(&self, pool: &PublicPool) -> String {
+        if self.is_guest_readonly() {
+            "游客仅可浏览，请先申请认证".to_owned()
+        } else {
+            let uni = pool.university.trim();
+            if uni.is_empty() {
+                "当前账号无权操作该文库".to_owned()
+            } else {
+                format!("仅「{uni}」已认证成员可操作该高校文库")
+            }
+        }
+    }
+
+    fn require_pool_contribute(&mut self, pool_id: &str) -> bool {
+        if self.is_guest_readonly() {
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return false;
+        }
+        if let Some(pool) = self.pools.iter().find(|p| p.id == pool_id).cloned() {
+            if !self.can_contribute_to_pool(&pool) {
+                let msg = self.pool_contribute_denied_reason(&pool);
+                self.set_feedback(false, msg);
+                return false;
+            }
+        }
+        true
     }
 
     pub fn send_edu_code(&mut self) {
@@ -3954,9 +3997,8 @@ impl CommunityState {
         name: &str,
         user_id: &str,
     ) {
-        if self.is_guest_readonly() {
-            self.set_feedback(false,"游客仅可浏览，请先申请认证");
-            return ;
+        if !self.require_pool_contribute(pool_id) {
+            return;
         }
         let name = name.trim();
         if name.is_empty() {
@@ -3978,8 +4020,19 @@ impl CommunityState {
     /// linked blog posts cleanly back to root (`folder_id = NULL`) so ZERO dangling references remain (fixes D10!).
     pub fn delete_pool_folder(&mut self, folder_id: &str, user_id: &str) {
         if self.is_guest_readonly() {
-            self.set_feedback(false,"游客仅可浏览，请先申请认证");
-            return ;
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        if let Some(pool_id) = self
+            .pool_folders
+            .iter()
+            .chain(&self.all_pool_folders)
+            .find(|f| f.id == folder_id)
+            .map(|f| f.pool_id.clone())
+        {
+            if !self.require_pool_contribute(&pool_id) {
+                return;
+            }
         }
         let result: Result<HashSet<String>, String> = (|| {
             let Some(db) = &mut self.db else {
@@ -4175,8 +4228,7 @@ impl CommunityState {
     }
 
     pub fn upload_pdfs_to_pool(&mut self, pool_id: &str, user_id: &str, user_name: &str) {
-        if self.is_guest_readonly() {
-            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+        if !self.require_pool_contribute(pool_id) {
             return;
         }
         self.start_file_pick(
@@ -4191,8 +4243,17 @@ impl CommunityState {
 
     pub fn delete_pool_papers(&mut self, ids: &[String], user_id: &str) {
         if self.is_guest_readonly() {
-            self.set_feedback(false,"游客仅可浏览，请先申请认证");
-            return ;
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        if let Some(pool_id) = ids
+            .first()
+            .and_then(|id| self.pool_papers.iter().find(|p| &p.id == id))
+            .map(|p| p.pool_id.clone())
+        {
+            if !self.require_pool_contribute(&pool_id) {
+                return;
+            }
         }
         if let Some(db) = &self.db {
             for id in ids {
@@ -4239,8 +4300,17 @@ impl CommunityState {
         user_id: &str,
     ) {
         if self.is_guest_readonly() {
-            self.set_feedback(false,"游客仅可浏览，请先申请认证");
-            return ;
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        if let Some(pool_id) = paper_ids
+            .first()
+            .and_then(|id| self.pool_papers.iter().find(|p| &p.id == id))
+            .map(|p| p.pool_id.clone())
+        {
+            if !self.require_pool_contribute(&pool_id) {
+                return;
+            }
         }
         if paper_ids.is_empty() {
             return;
@@ -4265,6 +4335,9 @@ impl CommunityState {
     /// Non-blocking background metadata enrichment for 1 or more pool papers.
     pub fn start_batch_enrich_pool_papers(&mut self, papers: Vec<PublicPoolPaper>) {
         if papers.is_empty() || self.enriching_pool_papers {
+            return;
+        }
+        if !self.require_pool_contribute(&papers[0].pool_id) {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -4609,8 +4682,18 @@ impl CommunityState {
         user_id: &str,
     ) {
         if self.is_guest_readonly() {
-            self.set_feedback(false,"游客仅可浏览，请先申请认证");
-            return ;
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        if let Some(pool_id) = self
+            .pool_papers
+            .iter()
+            .find(|p| p.id == paper_id)
+            .map(|p| p.pool_id.clone())
+        {
+            if !self.require_pool_contribute(&pool_id) {
+                return;
+            }
         }
         if let Some(db) = &self.db {
             let _ = db.execute(
@@ -7081,5 +7164,57 @@ mod tests {
         assert!((uv.height() - 0.5).abs() < 1e-4);
         assert!((uv.center().x - 0.5).abs() < 1e-4);
         assert!((uv.center().y - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn university_pool_permissions_block_guests_and_non_members() {
+        let dir = std::env::temp_dir().join(format!("foliolab_perm_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u_xd");
+        st.db.as_ref().unwrap().execute(
+            "INSERT OR REPLACE INTO user_verification(user_id, edu_verified, edu_university) VALUES('u_xd', 1, '西安电子科技大学')",
+            [],
+        ).unwrap();
+        st.reload_local("u_xd");
+        st.new_pool_title = "西电文库".into();
+        st.new_pool_bind_uni = true;
+        st.create_pool("u_xd", "Alice");
+        let uni_pool = st.pools.iter().find(|p| p.title == "西电文库").cloned().unwrap();
+        assert_eq!(uni_pool.university, "西安电子科技大学");
+        assert!(st.can_contribute_to_pool(&uni_pool));
+
+        st.new_pool_title = "普通文库".into();
+        st.new_pool_bind_uni = false;
+        st.create_pool("u_xd", "Alice");
+        let normal_pool = st.pools.iter().find(|p| p.title == "普通文库").cloned().unwrap();
+        assert!(normal_pool.university.is_empty());
+
+        // Guest user cannot contribute to either pool
+        st.reload_local("guest_user");
+        assert!(st.is_guest_readonly());
+        assert!(!st.can_contribute_to_pool(&uni_pool));
+        assert!(!st.can_contribute_to_pool(&normal_pool));
+        st.create_pool_folder(&uni_pool.id, None, "非法目录", "guest_user");
+        assert!(st.all_pool_folders.iter().all(|f| f.name != "非法目录"));
+
+        // Verified user from another university cannot contribute to 西电文库, but can contribute to 普通文库
+        st.db.as_ref().unwrap().execute(
+            "INSERT OR REPLACE INTO user_verification(user_id, edu_verified, edu_university) VALUES('u_thu', 1, '清华大学')",
+            [],
+        ).unwrap();
+        st.reload_local("u_thu");
+        assert!(!st.can_contribute_to_pool(&uni_pool));
+        assert!(st.can_contribute_to_pool(&normal_pool));
+        st.create_pool_folder(&uni_pool.id, None, "跨校非法目录", "u_thu");
+        assert!(st.all_pool_folders.iter().all(|f| f.name != "跨校非法目录"));
+        st.create_pool_folder(&normal_pool.id, None, "普通合法目录", "u_thu");
+        assert!(st.all_pool_folders.iter().any(|f| f.name == "普通合法目录"));
+
+        // Developer admin can contribute to any pool
+        st.is_dev_admin = true;
+        assert!(st.can_contribute_to_pool(&uni_pool));
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
