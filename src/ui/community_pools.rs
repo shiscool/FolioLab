@@ -590,6 +590,7 @@ impl PaperApp {
             ui.weak("暂无匹配的文库");
         }
         let uid = self.identity.user_id.clone();
+        ui.spacing_mut().item_spacing.y = 4.0;
         for pool in pools {
             ui.push_id(&pool.id, |ui| {
                 let selected = self.community.selected_pool_id.as_ref() == Some(&pool.id);
@@ -792,7 +793,6 @@ impl PaperApp {
                 {
                     self.pool_folder_tree(ui, p, &pool);
                 }
-                ui.add_space(4.);
             });
         }
     }
@@ -1347,6 +1347,7 @@ impl PaperApp {
             .with_title(if is_zh { "FolioLab · 公开文库留言" } else { "FolioLab · Comments" })
             .with_decorations(false)
             .with_transparent(false)
+            .with_visible(false)
             .with_inner_size([win_size.x.max(340.0), win_size.y.max(340.0)])
             .with_min_inner_size([340.0, 340.0]);
         if self.community.pools_comments_always_on_top {
@@ -1369,7 +1370,9 @@ impl PaperApp {
             let bg_painter = child.layer_painter(egui::LayerId::background());
             bg_painter.rect_filled(full_rect, 0.0, cp.canvas);
 
-            if child.input(|i| i.viewport().close_requested()) {
+            let close_via_shortcut = !child.wants_keyboard_input()
+                && crate::reader::prefs::shortcut_pressed(child, &self.reader_prefs.key_toggle_comments);
+            if child.input(|i| i.viewport().close_requested()) || close_via_shortcut {
                 if let Some(pos) = self.community.comments_last_pos {
                     self.set_pref("comments_win_pos", &format!("{},{}", pos.x, pos.y));
                 }
@@ -1385,9 +1388,20 @@ impl PaperApp {
             crate::theme::handle_window_resize_edges(child);
             self.community.comments_open_frames = self.community.comments_open_frames.saturating_add(1);
             if !self.community.comments_viewport_visible {
-                self.community.comments_applied_always_on_top =
-                    self.community.pools_comments_always_on_top;
-                self.community.comments_viewport_visible = true;
+                if self.community.comments_open_frames >= 2 {
+                    child.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    child.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.community.pools_comments_always_on_top {
+                        child.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                            egui::WindowLevel::AlwaysOnTop,
+                        ));
+                    }
+                    self.community.comments_applied_always_on_top =
+                        self.community.pools_comments_always_on_top;
+                    self.community.comments_viewport_visible = true;
+                } else {
+                    child.request_repaint();
+                }
             } else if self.community.comments_applied_always_on_top
                 != self.community.pools_comments_always_on_top
             {

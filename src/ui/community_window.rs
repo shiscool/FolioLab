@@ -117,6 +117,7 @@ impl PaperApp {
             .with_title(title)
             .with_decorations(false)
             .with_transparent(false)
+            .with_visible(false)
             .with_inner_size(
                 self.community
                     .open_initial_size
@@ -162,8 +163,61 @@ impl PaperApp {
             if child.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
                 self.community.show_settings_modal = !self.community.show_settings_modal;
             }
+            // Global customizable shortcuts inside Community Window
+            if !child.wants_keyboard_input() {
+                if crate::reader::prefs::shortcut_pressed(child, &self.reader_prefs.key_toggle_comments) {
+                    if self.community.tab == CommunityTab::Blog {
+                        self.community.blog_comments_collapsed = !self.community.blog_comments_collapsed;
+                    } else {
+                        let was_collapsed = self.community.pools_comments_collapsed;
+                        self.community.pools_comments_collapsed = !was_collapsed;
+                        if was_collapsed {
+                            self.community.pools_comments_always_on_top = self
+                                .get_pref("comments_always_on_top")
+                                .as_deref()
+                                != Some("0");
+                            if let Some(pid) = self.community.selected_pool_id.clone() {
+                                if !self.community.open_comment_pool_ids.contains(&pid) {
+                                    self.community.open_comment_pool_ids.push(pid.clone());
+                                }
+                                self.community.active_comment_pool_id = Some(pid);
+                            }
+                        }
+                    }
+                }
+                if crate::reader::prefs::shortcut_pressed(child, &self.reader_prefs.key_toggle_community) {
+                    if let Some(pos) = self.community.last_pos {
+                        self.set_pref("community_win_pos", &format!("{},{}", pos.x, pos.y));
+                    }
+                    if let Some(sz) = self.community.last_size {
+                        self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
+                    }
+                    self.community.open = false;
+                    self.community.viewport_visible = false;
+                    self.community.open_frames = 0;
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                    crate::win_hooks::focus_main_window();
+                }
+                if crate::reader::prefs::shortcut_pressed(child, &self.reader_prefs.key_quick_blog) {
+                    self.community.tab = CommunityTab::Blog;
+                    self.community.blog_sub_tab = BlogSubTab::Compose;
+                }
+                if crate::reader::prefs::shortcut_pressed(child, &self.reader_prefs.key_quick_search) {
+                    self.community.search_expanded = true;
+                }
+            }
 
             self.community.open_frames = self.community.open_frames.saturating_add(1);
+            if !self.community.viewport_visible {
+                if self.community.open_frames >= 2 {
+                    child.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    child.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.community.viewport_visible = true;
+                } else {
+                    child.request_repaint();
+                }
+            }
             if self.community.open_frames >= 4 {
                 child.input(|i| {
                     if let Some(outer) = i.viewport().outer_rect {
@@ -248,6 +302,36 @@ impl PaperApp {
                         .clicked()
                         {
                             self.community.sidebar_collapsed = !self.community.sidebar_collapsed;
+                        }
+
+                        // Return to local personal library window (icon button first per UI design rule)
+                        if icon_button(
+                            ui,
+                            Icon::Library,
+                            tp.ink,
+                            tp.surface_card,
+                            None,
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh {
+                            format!("回到本地文库 ({})", self.reader_prefs.key_toggle_community)
+                        } else {
+                            format!("Return to local library ({})", self.reader_prefs.key_toggle_community)
+                        })
+                        .clicked()
+                        {
+                            if let Some(pos) = self.community.last_pos {
+                                self.set_pref("community_win_pos", &format!("{},{}", pos.x, pos.y));
+                            }
+                            if let Some(sz) = self.community.last_size {
+                                self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
+                            }
+                            self.community.open = false;
+                            self.community.viewport_visible = false;
+                            self.community.open_frames = 0;
+                            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                            crate::win_hooks::focus_main_window();
                         }
 
                         // Collapsible Search button + 3,240-school typeahead strictly during search
@@ -666,7 +750,7 @@ impl PaperApp {
                                                 self.community.pools_comments_always_on_top = self
                                                     .get_pref("comments_always_on_top")
                                                     .as_deref()
-                                                    == Some("1");
+                                                    != Some("0");
                                                 if let Some(pid) = self.community.selected_pool_id.clone() {
                                                     if !self.community.open_comment_pool_ids.contains(&pid) {
                                                         self.community.open_comment_pool_ids.push(pid.clone());
@@ -3363,8 +3447,8 @@ impl PaperApp {
         let is_dev_account = self.community.is_dev_admin;
         let is_dev_admin = self.community.dev_admin_active();
         let is_verified =
-            is_dev_account || self.community.profile.edu_verified || self.community.profile.endorsed;
-        let locked = is_dev_account || self.community.is_verified_locked();
+            self.community.profile.edu_verified || self.community.profile.endorsed;
+        let locked = self.community.is_verified_locked();
 
         ui.vertical(|ui| {
             // Developer Mode secondary-password gate (prevents accidental privileged actions on shared/public PCs)
