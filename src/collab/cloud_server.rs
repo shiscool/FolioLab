@@ -108,7 +108,16 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS developer_binding (
              singleton INTEGER PRIMARY KEY CHECK(singleton=1), user_id TEXT REFERENCES accounts(user_id)
          );
-         INSERT OR IGNORE INTO developer_binding VALUES(1,(SELECT user_id FROM accounts WHERE username='shiscool'));
+         CREATE TABLE IF NOT EXISTS developer_binding_v2 (
+             singleton INTEGER PRIMARY KEY CHECK(singleton=1)
+         );
+         INSERT OR IGNORE INTO developer_binding VALUES(1,(SELECT user_id FROM accounts WHERE username='shcool'));
+         UPDATE developer_binding
+            SET user_id = (SELECT user_id FROM accounts WHERE username='shcool')
+          WHERE singleton = 1
+            AND NOT EXISTS (SELECT 1 FROM developer_binding_v2 WHERE singleton = 1)
+            AND (user_id IS NULL OR user_id IN (SELECT user_id FROM accounts WHERE username='shiscool'));
+         INSERT OR IGNORE INTO developer_binding_v2 VALUES(1);
          CREATE TABLE IF NOT EXISTS verification_requests (
              id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES accounts(user_id),university TEXT NOT NULL,
              note TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL

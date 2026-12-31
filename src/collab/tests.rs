@@ -801,19 +801,19 @@ fn developer_binding_guest_review_and_invite_limits() {
     let dir=lab.root.join("verification");
     let server=start_test_cloud_server(&dir,None).unwrap();
     let register=|name:&str|auth_register(&server.addr,&AuthRegisterRequest{
-        username:name.into(),password:"examplePass123".into(),display_name:"shiscool".into(),
+        username:name.into(),password:"examplePass123".into(),display_name:"shcool".into(),
         user_color:"#1F6E5C".into(),existing_user_id:None,claim_proofs:vec![]
     }).unwrap().1;
-    let admin=register("shiscool");
+    let admin=register("shcool");
     let guest=register("guest01");
     let student=register("student01");
     let endpoint="/api/community/verification";
     let status=json!({"action":"status"});
     assert_eq!(verification_call(&server.addr,&admin.auth_token,endpoint,&status).unwrap()["admin"],false);
     drop(server);
-    // Simulate upgrading a database that already contained the developer account.
+    // Simulate upgrading a database that already had developer_binding=(1, NULL) from the old shiscool migration.
     let db=rusqlite::Connection::open(dir.join("accounts.sqlite3")).unwrap();
-    db.execute("DROP TABLE developer_binding",[]).unwrap();
+    db.execute("DROP TABLE developer_binding_v2",[]).unwrap();
     drop(db);
     let srv=start_test_cloud_server(&dir,None).unwrap();
     let call=|who:&AuthResponse,path:&str,req|verification_call(&srv.addr,&who.auth_token,path,&req);
