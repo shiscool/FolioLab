@@ -372,6 +372,10 @@ mod win_impl {
                 return true;
             }
             let nid = make_nid(hwnd);
+            // Remove any stale tray icon for this HWND before adding so re-registration never fails
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
             if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
                 TRAY_VISIBLE.store(true, Ordering::Release);
                 true

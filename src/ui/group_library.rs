@@ -86,98 +86,12 @@ impl PaperApp {
         }
     }
     pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
-        centered_row(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.scope(|ui| {
-                    let v = ui.visuals_mut();
-                    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                    v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-                    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                    ui.menu_button(
-                        egui::RichText::new("+").size(14.0).strong().color(p.muted),
-                        |ui| {
-                            if ui
-                                .button(if zh { "创建群组" } else { "Create group" })
-                                .clicked()
-                            {
-                                self.lan.health_feedback = None;
-                                self.lan.dialog = Some(Dialog::Create {
-                                    name: String::new(),
-                                    use_cloud: true,
-                                    server_addr: self.cloud_server_addr.clone(),
-                                    server_key: String::new(),
-                                });
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(if zh { "加入群组" } else { "Join group" })
-                                .clicked()
-                            {
-                                self.lan.join_dialog(None, &self.cloud_server_addr);
-                                ui.close_menu();
-                            }
-                        },
-                    )
-                    .response
-                    .on_hover_text(if zh {
-                        "创建或加入云端/局域网共读群组"
-                    } else {
-                        "Create or join a cloud or LAN reading group"
-                    });
-                });
-                let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 22.0),
-                    egui::Sense::click(),
-                );
-                if ui.is_rect_visible(rect) {
-                    let cx = rect.left() + 5.0;
-                    let cy = rect.center().y;
-                    let stroke = egui::Stroke::new(
-                        1.3_f32,
-                        if resp.hovered() { p.ink } else { p.muted_soft },
-                    );
-                    if self.sidebar_groups_open {
-                        ui.painter().line_segment(
-                            [egui::pos2(cx - 3.0, cy - 1.5), egui::pos2(cx, cy + 2.0)],
-                            stroke,
-                        );
-                        ui.painter().line_segment(
-                            [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.0, cy - 1.5)],
-                            stroke,
-                        );
-                    } else {
-                        ui.painter().line_segment(
-                            [egui::pos2(cx - 1.5, cy - 3.0), egui::pos2(cx + 2.0, cy)],
-                            stroke,
-                        );
-                        ui.painter().line_segment(
-                            [egui::pos2(cx + 2.0, cy), egui::pos2(cx - 1.5, cy + 3.0)],
-                            stroke,
-                        );
-                    }
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 14.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        if zh { "群组" } else { "Groups" },
-                        egui::FontId::proportional(11.5),
-                        if resp.hovered() { p.ink } else { p.muted },
-                    );
-                }
-                if resp.clicked() {
-                    self.sidebar_groups_open = !self.sidebar_groups_open;
-                }
-            });
-        });
-        if !self.sidebar_groups_open {
-            return;
-        }
-        ui.add_space(3.);
         if self.groups.is_empty() {
             ui.label(
                 egui::RichText::new(if zh {
-                    "点右侧 + 创建或加入群组"
+                    "点右上角 + 创建或加入讨论组"
                 } else {
-                    "Click + to create or join"
+                    "Click + above to create or join"
                 })
                 .size(TEXT_XS)
                 .color(p.muted_soft),
@@ -212,7 +126,7 @@ impl PaperApp {
             ui.painter().text(
                 response.rect.right_center() - egui::vec2(50., 0.),
                 egui::Align2::RIGHT_CENTER,
-                format!("{count}篇"),
+                if zh { format!("{count}篇") } else { format!("{count}") },
                 egui::FontId::proportional(11.5),
                 p.muted,
             );
@@ -287,7 +201,7 @@ impl PaperApp {
                         Icon::Disclosure { open: !folded },
                         !self.lan.trash && self.lan.folder.is_none(),
                         if zh {
-                            "全部群组文献"
+                            "全部文献"
                         } else {
                             "All papers"
                         },
@@ -522,7 +436,7 @@ impl PaperApp {
                         p,
                         Icon::Trash,
                         self.lan.trash,
-                        if zh { "群组回收站" } else { "Group trash" },
+                        if zh { "回收站" } else { "Trash" },
                         Some(
                             self.lan
                                 .papers
@@ -764,7 +678,7 @@ impl PaperApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(p.canvas)
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
@@ -1137,7 +1051,7 @@ impl PaperApp {
         }
         if rights.trash {
             crate::theme::ctx_menu_sep(ui, p);
-            if crate::theme::ctx_menu_danger(ui, p, "移到群组回收站", Some("Del")).clicked() {
+            if crate::theme::ctx_menu_danger(ui, p, "移到回收站", Some("Del")).clicked() {
                 self.group_trash(paper, true);
                 acted = true;
             }

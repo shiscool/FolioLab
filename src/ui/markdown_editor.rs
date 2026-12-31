@@ -242,11 +242,12 @@ impl MarkdownEditorState {
 
     /// Insert a media/file Markdown snippet at the exact cursor position.
     pub fn insert_media_at_cursor(&mut self, text: &mut String, path: &Path) -> usize {
-        let name = path
+        let raw_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("附件")
             .replace(['[', ']'], "");
+        let name = crate::theme::clean_attachment_display_name(&raw_name);
         let norm_path = path.to_string_lossy().replace('\\', "/");
         let is_image = path
             .extension()
@@ -366,11 +367,11 @@ pub(crate) fn show_markdown_editor(
                 pending_cursor = Some(state.wrap_selection(text, "*", "*", "斜体文本"));
                 res.changed = true;
             }
-            if compact_button(ui, p, "H2")
-                .on_hover_text("二级标题 (Ctrl+2)")
+            if compact_button(ui, p, "H1")
+                .on_hover_text("一级标题 (Ctrl+1)")
                 .clicked()
             {
-                let pos = state.insert_line_prefix(text, "## ");
+                let pos = state.insert_line_prefix(text, "# ");
                 pending_cursor = Some((pos, pos));
                 res.changed = true;
             }
@@ -422,8 +423,8 @@ pub(crate) fn show_markdown_editor(
                         res.changed = true;
                         ui.memory_mut(|m| m.close_popup());
                     }
-                    if ctx_menu_item(ui, p, "二级标题", Some("Ctrl+2"), true).clicked() {
-                        let pos = state.insert_line_prefix(text, "## ");
+                    if ctx_menu_item(ui, p, "一级标题", Some("Ctrl+1"), true).clicked() {
+                        let pos = state.insert_line_prefix(text, "# ");
                         pending_cursor = Some((pos, pos));
                         res.changed = true;
                         ui.memory_mut(|m| m.close_popup());
@@ -499,11 +500,14 @@ pub(crate) fn show_markdown_editor(
         let mut do_code = false;
         let mut do_h = 0u8;
         let mut do_tab: i8 = 0;
+        let mut do_list_enter = false;
         let mut do_paste_image = false;
 
         ctx.input_mut(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
+            let ime_active = i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
             if cmd && !shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
                 do_undo = true;
             } else if (cmd && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y))
@@ -541,6 +545,22 @@ pub(crate) fn show_markdown_editor(
                 do_tab = -1;
             } else if !cmd && !shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
                 do_tab = 1;
+            } else if is_markdown && !cmd && !shift && !alt && !ime_active {
+                // Smart Markdown list continuation on Enter
+                let cursor_byte = char_to_byte(text, state.last_cursor.1);
+                let before = &text[..cursor_byte];
+                let line_start = before.rfind('\n').map_or(0, |p| p + 1);
+                let current_line = &text[line_start..cursor_byte];
+                let trimmed = current_line.trim_start();
+                let is_list_line = trimmed.starts_with("- ")
+                    || trimmed.starts_with("* ")
+                    || trimmed.starts_with("+ ")
+                    || trimmed
+                        .split_once(". ")
+                        .is_some_and(|(n, _)| !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()));
+                if is_list_line && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    do_list_enter = true;
+                }
             }
 
             // Detect Ctrl+V with OS clipboard image (screenshot paste)
@@ -559,6 +579,42 @@ pub(crate) fn show_markdown_editor(
                 res.inserted_media.push(saved);
                 res.changed = true;
             }
+        }
+        if do_list_enter {
+            let cur_char = state.last_cursor.1;
+            state.push_undo(text, cur_char);
+            let cursor_byte = char_to_byte(text, cur_char);
+            let before = &text[..cursor_byte];
+            let line_start = before.rfind('\n').map_or(0, |p| p + 1);
+            let current_line = &text[line_start..cursor_byte];
+            let indent_len = current_line.len() - current_line.trim_start().len();
+            let indent = &current_line[..indent_len];
+            let trimmed = &current_line[indent_len..];
+            let (next_prefix, content_after_marker) = if let Some(rest) = trimmed.strip_prefix("- ") {
+                (format!("{indent}- "), rest)
+            } else if let Some(rest) = trimmed.strip_prefix("* ") {
+                (format!("{indent}* "), rest)
+            } else if let Some(rest) = trimmed.strip_prefix("+ ") {
+                (format!("{indent}+ "), rest)
+            } else if let Some((num_s, rest)) = trimmed.split_once(". ") {
+                let next_num = num_s.parse::<usize>().unwrap_or(1) + 1;
+                (format!("{indent}{next_num}. "), rest)
+            } else {
+                (String::new(), trimmed)
+            };
+            if content_after_marker.trim().is_empty() {
+                // Empty list item: clear the marker to exit list mode cleanly
+                text.replace_range(line_start..cursor_byte, "");
+                let pos = text[..line_start].chars().count();
+                pending_cursor = Some((pos, pos));
+            } else {
+                let insert = format!("\n{next_prefix}");
+                text.insert_str(cursor_byte, &insert);
+                let pos = text[..cursor_byte + insert.len()].chars().count();
+                pending_cursor = Some((pos, pos));
+            }
+            state.last_observed = text.clone();
+            res.changed = true;
         }
         if do_undo {
             if let Some(pos) = state.undo(text) {

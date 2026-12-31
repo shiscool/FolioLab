@@ -832,10 +832,17 @@ fn developer_binding_guest_review_and_invite_limits() {
     assert!(call(&admin,endpoint,approve).is_err());
     let code=call(&guest,create,invite.clone()).unwrap();
     assert_eq!(code["max_uses"],1);
-    call(&guest,endpoint,json!({"action":"revoke","code":code["code"]})).unwrap();
+    // Cannot generate a second active code while one is still active
     assert!(call(&guest,create,invite.clone()).is_err());
-    let cross=call(&admin,create,invite.clone()).unwrap();
-    call(&admin,create,invite).unwrap();
+    // Revoking an unused code frees the 1-code quota so the user can regenerate
+    call(&guest,endpoint,json!({"action":"revoke","code":code["code"]})).unwrap();
+    let replacement=call(&guest,create,invite.clone()).unwrap();
+    assert_eq!(replacement["max_uses"],1);
+    // D27: Bound developer with developer_mode=false and no verified university CANNOT issue a cross-school code
+    assert!(call(&admin,create,invite.clone()).is_err());
+    let dev_invite=json!({"lab_name":"","max_uses":9,"developer_mode":true});
+    let cross=call(&admin,create,dev_invite.clone()).unwrap();
+    call(&admin,create,dev_invite).unwrap();
     let redeem="/api/auth/endorse/redeem";
     assert!(call(&student,redeem,json!({"code":cross["code"]})).is_err());
     let profile=call(&student,redeem,json!({"code":cross["code"],"university":"北京大学"})).unwrap();

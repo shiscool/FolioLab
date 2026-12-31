@@ -41,6 +41,7 @@ impl eframe::App for PaperApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_font_updates(ctx);
         self.draw_frame(ctx);
         self.checkpoint_frame(ctx);
         self.workspace_frame(ctx);
@@ -153,25 +154,37 @@ impl PaperApp {
                 self.update_tab_presence(None);
             }
         }
-        if icon_button(
+        let show_unread = self.community.pref_notify_in_main_window
+            && self.community.total_unread_count() > 0;
+        let globe_active = self.community.open || show_unread;
+        let globe_resp = icon_button(
             ui,
             Icon::Globe,
-            if self.community.open { p.primary } else { p.muted },
+            if globe_active { p.primary } else { p.muted },
             p.surface_card,
-            self.community.open.then_some(p.primary_tint),
+            globe_active.then_some(p.primary_tint),
             28.,
         )
         .on_hover_text(if is_zh {
-            "公开文库与博客（独立窗口）"
+            if show_unread {
+                format!("公开文库与博客（{} 条未读消息）", self.community.total_unread_count())
+            } else {
+                "公开文库与博客（独立窗口）".to_owned()
+            }
         } else {
-            "Public Library & Blog (Window)"
-        })
-        .clicked()
-        {
+            "Public Library & Blog (Window)".to_owned()
+        });
+        if show_unread {
+            let dot = egui::pos2(globe_resp.rect.right() - 4.5, globe_resp.rect.top() + 4.5);
+            ui.painter().circle_filled(dot, 4.0, p.error);
+        }
+        if globe_resp.clicked() {
             if self.community.open {
                 self.community.open = false;
             } else {
                 let uid = self.identity.user_id.clone();
+                self.community.tab = self.community.pref_default_tab;
+                self.community.pool_filter = self.community.pref_default_pool_filter;
                 self.community.mark_opened(&uid);
             }
         }
@@ -213,11 +226,8 @@ impl PaperApp {
                 if crate::win_hooks::hide_main_window_to_tray() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 } else {
-                    self.set_notice(
-                        NoticeKind::Error,
-                        "系统托盘图标注册失败，为避免窗口无法找回已取消隐藏。",
-                    );
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    // Never trap the user when tray icon registration fails; allow normal close.
+                    crate::win_hooks::remove_tray_icon();
                 }
             } else {
                 crate::win_hooks::remove_tray_icon();

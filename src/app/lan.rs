@@ -256,7 +256,25 @@ impl PaperApp {
             self.group_nicknames.remove(group_id);
         } else {
             if trimmed.chars().count() > 40 || trimmed.chars().any(char::is_control) {
-                return Err("群组用户名需为 1–40 个有效字符。".into());
+                return Err("讨论组昵称需为 1–40 个有效字符。".into());
+            }
+            // Enforce per-discussion nickname uniqueness (scoped strictly to this discussion group)
+            let dup_member = self
+                .lan
+                .members
+                .get(group_id)
+                .into_iter()
+                .flatten()
+                .any(|m| m.user_id != self.identity.user_id && m.user_name.trim().eq_ignore_ascii_case(trimmed));
+            let dup_admin = self
+                .lan
+                .admins
+                .get(group_id)
+                .into_iter()
+                .flatten()
+                .any(|(uid, g)| uid != &self.identity.user_id && g.name.trim().eq_ignore_ascii_case(trimmed));
+            if dup_member || dup_admin {
+                return Err(format!("本讨论组内已有同名成员「{trimmed}」，请更换昵称。"));
             }
             self.group_nicknames
                 .insert(group_id.to_owned(), trimmed.to_owned());
@@ -455,9 +473,11 @@ impl PaperApp {
         self.cloud_username.clear();
         self.confirm_delete_account = false;
         self.delete_account_password.clear();
+        self.identity_draft = None;
+        self.reset_avatar_cache();
         self.save_prefs();
         self.lan.auth_feedback =
-            Some(Ok("已退出云端账号（本地已保存的群组数据不受影响）。".into()));
+            Some(Ok("已退出云端账号（本地已保存的讨论组数据不受影响）。".into()));
         if !server_addr.is_empty() && !token.is_empty() {
             self.lan.spawn(
                 "auth_logout".into(),
@@ -527,6 +547,8 @@ impl PaperApp {
             self.identity.user_id = resp.user_id;
             self.identity.user_name = resp.display_name;
             self.identity.user_color = resp.user_color;
+            self.identity_draft = None;
+            self.reset_avatar_cache();
         }
 
         let mut synced_groups = Vec::new();
@@ -573,14 +595,14 @@ impl PaperApp {
                 format!("已登录云端账号「{}」", resp.username)
             } else if newly_added > 0 {
                 format!(
-                    "已登录「{}」，已自动恢复 {} 个云端群组（共 {} 个）",
+                    "已登录「{}」，已自动恢复 {} 个云端讨论组（共 {} 个）",
                     resp.username,
                     newly_added,
                     resp.groups.len()
                 )
             } else {
                 format!(
-                    "已登录「{}」，已同步 {} 个云端群组",
+                    "已登录「{}」，已同步 {} 个云端讨论组",
                     resp.username,
                     resp.groups.len()
                 )
@@ -673,8 +695,13 @@ impl PaperApp {
     }
 
     pub(super) fn create_group(&mut self, name: &str) {
-        if name.trim().is_empty() || name.chars().count() > 80 {
-            self.set_notice(NoticeKind::Error, "请填写 1 至 80 字的群组名。");
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 80 {
+            self.set_notice(NoticeKind::Error, "请填写 1 至 80 字的讨论组名。");
+            return;
+        }
+        if self.groups.iter().any(|g| g.name.trim().eq_ignore_ascii_case(trimmed)) {
+            self.set_notice(NoticeKind::Error, format!("讨论组「{trimmed}」已存在，请更换名称。"));
             return;
         }
         let pin = format!("{:06}", Uuid::new_v4().as_u128() % 1_000_000);
@@ -737,7 +764,10 @@ impl PaperApp {
     ) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
-            return Err("请填写 1 至 80 字的群组名。".into());
+            return Err("请填写 1 至 80 字的讨论组名。".into());
+        }
+        if self.groups.iter().any(|g| g.name.trim().eq_ignore_ascii_case(name)) {
+            return Err(format!("讨论组「{name}」已存在，请更换名称。"));
         }
         let ep = client::parse_endpoint(server_addr)?;
         let saved_server = ep.host_port.clone();
@@ -1028,6 +1058,7 @@ impl PaperApp {
                 self.identity.user_id = new_uid.clone();
                 self.identity.user_name = "本地用户".to_owned();
                 self.identity_draft = None;
+                self.reset_avatar_cache();
                 self.clear_avatar();
                 let _ = self.db.execute(
                     "INSERT OR REPLACE INTO app_prefs(key,value) VALUES('user_id',?1)",

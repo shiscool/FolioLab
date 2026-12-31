@@ -2,7 +2,6 @@
 
 use app::PaperApp;
 use eframe::egui;
-use std::fs;
 use std::sync::Arc;
 
 mod ai;
@@ -13,6 +12,7 @@ mod collab;
 mod community;
 mod database;
 mod evidence;
+mod fonts;
 mod i18n;
 mod icons;
 #[path = "ui/markdown_editor.rs"]
@@ -28,10 +28,27 @@ mod word_bridge;
 
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
     const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/app.ico");
-    let img = image::load_from_memory(EMBEDDED_ICO).ok()?.to_rgba8();
-    let (width, height) = img.dimensions();
+    // Extract the largest embedded PNG frame from our multi-size ICO (always decodes cleanly for taskbar/titlebar)
+    let png_sig: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let mut best: Option<(u32, image::RgbaImage)> = None;
+    let mut pos = 0;
+    while let Some(rel) = EMBEDDED_ICO[pos..].windows(png_sig.len()).position(|w| w == png_sig) {
+        let start = pos + rel;
+        if let Ok(img) = image::load_from_memory_with_format(&EMBEDDED_ICO[start..], image::ImageFormat::Png) {
+            let rgba = img.to_rgba8();
+            let area = rgba.width() * rgba.height();
+            if best.as_ref().is_none_or(|(b_area, _)| area > *b_area) {
+                best = Some((area, rgba));
+            }
+        }
+        pos = start + png_sig.len();
+    }
+    let rgba = best
+        .map(|(_, img)| img)
+        .or_else(|| image::load_from_memory(EMBEDDED_ICO).ok().map(|i| i.to_rgba8()))?;
+    let (width, height) = rgba.dimensions();
     Some(Arc::new(egui::IconData {
-        rgba: img.into_raw(),
+        rgba: rgba.into_raw(),
         width,
         height,
     }))
@@ -62,43 +79,12 @@ fn main() -> eframe::Result<()> {
         "Local Paper Vault",
         options,
         Box::new(move |creation_context| {
-            let cjk_candidates = [
-                "C:/Windows/Fonts/msyh.ttc",
-                "C:/Windows/Fonts/msyh.TTF",
-                "C:/Windows/Fonts/msyh.ttf",
-                "C:/Windows/Fonts/simhei.ttf",
-            ];
-            let emoji_candidates = [
-                ("paper-vault-emoji", "C:/Windows/Fonts/seguiemj.ttf"),
-                ("paper-vault-symbol", "C:/Windows/Fonts/seguisym.ttf"),
-            ];
-            let mut fonts = egui::FontDefinitions::default();
-            let mut custom_order: Vec<String> = Vec::new();
-            if let Some(bytes) = cjk_candidates.iter().find_map(|p| fs::read(p).ok()) {
-                fonts.font_data.insert(
-                    "paper-vault-cjk".to_owned(),
-                    egui::FontData::from_owned(bytes).into(),
-                );
-                custom_order.push("paper-vault-cjk".to_owned());
-            }
-            for (name, path) in emoji_candidates {
-                if let Ok(bytes) = fs::read(path) {
-                    fonts.font_data.insert(
-                        name.to_owned(),
-                        egui::FontData::from_owned(bytes).into(),
-                    );
-                    custom_order.push(name.to_owned());
-                }
-            }
-            if !custom_order.is_empty() {
-                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    let list = fonts.families.entry(family).or_default();
-                    for (idx, font_name) in custom_order.iter().enumerate() {
-                        list.insert(idx, font_name.clone());
-                    }
-                }
-                creation_context.egui_ctx.set_fonts(fonts);
-            }
+            let defs = fonts::build_font_definitions(
+                app.font_data_dir(),
+                app.ui_font_preset,
+                &app.custom_font_path,
+            );
+            creation_context.egui_ctx.set_fonts(defs);
             Ok(Box::new(app))
         }),
     )

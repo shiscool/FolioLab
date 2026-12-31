@@ -320,6 +320,12 @@ pub(crate) struct PaperApp {
     rename_collection_focus_pending: bool,
     dark_mode: bool,
     accent_preset: AccentPreset,
+    pub(crate) ui_font_preset: crate::fonts::UiFontPreset,
+    pub(crate) custom_font_path: String,
+    pub(crate) ui_font_scale: f32,
+    font_download_rx: Option<mpsc::Receiver<Result<crate::fonts::UiFontPreset, String>>>,
+    font_downloading: Option<crate::fonts::UiFontPreset>,
+    font_needs_reload: bool,
     app_mode: AppMode,
     target_engine: TargetEngine,
     show_details_panel: bool,
@@ -493,6 +499,12 @@ impl PaperApp {
             rename_collection_focus_pending: false,
             dark_mode: false,
             accent_preset: AccentPreset::InkTeal,
+            ui_font_preset: crate::fonts::UiFontPreset::System,
+            custom_font_path: String::new(),
+            ui_font_scale: 1.0,
+            font_download_rx: None,
+            font_downloading: None,
+            font_needs_reload: false,
             applied_theme_mode: None,
             applied_window_title: String::new(),
             minimize_to_tray: false,
@@ -586,6 +598,15 @@ impl PaperApp {
         self.dark_mode = self.get_pref("dark_mode").as_deref() == Some("1");
         if let Some(accent) = self.get_pref("accent_preset") {
             self.accent_preset = AccentPreset::from_str(&accent);
+        }
+        if let Some(font) = self.get_pref("ui_font_preset") {
+            self.ui_font_preset = crate::fonts::UiFontPreset::from_str(&font);
+        }
+        if let Some(fp) = self.get_pref("custom_font_path") {
+            self.custom_font_path = fp;
+        }
+        if let Some(sc) = self.get_pref("ui_font_scale").and_then(|s| s.parse::<f32>().ok()) {
+            self.ui_font_scale = sc.clamp(0.85, 1.30);
         }
         if let Some(lang) = self.get_pref("language") {
             self.language = if lang == "en" {
@@ -765,9 +786,112 @@ impl PaperApp {
         }
     }
 
+    pub(crate) fn font_data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn select_ui_font(&mut self, preset: crate::fonts::UiFontPreset) {
+        if preset == crate::fonts::UiFontPreset::Custom {
+            if crate::fonts::is_font_ready(&self.data_dir, preset, &self.custom_font_path) {
+                self.ui_font_preset = preset;
+                self.font_needs_reload = true;
+                self.save_prefs();
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已切换界面字体为 {}", preset.label(self.language == Language::Chinese)),
+                );
+            } else {
+                self.ui_font_preset = crate::fonts::UiFontPreset::System;
+                self.custom_font_path.clear();
+                self.font_needs_reload = true;
+                self.save_prefs();
+                self.set_notice(
+                    NoticeKind::Error,
+                    "所选字体文件无效或已损坏，已回退为系统默认字体".to_owned(),
+                );
+            }
+            return;
+        }
+        if crate::fonts::is_font_ready(&self.data_dir, preset, &self.custom_font_path) {
+            self.ui_font_preset = preset;
+            self.font_needs_reload = true;
+            self.save_prefs();
+            self.set_notice(
+                NoticeKind::Success,
+                format!("已切换界面字体为 {}", preset.label(self.language == Language::Chinese)),
+            );
+        } else {
+            self.font_downloading = Some(preset);
+            self.font_download_rx = Some(crate::fonts::spawn_font_download(
+                self.data_dir.clone(),
+                preset,
+            ));
+            self.set_notice(
+                NoticeKind::Info,
+                format!("正在下载字体 {} 到本地…", preset.label(self.language == Language::Chinese)),
+            );
+        }
+    }
+
+    pub(crate) fn poll_font_updates(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.font_download_rx {
+            match rx.try_recv() {
+                Ok(Ok(preset)) => {
+                    self.font_download_rx = None;
+                    self.font_downloading = None;
+                    if crate::fonts::is_font_ready(&self.data_dir, preset, &self.custom_font_path) {
+                        self.ui_font_preset = preset;
+                        self.font_needs_reload = true;
+                        self.save_prefs();
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!("字体 {} 下载完成并已应用", preset.label(self.language == Language::Chinese)),
+                        );
+                    } else {
+                        self.ui_font_preset = crate::fonts::UiFontPreset::System;
+                        self.font_needs_reload = true;
+                        self.save_prefs();
+                        self.set_notice(
+                            NoticeKind::Error,
+                            format!("字体 {} 校验失败，已恢复为系统默认字体", preset.label(self.language == Language::Chinese)),
+                        );
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.font_download_rx = None;
+                    self.font_downloading = None;
+                    self.set_notice(NoticeKind::Error, err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.font_download_rx = None;
+                    self.font_downloading = None;
+                }
+            }
+        }
+        if self.font_needs_reload {
+            self.font_needs_reload = false;
+            let defs = crate::fonts::build_font_definitions(
+                &self.data_dir,
+                self.ui_font_preset,
+                &self.custom_font_path,
+            );
+            ctx.set_fonts(defs);
+        }
+        let target_zoom = self.ui_font_scale.clamp(0.85, 1.30);
+        if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(target_zoom);
+        }
+    }
+
     fn save_prefs(&self) {
         self.set_pref("dark_mode", if self.dark_mode { "1" } else { "0" });
         self.set_pref("accent_preset", self.accent_preset.as_str());
+        self.set_pref("ui_font_preset", self.ui_font_preset.as_str());
+        self.set_pref("custom_font_path", &self.custom_font_path);
+        self.set_pref("ui_font_scale", &format!("{:.2}", self.ui_font_scale));
         self.set_pref(
             "language",
             if self.language == Language::Chinese {
@@ -864,11 +988,37 @@ impl PaperApp {
     }
 
     pub(super) fn avatar_file_path(&self) -> PathBuf {
-        self.data_dir.join("avatar.png")
+        let safe_uid: String = self
+            .identity
+            .user_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        if safe_uid.is_empty() {
+            self.data_dir.join("avatar.png")
+        } else {
+            self.data_dir.join("avatars").join(format!("{safe_uid}.png"))
+        }
     }
 
     pub(super) fn avatar_hd_file_path(&self) -> PathBuf {
-        self.data_dir.join("avatar_hd.png")
+        let safe_uid: String = self
+            .identity
+            .user_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        if safe_uid.is_empty() {
+            self.data_dir.join("avatar_hd.png")
+        } else {
+            self.data_dir.join("avatars").join(format!("{safe_uid}_hd.png"))
+        }
+    }
+
+    pub(super) fn reset_avatar_cache(&mut self) {
+        self.avatar_loaded = false;
+        self.avatar_texture = None;
+        self.avatar_hd_texture = None;
     }
 
     pub(super) fn ensure_avatar_texture(&mut self, ctx: &egui::Context) {
@@ -940,7 +1090,11 @@ impl PaperApp {
         let hd_rgba = cropped
             .resize_exact(hd_side, hd_side, image::imageops::FilterType::Lanczos3)
             .to_rgba8();
-        let _ = hd_rgba.save_with_format(self.avatar_hd_file_path(), image::ImageFormat::Png);
+        let hd_path = self.avatar_hd_file_path();
+        if let Some(parent) = hd_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = hd_rgba.save_with_format(&hd_path, image::ImageFormat::Png);
         let hd_ci = egui::ColorImage::from_rgba_unmultiplied(
             [hd_side as usize, hd_side as usize],
             hd_rgba.as_raw(),
