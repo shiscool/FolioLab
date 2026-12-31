@@ -108,7 +108,6 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS developer_binding (
              singleton INTEGER PRIMARY KEY CHECK(singleton=1), user_id TEXT REFERENCES accounts(user_id)
          );
-         INSERT OR IGNORE INTO developer_binding VALUES(1,(SELECT user_id FROM accounts WHERE username='shiscool'));
          CREATE TABLE IF NOT EXISTS verification_requests (
              id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES accounts(user_id),university TEXT NOT NULL,
              note TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL
@@ -223,7 +222,32 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
          );",
     )
     .map_err(|e| format!("初始化账号表失败：{e}"))?;
+    apply_developer_binding_from_env(&db);
     Ok(db)
+}
+
+fn apply_developer_binding_from_env(db: &Connection) {
+    if let Ok(raw_id) = std::env::var("FOLIOLAB_DEVELOPER_ID") {
+        let uid = raw_id.trim();
+        if !uid.is_empty() {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO developer_binding(singleton, user_id)
+                 SELECT 1, user_id FROM accounts WHERE user_id = ?1",
+                [uid],
+            );
+            return;
+        }
+    }
+    if let Ok(raw_user) = std::env::var("FOLIOLAB_DEVELOPER_USERNAME") {
+        let uname = raw_user.trim();
+        if !uname.is_empty() {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO developer_binding(singleton, user_id)
+                 SELECT 1, user_id FROM accounts WHERE username = ?1",
+                [uname],
+            );
+        }
+    }
 }
 
 #[derive(Clone)]

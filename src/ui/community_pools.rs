@@ -342,7 +342,8 @@ impl PaperApp {
                 .color(p.ink),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(
+                let can_create = !self.community.is_guest_readonly();
+                if primary_button_state(
                     ui,
                     p,
                     if is_zh {
@@ -350,6 +351,9 @@ impl PaperApp {
                     } else {
                         "+ New library"
                     },
+                    can_create,
+                    Some("游客仅可浏览，请先申请认证"),
+                    None,
                 )
                 .clicked()
                 {
@@ -618,10 +622,8 @@ impl PaperApp {
                     });
                     let full_rect = ui.min_rect().expand(8.);
                     let wallpaper = if is_uni {
-                        let mut rect = full_rect;
-                        rect.min.x = rect.max.x - rect.height().min(rect.width());
                         pool_card_wallpaper(
-                            ui.ctx(), rect, theme.as_ref(), &mut self.community.media_cache, p,
+                            ui.ctx(), full_rect, theme.as_ref(), &mut self.community.media_cache, p,
                             self.dark_mode, selected,
                         )
                     } else {
@@ -674,7 +676,8 @@ impl PaperApp {
                     ) {
                         self.bookmark_pool(&pool);
                     }
-                    if allowed && action(ui, p, "新建子目录") {
+                    let can_contribute = allowed && self.community.can_contribute_to_pool(&pool);
+                    if can_contribute && action(ui, p, "新建子目录") {
                         self.community.new_pool_folder_open = true;
                     }
                     if self.community.can_edit_pool_background(&pool, &uid)
@@ -687,7 +690,9 @@ impl PaperApp {
                         c.pool_bg_focus_x = 0.5;
                         c.pool_bg_focus_y = 0.5;
                     }
-                    if pool.owner_id == uid {
+                    if !self.community.is_guest_readonly()
+                        && (pool.owner_id == uid || self.community.is_dev_admin)
+                    {
                         if action(ui, p, "编辑文库") {
                             let c = &mut self.community;
                             c.editing_pool_id = Some(pool.id.clone());
@@ -793,18 +798,21 @@ impl PaperApp {
                 if expanded {
                     stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
                 }
-                self.pool_drop_target(ui, p, &row, Some(folder.id.clone()));
-                row.context_menu(|ui| {
-                    apply_context_menu_style(ui, p);
-                    if action(ui,p,"新建子目录") {
-                        self.community.selected_pool_folder_id=Some(folder.id.clone());
-                        self.community.new_pool_folder_open=true;
-                        ui.data_mut(|d| d.insert_temp(key,true));
-                    }
-                    if remove_action(ui, p, "删除子目录") {
-                        self.community.delete_pool_folder(&folder.id, &uid);
-                    }
-                });
+                let can_contribute = self.community.can_contribute_to_pool(pool);
+                if can_contribute {
+                    self.pool_drop_target(ui, p, &row, Some(folder.id.clone()));
+                    row.context_menu(|ui| {
+                        apply_context_menu_style(ui, p);
+                        if action(ui,p,"新建子目录") {
+                            self.community.selected_pool_folder_id=Some(folder.id.clone());
+                            self.community.new_pool_folder_open=true;
+                            ui.data_mut(|d| d.insert_temp(key,true));
+                        }
+                        if remove_action(ui, p, "删除子目录") {
+                            self.community.delete_pool_folder(&folder.id, &uid);
+                        }
+                    });
+                }
             });
         }
         let c = &mut self.community;
@@ -990,16 +998,42 @@ impl PaperApp {
             {
                 self.bookmark_pool(pool);
             }
+            let is_guest = self.community.is_guest_readonly();
+            let can_contribute = self.community.can_contribute_to_pool(pool);
+            let denied_reason = (!can_contribute)
+                .then(|| self.community.pool_contribute_denied_reason(pool));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, p, "上传 PDF").clicked() {
+                if primary_button_state(
+                    ui,
+                    p,
+                    "上传 PDF",
+                    can_contribute,
+                    denied_reason.as_deref(),
+                    None,
+                )
+                .clicked()
+                {
                     self.community.upload_pdfs_to_pool(&pool.id, &uid, &uname);
                 }
-                if compact_button_state(ui, p, "写博客", selected.is_some()).clicked() {
+                if compact_button_state(ui, p, "写博客", !is_guest && selected.is_some())
+                    .on_disabled_hover_text(if is_guest {
+                        "游客仅可浏览，请先申请认证"
+                    } else {
+                        "请先选中一篇文献"
+                    })
+                    .clicked()
+                {
                     if let Some(paper) = selected {
                         self.pool_blog(paper);
                     }
                 }
-                if compact_button(ui, p, "新建子目录").clicked() {
+                let folder_btn = compact_button_state(ui, p, "新建子目录", can_contribute);
+                let folder_btn = if let Some(msg) = denied_reason.as_deref() {
+                    folder_btn.on_disabled_hover_text(msg)
+                } else {
+                    folder_btn
+                };
+                if folder_btn.clicked() {
                     self.community.new_pool_folder_open = true;
                 }
             });
@@ -1112,11 +1146,13 @@ impl PaperApp {
                 );
                 bg.context_menu(|ui| {
                     apply_context_menu_style(ui, p);
-                    if action(ui, p, "上传 PDF") {
-                        self.community.upload_pdfs_to_pool(&pool.id, &uid, &uname);
-                    }
-                    if action(ui, p, "新建子目录") {
-                        self.community.new_pool_folder_open = true;
+                    if self.community.can_contribute_to_pool(pool) {
+                        if action(ui, p, "上传 PDF") {
+                            self.community.upload_pdfs_to_pool(&pool.id, &uid, &uname);
+                        }
+                        if action(ui, p, "新建子目录") {
+                            self.community.new_pool_folder_open = true;
+                        }
                     }
                     if action(ui, p, "刷新") {
                         self.community.reload_local(&uid);
@@ -1521,50 +1557,53 @@ impl PaperApp {
             if action(ui, p, "写博客讨论此文献") {
                 self.pool_blog(paper);
             }
-            if ctx_menu_item(
-                ui,
-                p,
-                &format!("联网补全元数据{suffix}"),
-                None,
-                !self.community.enriching_pool_papers,
-            )
-            .clicked()
-            {
-                self.community
-                    .start_batch_enrich_pool_papers(target_papers.clone());
-                ui.close_menu();
-            }
-            if action(ui, p, "编辑文献信息…") {
-                let c = &mut self.community;
-                c.editing_paper_id = Some(paper.id.clone());
-                c.edit_paper_title = paper.title.clone();
-                c.edit_paper_authors = paper.authors.clone();
-                c.edit_paper_year = paper.year.clone();
-                c.edit_paper_journal = paper.journal.clone();
-                c.edit_paper_doi = paper.doi.clone();
-            }
-            ctx_submenu(
-                ui,
-                p,
-                ("pool_move", &paper.id),
-                &format!("移动到子目录{suffix}"),
-                |ui| {
-                    if action(ui, p, "根目录") {
-                        self.community.move_pool_papers(&ids, None, &uid);
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(280.)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                for f in self.community.pool_folders.clone() {
-                                    if action(ui, p, &f.name) {
-                                        self.community.move_pool_papers(&ids, Some(f.id), &uid);
+            let can_contribute = self.community.can_contribute_to_pool(pool);
+            if can_contribute {
+                if ctx_menu_item(
+                    ui,
+                    p,
+                    &format!("联网补全元数据{suffix}"),
+                    None,
+                    !self.community.enriching_pool_papers,
+                )
+                .clicked()
+                {
+                    self.community
+                        .start_batch_enrich_pool_papers(target_papers.clone());
+                    ui.close_menu();
+                }
+                if action(ui, p, "编辑文献信息…") {
+                    let c = &mut self.community;
+                    c.editing_paper_id = Some(paper.id.clone());
+                    c.edit_paper_title = paper.title.clone();
+                    c.edit_paper_authors = paper.authors.clone();
+                    c.edit_paper_year = paper.year.clone();
+                    c.edit_paper_journal = paper.journal.clone();
+                    c.edit_paper_doi = paper.doi.clone();
+                }
+                ctx_submenu(
+                    ui,
+                    p,
+                    ("pool_move", &paper.id),
+                    &format!("移动到子目录{suffix}"),
+                    |ui| {
+                        if action(ui, p, "根目录") {
+                            self.community.move_pool_papers(&ids, None, &uid);
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(280.)
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    for f in self.community.pool_folders.clone() {
+                                        if action(ui, p, &f.name) {
+                                            self.community.move_pool_papers(&ids, Some(f.id), &uid);
+                                        }
                                     }
-                                }
+                                });
                             });
-                        });
-                },
-            );
+                    },
+                );
+            }
             if action(ui, p, &format!("复制引用 (GB/T 7714){suffix}")) {
                 ctx.copy_text(
                     target_papers
@@ -1583,7 +1622,10 @@ impl PaperApp {
                         .join("\n\n"),
                 );
             }
-            if (pool.owner_id == uid || target_papers.iter().all(|x| x.contributor_id == uid))
+            if can_contribute
+                && (pool.owner_id == uid
+                    || self.community.is_dev_admin
+                    || target_papers.iter().all(|x| x.contributor_id == uid))
                 && remove_action(ui, p, &format!("删除文献{suffix}"))
             {
                 self.community.delete_pool_papers(&ids, &uid);
@@ -1937,7 +1979,7 @@ impl PaperApp {
                                         p,
                                         &mut c.media_cache,
                                         &path_snap,
-                                        1.0,
+                                        3.6,
                                         &mut c.theme_vote_zoom,
                                         &mut c.theme_vote_focus_x,
                                         &mut c.theme_vote_focus_y,
