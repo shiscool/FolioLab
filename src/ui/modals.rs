@@ -1645,7 +1645,7 @@ impl PaperApp {
                 ui.vertical(|ui| {
                     crate::theme::row_centered(ui, 26.0, |ui| {
                         ui.label(
-                            egui::RichText::new(if is_zh { "界面字体" } else { "Interface Font" })
+                            egui::RichText::new(if is_zh { "界面字体与字号" } else { "Font & Size" })
                                 .size(TEXT_BASE)
                                 .strong()
                                 .color(p.ink),
@@ -1687,39 +1687,58 @@ impl PaperApp {
                                     }
                                 }
                             }
+                            if self.ui_font_preset != crate::fonts::UiFontPreset::System
+                                && compact_button(
+                                    ui,
+                                    p,
+                                    if is_zh { "恢复系统默认" } else { "Reset to System" },
+                                )
+                                .clicked()
+                            {
+                                self.custom_font_path.clear();
+                                self.ui_font_preset = crate::fonts::UiFontPreset::System;
+                                self.font_needs_reload = true;
+                                self.save_prefs();
+                                self.set_notice(
+                                    NoticeKind::Success,
+                                    if is_zh {
+                                        "已恢复为系统默认字体"
+                                    } else {
+                                        "Restored system default font"
+                                    },
+                                );
+                            }
                         });
                     });
-                    ui.add_space(8.0);
-                    // Live font & size preview box
-                    egui::Frame::NONE
-                        .fill(p.surface_card)
-                        .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(if is_zh {
-                                        "公开文库 · 学术阅读与协作"
-                                    } else {
-                                        "Public Library · Research & Reading"
-                                    })
-                                    .size(16.0)
-                                    .strong()
-                                    .color(p.ink),
-                                );
-                                ui.add_space(2.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "FolioLab 2026 — 0123456789 · AaBbCc 文献管理与批注",
-                                    )
+                    ui.add_space(6.0);
+                    let font_display = if self.ui_font_preset == crate::fonts::UiFontPreset::Custom
+                        && !self.custom_font_path.trim().is_empty()
+                    {
+                        std::path::Path::new(&self.custom_font_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&self.custom_font_path)
+                            .to_owned()
+                    } else if is_zh {
+                        "系统默认（微软雅黑）".to_owned()
+                    } else {
+                        "System Default".to_owned()
+                    };
+                    crate::theme::row_centered(ui, 24.0, |ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh { "当前字体" } else { "Current Font" })
+                                .size(TEXT_SM)
+                                .color(p.body),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(font_display)
                                     .size(TEXT_SM)
-                                    .color(p.body),
-                                );
-                            });
+                                    .color(p.muted),
+                            );
                         });
-                    ui.add_space(8.0);
+                    });
+                    ui.add_space(6.0);
                     // Global font / UI scale selector
                     crate::theme::row_centered(ui, 26.0, |ui| {
                         ui.label(
@@ -1742,105 +1761,6 @@ impl PaperApp {
                             }
                         });
                     });
-                    ui.add_space(10.0);
-                    let mut picked: Option<crate::fonts::UiFontPreset> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                        for &preset in crate::fonts::UiFontPreset::DOWNLOADABLE {
-                            let active = self.ui_font_preset == preset;
-                            let downloading = self.font_downloading == Some(preset);
-                            let ready = crate::fonts::is_font_ready(
-                                self.font_data_dir(),
-                                preset,
-                                &self.custom_font_path,
-                            );
-                            let card_w = ((w - 48.0) * 0.5 - 4.0).clamp(180.0, 265.0);
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(card_w, 46.0),
-                                egui::Sense::click(),
-                            );
-                            if ui.is_rect_visible(rect) {
-                                let bg = if active {
-                                    p.primary_tint
-                                } else if resp.hovered() {
-                                    p.sidebar
-                                } else {
-                                    p.surface_card
-                                };
-                                let border = if active { p.primary } else { p.hairline };
-                                ui.painter().rect_filled(rect, egui::CornerRadius::same(8), bg);
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    egui::CornerRadius::same(8),
-                                    egui::Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, border),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let candidate_family =
-                                    egui::FontFamily::Name(format!("preview_{}", preset.as_str()).into());
-                                let has_preview_font = ready
-                                    && ui.ctx().fonts(|f| f.families().contains(&candidate_family));
-                                let preview_family = if has_preview_font {
-                                    candidate_family
-                                } else {
-                                    egui::FontFamily::Proportional
-                                };
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 10.0, rect.top() + 15.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    preset.label(is_zh),
-                                    egui::FontId::new(TEXT_SM, preview_family.clone()),
-                                    if active { p.ink } else { p.body },
-                                );
-                                let sample = if ready {
-                                    if is_zh { "公开文库 · 西安电子科技大学" } else { "Public Library · FolioLab" }
-                                } else {
-                                    preset.tagline(is_zh)
-                                };
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 10.0, rect.bottom() - 13.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    sample,
-                                    egui::FontId::new(TEXT_XS, preview_family),
-                                    p.muted,
-                                );
-                                let badge = if downloading {
-                                    if is_zh { "下载中…" } else { "Downloading…" }
-                                } else if active {
-                                    if is_zh { "当前" } else { "Active" }
-                                } else if ready {
-                                    if is_zh { "已就绪" } else { "Ready" }
-                                } else {
-                                    if is_zh { "下载" } else { "Get" }
-                                };
-                                ui.painter().text(
-                                    egui::pos2(rect.right() - 10.0, rect.top() + 15.0),
-                                    egui::Align2::RIGHT_CENTER,
-                                    badge,
-                                    egui::FontId::proportional(TEXT_XS),
-                                    if active || downloading { p.primary } else { p.muted_soft },
-                                );
-                            }
-                            if resp.clicked() && !downloading {
-                                picked = Some(preset);
-                            }
-                        }
-                    });
-                    if self.ui_font_preset == crate::fonts::UiFontPreset::Custom
-                        && !self.custom_font_path.is_empty()
-                    {
-                        ui.add_space(6.0);
-                        ui.weak(format!(
-                            "{}{}",
-                            if is_zh { "当前本地字体：" } else { "Custom font: " },
-                            std::path::Path::new(&self.custom_font_path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&self.custom_font_path)
-                        ));
-                    }
-                    if let Some(preset) = picked {
-                        self.select_ui_font(preset);
-                    }
                 });
             });
 
@@ -2481,6 +2401,47 @@ impl PaperApp {
 
                         row(ui, if is_zh { "撤销批注" } else { "Undo" }, &mut rp.key_undo);
                         row(ui, if is_zh { "反撤销批注" } else { "Redo" }, &mut rp.key_redo);
+                        ui.end_row();
+                    });
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "全局与公开文库快捷键"
+                    } else {
+                        "Global & Community Shortcuts"
+                    })
+                    .size(TEXT_SM)
+                    .strong()
+                    .color(p.ink),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("community_shortcuts_grid")
+                    .num_columns(4)
+                    .min_col_width(82.0)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        row(
+                            ui,
+                            if is_zh { "打开/收起留言" } else { "Toggle Comments" },
+                            &mut rp.key_toggle_comments,
+                        );
+                        row(
+                            ui,
+                            if is_zh { "切换公开/本地文库" } else { "Switch Library" },
+                            &mut rp.key_toggle_community,
+                        );
+                        ui.end_row();
+
+                        row(
+                            ui,
+                            if is_zh { "快速写博客" } else { "Quick Blog" },
+                            &mut rp.key_quick_blog,
+                        );
+                        row(
+                            ui,
+                            if is_zh { "快速搜索" } else { "Quick Search" },
+                            &mut rp.key_quick_search,
+                        );
                         ui.end_row();
                     });
             });

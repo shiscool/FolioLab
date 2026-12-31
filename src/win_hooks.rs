@@ -172,6 +172,12 @@ pub(crate) fn sync_window_and_flush_emojis(ctx: &egui::Context) {
     flush_emojis_for_ctx(ctx);
 }
 
+/// Bring the main local library window to the foreground (restoring if minimized/hidden).
+pub(crate) fn focus_main_window() {
+    #[cfg(windows)]
+    win_impl::focus_main_window();
+}
+
 fn flush_emojis_for_ctx(ctx: &egui::Context) {
 
     let focused = ctx.input(|i| i.focused);
@@ -396,6 +402,18 @@ mod win_impl {
 
     pub(super) fn remove_tray_icon() {
         let _ = sync_tray_icon(false);
+    }
+
+    pub(super) fn focus_main_window() {
+        let raw = MAIN_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = raw as HWND;
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
 
     pub(super) fn hide_main_window_to_tray() -> bool {

@@ -1229,7 +1229,7 @@ async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
                     None => return Err(rusqlite::Error::QueryReturnedNoRows),
                 }
             }
-            "clear" if !admin=>{
+            "clear" => {
                 tx.execute("UPDATE user_verification SET edu_email='',edu_verified=0,edu_university='',endorsed=0,endorsed_university='',endorsed_by='',endorsed_lab='' WHERE user_id=?1",[uid])?;
             }
             "status"=>{},

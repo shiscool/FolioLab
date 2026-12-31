@@ -42,6 +42,11 @@ pub(crate) struct ReaderPrefs {
     pub key_undo: String,
     pub key_redo: String,
 
+    pub key_toggle_comments: String,
+    pub key_toggle_community: String,
+    pub key_quick_blog: String,
+    pub key_quick_search: String,
+
     pub menu_copy: bool,
     pub menu_translate: bool,
     pub menu_ask_ai: bool,
@@ -72,6 +77,11 @@ impl Default for ReaderPrefs {
             key_explain: "Ctrl+E".to_owned(),
             key_undo: "Ctrl+Z".to_owned(),
             key_redo: "Ctrl+Y".to_owned(),
+
+            key_toggle_comments: "Alt+C".to_owned(),
+            key_toggle_community: "Alt+P".to_owned(),
+            key_quick_blog: "Alt+N".to_owned(),
+            key_quick_search: "Ctrl+K".to_owned(),
 
             menu_copy: true,
             menu_translate: true,

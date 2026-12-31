@@ -380,6 +380,18 @@ impl PaperApp {
         self.poll_source(ctx);
         self.draw_detached(ctx, &p, is_zh);
         self.draw_community_window(ctx, &p, is_zh);
+        if !ctx.wants_keyboard_input()
+            && crate::reader::prefs::shortcut_pressed(ctx, &self.reader_prefs.key_toggle_community)
+        {
+            if self.community.open {
+                self.community.open = false;
+            } else {
+                let uid = self.identity.user_id.clone();
+                self.community.tab = self.community.pref_default_tab;
+                self.community.pool_filter = self.community.pref_default_pool_filter;
+                self.community.mark_opened(&uid);
+            }
+        }
         if self.reader.is_some() && !self.reader_hidden {
             if self.ai.job.is_some() {
                 egui::TopBottomPanel::bottom("reading_ai_status").show(ctx, |ui| {

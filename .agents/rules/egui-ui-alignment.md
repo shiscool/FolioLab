@@ -41,6 +41,7 @@ description: FolioLab egui UI pixel alignment, multi-window visual consistency, 
   - **问题根因**：在 `row_centered` / `ui.horizontal` 中直接放 `TextEdit::multiline().desired_width(avail - N)` 再接 `right_to_left` 图标组时，`TextEdit` 自身边距与 `item_spacing` 会让输入框右边缘侵入并遮挡左侧第一个图标（表情/插图图标）。
   - **参考解法（如有更优方案可替代）**：先按右侧图标数量精确预留宽度（`right_w = icon_count * 32.0 + 12.0`），再用 `ui.allocate_ui(egui::vec2((total_w - right_w).max(80.0), row_h), |ui| { ... })` 硬隔离 `TextEdit` 宽度，杜绝任何窗口尺寸下的重叠。
 - **全局留言/评论发送按钮统一规范**：所有留言与评论输入栏的发送按钮统一使用 **纸飞机图标按钮（`Icon::Send`）**，禁止使用占宽的「发送 / 发送留言」文字按钮。
+- **图标按钮优先级高于文字按钮**：凡顶栏、工具栏、底栏与操作栏中的高频操作（返回本地文库、发送、插图、新建、加入、置顶、折叠等），**优先使用语义清晰的矢量图标按钮（配合悬停 Tooltip 提示功能与快捷键）而非占宽文字按钮**，保持界面清爽紧凑。
 - **按钮与输入框像素级对齐**：凡单行表单、搜索栏、工具栏中同时出现标签、输入框、下拉框与按钮，必须全部放入 `crate::theme::row_centered(ui, 28.0, |ui| { ... })`，下拉框统一用 `aligned_dropdown`（且弹出层宽度与触发按钮一致），多行文本框必须设置舒适内边距（如 `margin(Margin::symmetric(10, 6))`）防止光标紧贴左框。
 - 全局所有文本输入与渲染支持 Windows 微软输入法（`Win + .`）Unicode 表情符号与颜文字（加载 `seguiemj.ttf` / `seguisym.ttf` 字体回退）。
 

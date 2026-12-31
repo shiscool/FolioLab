@@ -1695,7 +1695,7 @@ impl CommunityState {
             comments_viewport_visible: false,
             open_comment_pool_ids: Vec::new(),
             active_comment_pool_id: None,
-            pools_comments_always_on_top: false,
+            pools_comments_always_on_top: true,
             comments_applied_always_on_top: false,
             pools_comments_detached: false,
             pool_bg_steam_feather: false,
@@ -3501,7 +3501,17 @@ impl CommunityState {
         if let Some(pid) = self.selected_pool_id.clone() {
             self.load_pool_folders(&pid);
             self.load_pool_papers(&pid);
-            self.load_pool_comments(&pid, user_id);
+        }
+        // D30: Keep comment list & draft strictly bound to the active comments tab when comments window is open
+        let comment_pid = if !self.pools_comments_collapsed {
+            self.active_comment_pool_id
+                .clone()
+                .or_else(|| self.selected_pool_id.clone())
+        } else {
+            self.selected_pool_id.clone()
+        };
+        if let Some(cpid) = comment_pid {
+            self.load_pool_comments(&cpid, user_id);
         }
         if let Some(post_id) = self.selected_post_id.clone() {
             self.load_post_comments(&post_id, user_id);
@@ -4669,7 +4679,15 @@ impl CommunityState {
                     return Err("目录内仍有未迁出的文献，已回滚以防数据悬空".into());
                 }
                 affected_papers += changed;
-                affected_blogs += tx
+                let expected_blogs: usize = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM blog_posts WHERE folder_id = ?1",
+                        [fid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| format!("统计关联博客数失败，已回滚：{e}"))?
+                    .max(0) as usize;
+                let changed_blogs = tx
                     .execute(
                         "UPDATE blog_posts
                          SET folder_id = NULL, folder_name = '', version = COALESCE(version, 1) + 1
@@ -4677,8 +4695,38 @@ impl CommunityState {
                         [fid],
                     )
                     .map_err(|e| format!("迁移关联博客失败，已回滚：{e}"))?;
-                tx.execute("DELETE FROM pool_folders WHERE id = ?1", [fid])
+                if changed_blogs != expected_blogs {
+                    return Err(format!(
+                        "关联博客解绑数与预期不符（预期 {expected_blogs}，实际 {changed_blogs}），已回滚以防数据悬空"
+                    ));
+                }
+                let remaining_blogs: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM blog_posts WHERE folder_id = ?1",
+                        [fid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if remaining_blogs != 0 {
+                    return Err("目录内仍有未解绑的关联博客，已回滚以防数据悬空".into());
+                }
+                affected_blogs += changed_blogs;
+                let deleted_folders = tx
+                    .execute("DELETE FROM pool_folders WHERE id = ?1", [fid])
                     .map_err(|e| format!("删除子目录失败，已回滚：{e}"))?;
+                if deleted_folders != 1 {
+                    return Err("子目录删除未生效，已回滚以防目录结构异常".into());
+                }
+                let remaining_folder: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM pool_folders WHERE id = ?1",
+                        [fid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if remaining_folder != 0 {
+                    return Err("子目录删除后仍有残留记录，已回滚".into());
+                }
             }
             tx.commit()
                 .map_err(|e| format!("删除子目录提交失败：{e}"))?;

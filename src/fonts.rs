@@ -340,52 +340,6 @@ pub(crate) fn build_font_definitions(
         fonts
             .families
             .insert(egui::FontFamily::Name("bold".into()), bold_family);
-
-        // Register individual preview font families for all already-cached presets so every font card
-        // renders its own live typeface sample side-by-side!
-        let fallback_list: Vec<String> = fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        for &cand in UiFontPreset::DOWNLOADABLE {
-            if cand == UiFontPreset::System {
-                let mut sys_fam = Vec::new();
-                if fonts.font_data.contains_key("paper-vault-cjk") {
-                    sys_fam.push("paper-vault-cjk".to_owned());
-                }
-                for f in &fallback_list {
-                    if f != "paper-vault-ui-font" && !sys_fam.contains(f) {
-                        sys_fam.push(f.clone());
-                    }
-                }
-                fonts.families.insert(
-                    egui::FontFamily::Name(format!("preview_{}", cand.as_str()).into()),
-                    sys_fam,
-                );
-            } else if let Some(path) = cached_font_path(data_dir, cand, "") {
-                if let Ok(bytes) = fs::read(&path) {
-                    if validate_font_bytes(&bytes) {
-                        let key = format!("preview_font_{}", cand.as_str());
-                        fonts
-                            .font_data
-                            .insert(key.clone(), egui::FontData::from_owned(bytes).into());
-                        let mut fam = vec![key];
-                        for f in &fallback_list {
-                            if f != "paper-vault-ui-font" && !fam.contains(f) {
-                                fam.push(f.clone());
-                            }
-                        }
-                        fonts.families.insert(
-                            egui::FontFamily::Name(format!("preview_{}", cand.as_str()).into()),
-                            fam,
-                        );
-                    } else {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
-        }
     }
 
     fonts
