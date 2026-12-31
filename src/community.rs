@@ -499,21 +499,21 @@ fn copy_attachment(source: &Path, directory: &Path) -> Option<String> {
 pub(crate) fn attachment_input(
     ui: &mut egui::Ui,
     editor: egui::TextEdit<'_>,
-    salt: impl std::hash::Hash,
+    id_key: impl std::hash::Hash,
     directory: &Path,
     attachments: &mut Vec<String>,
 ) -> egui::Response {
-    attachment_input_with_ctrl_enter(ui, editor, salt, directory, attachments).0
+    attachment_input_with_ctrl_enter(ui, editor, id_key, directory, attachments).0
 }
 
 pub(crate) fn attachment_input_with_ctrl_enter(
     ui: &mut egui::Ui,
     editor: egui::TextEdit<'_>,
-    salt: impl std::hash::Hash,
+    id_key: impl std::hash::Hash,
     directory: &Path,
     attachments: &mut Vec<String>,
 ) -> (egui::Response, bool) {
-    let id = ui.make_persistent_id(salt);
+    let id = ui.make_persistent_id(id_key);
     let ctrl_enter = crate::theme::consume_ctrl_enter(ui, id);
     let ctx = ui.ctx().clone();
     let paste = crate::win_hooks::image_paste_requested(&ctx)
@@ -536,14 +536,14 @@ pub(crate) fn attachment_previews(
     ui: &mut egui::Ui,
     cache: &mut MediaCache,
     attachments: &mut Vec<String>,
-    salt: impl std::hash::Hash,
+    id_key: impl std::hash::Hash,
 ) {
     if attachments.is_empty() {
         return;
     }
     let ctx = ui.ctx().clone();
     let mut remove = None;
-    egui::ScrollArea::horizontal().id_salt(salt).show(ui, |ui| {
+    egui::ScrollArea::horizontal().id_salt(id_key).show(ui, |ui| {
         ui.horizontal(|ui| {
             for (index, path) in attachments.iter().enumerate() {
                 if cache.paint_media(&ctx, ui, path, 128., 66.).is_none() {
