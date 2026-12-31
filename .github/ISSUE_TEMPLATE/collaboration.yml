@@ -1,0 +1,38 @@
+name: "群组协作 / Collaboration"
+description: "登录、同步、共读或自建服务 / Login, sync, shared reading or hosting"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        中文或英文均可。公开内容请去除密钥、账号、私人论文和服务器地址。[私密报告漏洞](https://github.com/shiscool/FolioLab/security/advisories/new)。
+        Use Chinese or English. Remove keys, account details, private papers and server addresses. [Report vulnerabilities privately](https://github.com/shiscool/FolioLab/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: "FolioLab 版本和操作系统 / FolioLab version and OS"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "操作步骤 / Steps to reproduce"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "实际现象 / What happened"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期望结果 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: "局域网或云端、服务端版本、角色 / LAN or cloud, server version and role"
+    validations:
+      required: false

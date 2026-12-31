@@ -1,0 +1,38 @@
+name: "PDF 阅读 / PDF reader"
+description: "渲染、查找、书签或批注 / Rendering, search, bookmarks or annotations"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        中文或英文均可。公开内容请去除密钥、账号、私人论文和服务器地址。[私密报告漏洞](https://github.com/shiscool/FolioLab/security/advisories/new)。
+        Use Chinese or English. Remove keys, account details, private papers and server addresses. [Report vulnerabilities privately](https://github.com/shiscool/FolioLab/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: "FolioLab 版本和操作系统 / FolioLab version and OS"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "操作步骤 / Steps to reproduce"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "实际现象 / What happened"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期望结果 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: "页码、能否选中文字、公开样例 / Page, selectable text and public sample"
+    validations:
+      required: false

@@ -1,0 +1,38 @@
+name: "AI 助手 / AI assistant"
+description: "模型连接、总结和引用 / Connection, summaries and citations"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        中文或英文均可。公开内容请去除密钥、账号、私人论文和服务器地址。[私密报告漏洞](https://github.com/shiscool/FolioLab/security/advisories/new)。
+        Use Chinese or English. Remove keys, account details, private papers and server addresses. [Report vulnerabilities privately](https://github.com/shiscool/FolioLab/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: "FolioLab 版本和操作系统 / FolioLab version and OS"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "操作步骤 / Steps to reproduce"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "实际现象 / What happened"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期望结果 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: "模型名和错误码，不要填密钥 / Model and error code, never enter keys"
+    validations:
+      required: false

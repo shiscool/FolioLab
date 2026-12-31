@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 私密报告安全漏洞 / Report a vulnerability privately
+    url: https://github.com/shiscool/FolioLab/security/advisories/new
+    about: 请勿公开漏洞细节。Keep vulnerability details private.
+  - name: 贡献指南 / Contributing
+    url: https://github.com/shiscool/FolioLab/blob/main/CONTRIBUTING.md
+    about: 开发环境和检查步骤 / Development setup and local checks
