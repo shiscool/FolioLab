@@ -1,0 +1,26 @@
+name: "功能建议 / Feature request"
+description: "讲讲你的研究流程需要什么 / Suggest a workflow improvement"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        中文或英文均可。公开内容请去除密钥、账号、私人论文和服务器地址。[私密报告漏洞](https://github.com/shiscool/FolioLab/security/advisories/new)。
+        Use Chinese or English. Remove keys, account details, private papers and server addresses. [Report vulnerabilities privately](https://github.com/shiscool/FolioLab/security/advisories/new).
+  - type: textarea
+    id: problem
+    attributes:
+      label: "使用场景与困难 / Scenario and problem"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "建议的操作和预期结果 / Proposed workflow and outcome"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: "现有替代办法 / Current workaround"
+    validations:
+      required: false

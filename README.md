@@ -1,69 +1,51 @@
 # FolioLab
 
-> 科研文献阅读、管理与 AI 协作工作台。  
-> An academic paper reader, library manager, and AI research workbench.
+**简体中文** · [English](README.en.md)
 
-[![Release](https://img.shields.io/github/v/release/shiscool/FolioLab?color=orange)](https://github.com/shiscool/FolioLab/releases)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](#快速开始--quick-start)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+在同一个窗口里整理文献、精读 PDF、做批注，并从 AI 回答跳回原文核对。文库保存在本机，AI 和群组协作按需启用。
 
----
+[![Release](https://img.shields.io/github/v/release/shiscool/FolioLab?color=00796b)](https://github.com/shiscool/FolioLab/releases/latest) [![CI](https://github.com/shiscool/FolioLab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shiscool/FolioLab/actions/workflows/ci.yml) [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-## 核心功能 / Features
+**[下载 Windows x64 版 · FolioLab.exe](https://github.com/shiscool/FolioLab/releases/latest/download/FolioLab.exe)** · [版本说明与校验文件](https://github.com/shiscool/FolioLab/releases/latest) · [反馈问题](https://github.com/shiscool/FolioLab/issues/new/choose)
 
-### 文献管理与阅读
-- **多源一键 / 批量补全元数据**：基于 DOI、arXiv ID 或论文标题自动检索 Semantic Scholar、DBLP、OpenAlex、Crossref 与 arXiv，支持单篇或按全部文献 / 选中项 / 指定合集批量补全标题、作者、期刊/会议、年份、卷期页码、DOI 与摘要（默认跳过已完整文献，状态栏实时显示进度）。
-- **树状嵌套合集**：支持多级「大合集 / 小合集」分类管理，支持拖拽自由重组层级结构。
-- **可定制文献列表**：支持自由拖拽表格列宽与左右侧栏宽度、自定义显示/隐藏列，以及列表内一键切换阅读状态（待读 / 阅读中 / 已读）。
-- **内置 PDF 精读与批注**：支持多标签连续滚动阅读、大纲跳转与流畅缩放，提供划词、高亮、下划线、删除线、框选与便利贴批注，并支持自定义快捷键、右键菜单与撤销/重做。
-- **全文查找与个人书签**　在 PDF 阅读器按 `Ctrl+F` 搜索全文，按 `Ctrl+B` 收藏当前页。重启时恢复阅读位置、分屏和独立窗口。
-- **文献编辑保护**　切换文献保留未提交草稿。联网补全保护手填信息，回收站在永久删除前再次核对所选文献。
+## 读第一篇论文
 
-### 自定义 AI 助手
-- **零绑定自由接入**：兼容任意 OpenAI 格式 API，填入自己的 Base URL、API Key 与模型即可使用；Windows 下支持本地加密保存密钥。
-- **全论文上下文对话**　文库与阅读器均支持基于 PDF 相关段落和元数据提问。在阅读器可用 `Ctrl+Q` 引用选中文字，再结合批注追问。
-- **独立 AI Markdown 论文总结**：支持将「AI 总结全文」保存为独立 `.md` 文档，提供确认保存与撤销机制，并可在文献列表右侧一键打开 Markdown 预览与编辑窗口。
-- **自定义提示词**：支持自定义「AI 总结全文」与「AI 对话」的系统提示词并自动保存。
-- **AI 智能整理合集**：支持「智能二级树状 / 仅归入已有合集 / 指定树状合集」三种模式自动归类；整理后进入对应合集可逐篇点击 `✓` 接受或 `×` 退回（也支持一键全部接受），避免误改已有分类。
-- **长文原文溯源**　按页分段读取并筛选原文。单击已核对的引用页码跳转至 PDF，临时高亮对应文字。预览总结后也可追加到笔记。
-- **本地 AI 历史**　分文献保存和检索问答，支持关闭保存与清除历史。详见[阅读工作区与 AI 原文核对](docs/reader-and-ai.md)。
+1. 把 `FolioLab.exe` 放进你有写入权限的文件夹，双击运行。无需安装，请避开需要管理员权限的目录，方便后续更新。
+2. 导入 PDF，双击文献打开。试试[示例论文](tests/fixtures/evidence-study.pdf)，按 `Ctrl+F` 搜索 `120 MHz`，用 `Enter` 或 `F3` 跳到下一处。
+3. 按 `Ctrl+B` 收藏当前页。下次打开可恢复阅读位置、缩放、分屏和独立窗口。
+4. 可选用兼容 OpenAI 接口的模型。在设置里填入服务地址、密钥和模型名。选中文字按 `Ctrl+Q` 提问，点击回答中的页码核对原文。
 
-### 界面与个性化
-- **无边框双主题界面**：一体化图标顶栏，内置「暖纸浅色」与高对比度「暖炭深色」双主题，支持中英双语切换。
-- **动态背景与自定义壁纸**：内置「极光粒子」「静谧星尘」动态背景并支持导入本地图片壁纸，可分区域勾选生效范围（左侧导航栏 / 中间文献列表 / 右侧工作区）并调节背景强度。
+## 功能一览
 
----
+| 场景 | 可以做什么 |
+| --- | --- |
+| 整理文献 | 拖放整理多级合集，自定义列表列宽、显示字段和阅读状态。按 DOI、arXiv ID 或标题，从 Semantic Scholar、DBLP、OpenAlex、Crossref 和 arXiv 单篇或批量补全元数据。 |
+| 精读 PDF | 多标签连续阅读、大纲跳转、全文查找、个人书签、高亮、下划线、删除线、框选和便利贴。支持自定义快捷键与撤销重做。 |
+| 保护编辑内容 | 切换文献保留草稿，补全时保护手填信息，永久删除前核对回收站选择。 |
+| 使用 AI | 自定义提示词，按文献检索或清除本地历史。长文按页选取相关段落，总结可预览、另存 Markdown 或追加到笔记。AI 推荐的合集归类可逐项接受或退回。 |
+| 个性化 | 中英界面、浅色与深色主题、主题色、动态背景和自定义壁纸。可设置关闭时最小化到托盘。 |
 
-## 实验性功能 / Experimental
+> 使用远程模型时，问题、相关段落和上下文会发送给你选择的服务。处理未发表材料前请确认共享权限。可以在 AI 设置中关闭后续历史保存。 [阅读工作区与 AI 原文核对](docs/reader-and-ai.md)
 
-> [!NOTE]
-> 以下功能已完成基础实现，但**尚未经过充分的真实环境端到端测试**，欢迎体验并通过 Issue 反馈问题。
+## 实验性功能
 
-- **双语对照翻译**：支持 Google 翻译与自定义 AI 翻译、划词右侧即时译文，以及保留原论文分栏与段落排版的「左右 / 上下」双语分屏对照（支持双侧同步滚动与批注）。
-- **云端 / 局域网群组共享与共读聊天室**：支持自建免域名、免备案的公网 `IP:Port` 多房间云端服务端（见 [deploy/SERVER-DEPLOY.md](./deploy/SERVER-DEPLOY.md)）与云端账号登录（跨设备自动恢复已建/已加群组、各群组独立用户名与解散群组），也保留局域网直连托管模式。
-- **EndNote 互导与书目交换**：支持导入/导出 EndNote（`.enw` / `.xml`）、RIS、BibTeX 与 CSV，以及复制 EndNote 临时引用标记。
-- **Word / WordCraft 参考文献插入**：支持 GB/T 7714 等引文格式预览与上标/非上标切换，可向 Microsoft Word 光标处或 WordCraft `.docx` 文档插入引文并自动维护文末参考文献表。
+- **翻译**　Google 或自选 AI 翻译、划词翻译、左右或上下双语对照、同步滚动和批注。
+- **社区与共读**　公开文库、个人主页、讨论、局域网共享和自建云端群组。参见[服务端部署](deploy/SERVER-DEPLOY.md)。
+- **引文与写作**　交换 EndNote、RIS、BibTeX 和 CSV 数据，复制 EndNote 临时引用。预览 GB/T 7714 等格式，在 Word 或 WordCraft 中插入引文并维护参考文献表。
 
----
+这些功能仍需更多真实场景验证，欢迎提交可复现的反馈。
 
-## 快速开始 / Quick Start
+## 从源码构建
 
-### 直接下载运行（Windows x64 推荐）
-前往 **[Releases](https://github.com/shiscool/FolioLab/releases)** 下载 `FolioLab.exe`——免安装、免解压，双击即可使用。
-不要存放在C盘或其他管理员目录下，避免更新失败
+在 Windows x64 安装 Git、Rust stable（MSVC）和 Visual Studio C++ 生成工具。用 PowerShell 运行以下命令。一键检查会准备 Clippy 与 PDFium，并运行桌面端和服务端检查。
 
-### 从源码编译
-需要 Rust 工具链（推荐 1.80+）。如需内置 PDF 渲染支持，可将 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 中的 `pdfium.dll` 放置于 `runtime/windows-x64/pdfium.dll` 后再执行编译：
-
-```bash
+```powershell
 git clone https://github.com/shiscool/FolioLab.git
 cd FolioLab
-cargo test
-cargo build --release
+.\check.ps1
+cargo +stable build --release --locked
 ```
 
----
+生成文件位于 `target/release/FolioLab.exe`.
 
-## 开源协议 / License
-
-本项目基于 [MIT License](./LICENSE) 开源。
+[贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全报告](SECURITY.md) · [无障碍反馈](ACCESSIBILITY.md) · [MIT](LICENSE)
