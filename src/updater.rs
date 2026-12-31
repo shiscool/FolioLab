@@ -42,12 +42,16 @@ pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 pub(crate) fn fetch_latest_release() -> Result<ReleaseInfo, String> {
-    match fetch_latest_release_via_api() {
-        Ok(info) => Ok(info),
+    let mut info = match fetch_latest_release_via_api() {
+        Ok(info) => info,
         Err(api_err) => fetch_latest_release_via_atom().map_err(|atom_err| {
             format!("检查更新失败（GitHub 接口限流或网络异常）：{api_err}；备用源：{atom_err}")
-        }),
+        })?,
+    };
+    if info.asset.is_none() {
+        info.asset = fetch_update_asset_from_checksums(&info.tag_name);
     }
+    Ok(info)
 }
 
 fn fetch_latest_release_via_api() -> Result<ReleaseInfo, String> {
@@ -213,26 +217,103 @@ fn parse_release_from_atom(xml: &str) -> Option<ReleaseInfo> {
     })
 }
 
+const UPDATE_ASSET_NAME: &str = "FolioLab.exe";
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub(crate) struct UpdateAsset {
     url: String,
     sha256: String,
 }
 
-fn update_asset(val: &Value, tag: &str) -> Option<UpdateAsset> {
-    if !tag
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
-    {
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+}
+
+fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn parse_sha256sums_for_asset(text: &str, filename: &str) -> Option<String> {
+    let mut matched: Option<String> = None;
+    for raw_line in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(split_idx) = line.find(|c: char| c.is_ascii_whitespace()) else {
+            continue;
+        };
+        let hash_part = &line[..split_idx];
+        let rest = line[split_idx..].trim_start();
+        let file_part = rest.strip_prefix('*').unwrap_or(rest).trim();
+        if file_part != filename {
+            continue;
+        }
+        if !is_valid_sha256_hex(hash_part) {
+            return None;
+        }
+        let normalized = hash_part.to_ascii_lowercase();
+        match &matched {
+            Some(prev) if prev != &normalized => return None,
+            None => matched = Some(normalized),
+            _ => {}
+        }
+    }
+    matched
+}
+
+/// Fallback SHA-256 lookup from the release's `SHA256SUMS.txt` asset hosted on `github.com`.
+/// Used when `api.github.com` is rate-limited (HTTP 403) and the Atom feed fallback is taken.
+fn fetch_update_asset_from_checksums(tag: &str) -> Option<UpdateAsset> {
+    if !is_valid_release_tag(tag) {
         return None;
     }
-    let url = format!("{RELEASES_PAGE_URL}/download/{tag}/FolioLab.exe");
+    let checksums_url = format!("{RELEASES_PAGE_URL}/download/{tag}/{CHECKSUMS_ASSET_NAME}");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(10))
+        .timeout(Duration::from_secs(14))
+        .build();
+    let resp = agent
+        .get(&checksums_url)
+        .set("User-Agent", "FolioLab-Updater")
+        .call()
+        .ok()?;
+    if !resp.get_url().starts_with("https://") {
+        return None;
+    }
+    let mut body = String::new();
+    resp.into_reader()
+        .take(MAX_CHECKSUMS_BYTES + 1)
+        .read_to_string(&mut body)
+        .ok()?;
+    if body.len() as u64 > MAX_CHECKSUMS_BYTES {
+        return None;
+    }
+    let sha256 = parse_sha256sums_for_asset(&body, UPDATE_ASSET_NAME)?;
+    Some(UpdateAsset {
+        url: format!("{RELEASES_PAGE_URL}/download/{tag}/{UPDATE_ASSET_NAME}"),
+        sha256,
+    })
+}
+
+fn update_asset(val: &Value, tag: &str) -> Option<UpdateAsset> {
+    if !is_valid_release_tag(tag) {
+        return None;
+    }
+    let url = format!("{RELEASES_PAGE_URL}/download/{tag}/{UPDATE_ASSET_NAME}");
     let asset = val["assets"]
         .as_array()?
         .iter()
-        .find(|a| a["name"] == "FolioLab.exe" && a["browser_download_url"] == url)?;
+        .find(|a| a["name"] == UPDATE_ASSET_NAME && a["browser_download_url"] == url)?;
     let hash = asset["digest"].as_str()?.strip_prefix("sha256:")?;
-    if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !is_valid_sha256_hex(hash) {
         return None;
     }
     Some(UpdateAsset {
@@ -534,6 +615,44 @@ mod tests {
         assert_eq!(info.version, "0.6.2");
         assert_eq!(info.title, "FolioLab v0.6.2 (Windows x64)");
         assert!(info.notes.contains("Bug fixes"));
+    }
+
+    #[test]
+    fn parses_sha256sums_for_update_asset_strictly() {
+        let exe_hash = "E6FD16F53DE1B047CD76E2FEABA2D5491CFEFBF027F9DA6EEA13FD42B1AD751F";
+        let zip_hash = "ba80c72bbee873bb2ffba06a3d951170edddb7bf2110b9143f289147d81c4985";
+        let body = format!(
+            "\u{feff}# release checksums\r\n{exe_hash}  FolioLab.exe\r\n{zip_hash}  FolioLab-server-0.6.15-source.zip\r\n"
+        );
+        assert_eq!(
+            super::parse_sha256sums_for_asset(&body, "FolioLab.exe").as_deref(),
+            Some("e6fd16f53de1b047cd76e2feaba2d5491cfefbf027f9da6eea13fd42b1ad751f")
+        );
+        // Binary mode `*` prefix is accepted.
+        let binary_mode = format!("{exe_hash} *FolioLab.exe\n");
+        assert_eq!(
+            super::parse_sha256sums_for_asset(&binary_mode, "FolioLab.exe").as_deref(),
+            Some("e6fd16f53de1b047cd76e2feaba2d5491cfefbf027f9da6eea13fd42b1ad751f")
+        );
+        // Missing asset, invalid hash, path prefix, or conflicting duplicates are rejected.
+        assert!(super::parse_sha256sums_for_asset(&body, "Missing.exe").is_none());
+        assert!(super::parse_sha256sums_for_asset("not-a-hash  FolioLab.exe", "FolioLab.exe").is_none());
+        assert!(super::parse_sha256sums_for_asset(
+            &format!("{exe_hash}  ./FolioLab.exe"),
+            "FolioLab.exe"
+        )
+        .is_none());
+        let conflicting = format!("{exe_hash}  FolioLab.exe\n{zip_hash}  FolioLab.exe\n");
+        assert!(super::parse_sha256sums_for_asset(&conflicting, "FolioLab.exe").is_none());
+    }
+
+    #[test]
+    fn rejects_unsafe_release_tags() {
+        assert!(super::is_valid_release_tag("v0.6.16"));
+        assert!(!super::is_valid_release_tag(""));
+        assert!(!super::is_valid_release_tag("../v0.6.16"));
+        assert!(!super::is_valid_release_tag("v0.6.16/foo"));
+        assert!(!super::is_valid_release_tag("v0.6.16?x=1"));
     }
 
     #[test]
