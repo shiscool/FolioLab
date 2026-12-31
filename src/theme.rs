@@ -736,6 +736,21 @@ struct InlineStyleFlags {
     italic: u8,
     code: u8,
     small: u8,
+    has_bold: bool,
+}
+
+impl InlineStyleFlags {
+    fn for_ctx(ctx: &egui::Context) -> Self {
+        let has_bold = ctx.fonts(|f| {
+            f.families()
+                .iter()
+                .any(|fam| matches!(fam, egui::FontFamily::Name(n) if n.as_ref() == "bold"))
+        });
+        Self {
+            has_bold,
+            ..Default::default()
+        }
+    }
 }
 
 fn push_inline_text(
@@ -757,6 +772,8 @@ fn push_inline_text(
     };
     let font_id = if style.code > 0 {
         egui::FontId::monospace(size)
+    } else if style.bold > 0 && style.has_bold {
+        egui::FontId::new(size, egui::FontFamily::Name("bold".into()))
     } else {
         egui::FontId::proportional(size)
     };
@@ -1015,8 +1032,15 @@ fn render_image_refs(
 }
 
 fn blockquote_content(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix('>')?;
-    Some(rest.strip_prefix(' ').unwrap_or(rest))
+    let mut rest = line.strip_prefix('>')?;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(inner) = trimmed.strip_prefix('>') {
+            rest = inner;
+        } else {
+            return Some(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
 }
 
 fn center_block_kind(line: &str) -> Option<&'static str> {
@@ -1110,32 +1134,32 @@ fn render_quote_block(
     let frame = egui::Frame::NONE
         .fill(p.surface_card)
         .corner_radius(egui::CornerRadius::same(RADIUS_SM))
-        .inner_margin(egui::Margin::symmetric(14, 8));
+        .inner_margin(egui::Margin::symmetric(12, 5));
     let resp = frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let mut last_blank = true;
-        for content in lines {
-            let text = content.trim();
-            if text.is_empty() {
-                if !last_blank {
-                    ui.add_space(6.0);
-                    last_blank = true;
+        ui.vertical(|ui| {
+            let mut last_blank = true;
+            for content in lines {
+                let text = content.trim();
+                if text.is_empty() {
+                    if !last_blank {
+                        ui.add_space(4.0);
+                        last_blank = true;
+                    }
+                    continue;
                 }
-                continue;
+                last_blank = false;
+                let base_size = html_heading_size(text).unwrap_or(12.5);
+                let mut job = egui::text::LayoutJob::default();
+                append_inline_html(
+                    &mut job,
+                    text,
+                    base_size,
+                    p,
+                    InlineStyleFlags::for_ctx(ui.ctx()),
+                );
+                ui.add(egui::Label::new(job).wrap());
             }
-            last_blank = false;
-            let base_size = html_heading_size(text).unwrap_or(12.5);
-            let mut job = egui::text::LayoutJob::default();
-            append_inline_html(
-                &mut job,
-                text,
-                base_size,
-                p,
-                InlineStyleFlags::default(),
-            );
-            ui.add(egui::Label::new(job).wrap());
-            ui.add_space(2.0);
-        }
+        });
     });
     let rect = resp.response.rect;
     ui.painter().vline(
@@ -1143,7 +1167,36 @@ fn render_quote_block(
         rect.y_range(),
         egui::Stroke::new(3.0_f32, p.primary),
     );
-    ui.add_space(4.0);
+    ui.add_space(3.0);
+}
+
+/// Strip internal `_xxxxxxxx` (8-hex-char) dedup suffix before file extension for clean UI display.
+pub(crate) fn clean_attachment_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("📎 ") {
+        ("📎 ", r)
+    } else if let Some(r) = trimmed.strip_prefix("📎") {
+        ("📎 ", r.trim_start())
+    } else {
+        ("", trimmed)
+    };
+    let (stem, ext) = match rest.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 10 => (s, Some(e)),
+        _ => (rest, None),
+    };
+    let clean_stem = if let Some((base, hash)) = stem.rsplit_once('_') {
+        if !base.is_empty() && hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            base.trim_end()
+        } else {
+            stem
+        }
+    } else {
+        stem
+    };
+    match ext {
+        Some(e) => format!("{prefix}{clean_stem}.{e}"),
+        None => format!("{prefix}{clean_stem}"),
+    }
 }
 
 /// Rich Markdown renderer with inline static image & animated GIF rendering (local files & cached remote URLs),
@@ -1274,7 +1327,7 @@ pub(crate) fn render_markdown_rich(
             let text_raw = strip_images_from_line(line);
             if !strip_html_tags(&text_raw).trim().is_empty() {
                 let mut job = egui::text::LayoutJob::default();
-                append_inline_html(&mut job, text_raw.trim(), 12.5, p, InlineStyleFlags::default());
+                append_inline_html(&mut job, text_raw.trim(), 12.5, p, InlineStyleFlags::for_ctx(ctx));
                 ui.add(egui::Label::new(job).wrap());
             }
             render_image_refs(ctx, ui, p, &mut media_cache, &images, false);
@@ -1346,7 +1399,7 @@ pub(crate) fn render_markdown_rich(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(egui::RichText::new("•").size(13.0).color(p.primary));
                 let mut job = egui::text::LayoutJob::default();
-                append_inline_html(&mut job, item.trim(), 12.5, p, InlineStyleFlags::default());
+                append_inline_html(&mut job, item.trim(), 12.5, p, InlineStyleFlags::for_ctx(ctx));
                 ui.add(egui::Label::new(job).wrap());
             });
             ui.add_space(2.0);
@@ -1362,13 +1415,61 @@ pub(crate) fn render_markdown_rich(
                         .color(p.primary),
                 );
                 let mut job = egui::text::LayoutJob::default();
-                append_inline_html(&mut job, rest.trim(), 12.5, p, InlineStyleFlags::default());
+                append_inline_html(&mut job, rest.trim(), 12.5, p, InlineStyleFlags::for_ctx(ctx));
                 ui.add(egui::Label::new(job).wrap());
             });
             ui.add_space(2.0);
+        } else if let Some((link_label, link_url)) = line
+            .strip_prefix('[')
+            .and_then(|r| r.split_once("]("))
+            .and_then(|(lbl, rest)| rest.strip_suffix(')').map(|u| (lbl.trim(), u.trim())))
+            .filter(|(lbl, u)| !lbl.is_empty() && !u.is_empty())
+        {
+            if link_url.starts_with("http://") || link_url.starts_with("https://") {
+                ui.hyperlink_to(
+                    egui::RichText::new(link_label).size(12.5).color(p.primary),
+                    link_url,
+                );
+            } else {
+                let clean_path = link_url
+                    .strip_prefix("file:///")
+                    .or_else(|| link_url.strip_prefix("file://"))
+                    .unwrap_or(link_url);
+                let display_label = clean_attachment_display_name(link_label);
+                let resp = compact_button(ui, p, &display_label).on_hover_text("单击打开 · 右键下载或复制");
+                if resp.clicked() {
+                    let _ = open::that(clean_path);
+                }
+                resp.context_menu(|ui| {
+                    apply_context_menu_style(ui, p);
+                    if ctx_menu_item(ui, p, "打开文件", None, true).clicked() {
+                        let _ = open::that(clean_path);
+                        ui.close_menu();
+                    }
+                    let raw_fname = std::path::Path::new(clean_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(link_label);
+                    let fname = clean_attachment_display_name(raw_fname);
+                    if ctx_menu_item(ui, p, "下载（另存为）", None, true).clicked() {
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .set_file_name(&fname)
+                            .save_file()
+                        {
+                            let _ = std::fs::copy(clean_path, &dest);
+                        }
+                        ui.close_menu();
+                    }
+                    if ctx_menu_item(ui, p, "复制文件名", None, true).clicked() {
+                        ui.ctx().copy_text(fname);
+                        ui.close_menu();
+                    }
+                });
+            }
+            ui.add_space(2.0);
         } else {
             let mut job = egui::text::LayoutJob::default();
-            append_inline_html(&mut job, line, 12.5, p, InlineStyleFlags::default());
+            append_inline_html(&mut job, line, 12.5, p, InlineStyleFlags::for_ctx(ctx));
             ui.add(egui::Label::new(job).wrap());
         }
         i += 1;
@@ -1388,13 +1489,13 @@ pub(crate) fn primary_button_state(
     disabled_reason: Option<&str>,
     min_width: Option<f32>,
 ) -> egui::Response {
-    let height = 28.0;
+    let height = 26.0;
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(12.5),
         if enabled { p.on_primary } else { p.disabled_fg },
     );
-    let width = min_width.unwrap_or_else(|| (galley.size().x + 24.0).max(58.0));
+    let width = min_width.unwrap_or_else(|| (galley.size().x + 20.0).max(52.0));
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(width, height),
         if enabled {
@@ -1471,9 +1572,9 @@ pub(crate) fn secondary_button_state(
     let btn = egui::Button::new(
         egui::RichText::new(label)
             .color(if enabled { p.ink } else { p.disabled_fg })
-            .size(TEXT_BASE),
+            .size(TEXT_SM),
     )
-    .min_size(egui::vec2(0.0, 28.0))
+    .min_size(egui::vec2(0.0, 26.0))
     .fill(if enabled {
         p.surface_input
     } else {
@@ -1509,7 +1610,7 @@ pub(crate) fn compact_button_state(
             .color(if enabled { p.body } else { p.disabled_fg })
             .size(TEXT_SM),
     )
-    .min_size(egui::vec2(0.0, 24.0))
+    .min_size(egui::vec2(0.0, 26.0))
     .fill(if enabled {
         p.surface_input
     } else {
@@ -2617,7 +2718,7 @@ pub(crate) fn ctx_menu_item(
     shortcut: Option<&str>,
     enabled: bool,
 ) -> egui::Response {
-    let desired = egui::vec2(ui.available_width().clamp(176.0, 206.0), 27.0);
+    let desired = egui::vec2(ui.available_width().clamp(88.0, 206.0), 27.0);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -2665,7 +2766,7 @@ pub(crate) fn ctx_menu_danger(
     label: &str,
     shortcut: Option<&str>,
 ) -> egui::Response {
-    let desired = egui::vec2(ui.available_width().clamp(176.0, 206.0), 27.0);
+    let desired = egui::vec2(ui.available_width().clamp(88.0, 206.0), 27.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
@@ -2788,7 +2889,9 @@ pub(crate) fn aligned_dropdown(
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
             apply_context_menu_style(ui, p);
-            ui.set_min_width(width.max(124.0));
+            let w = width.max(88.0);
+            ui.set_width(w);
+            ui.set_max_width(w);
             ui.vertical(|ui| {
                 add_items(ui);
             });
@@ -2807,7 +2910,7 @@ pub(crate) fn ctx_submenu(
 ) {
     let sub_id = ui.make_persistent_id(("ctx_sub", id_salt));
     let active_key = egui::Id::new(("ctx_sub_active_group", ui.layer_id()));
-    let desired = egui::vec2(ui.available_width().clamp(176.0, 206.0), 27.0);
+    let desired = egui::vec2(ui.available_width().clamp(88.0, 206.0), 27.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let prev_open = ui
         .ctx()
@@ -2869,8 +2972,9 @@ pub(crate) fn ctx_submenu(
             .fixed_pos(egui::pos2(pos_x, pos_y))
             .constrain(true)
             .show(ui.ctx(), |sub_ui| {
+                let opaque_bg = egui::Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
                 egui::Frame::popup(sub_ui.style())
-                    .fill(p.canvas)
+                    .fill(opaque_bg)
                     .stroke(egui::Stroke::new(1.0_f32, p.hairline))
                     .corner_radius(egui::CornerRadius::same(RADIUS_MD))
                     .inner_margin(egui::Margin::same(6))
@@ -3045,11 +3149,19 @@ pub(crate) fn paint_role_badge(ui: &mut egui::Ui, p: &ThemePalette, role: &str) 
 
 /// Editorial secondary dialog frame (Hallmark-inspired clean surface, generous padding, crisp hairline).
 pub(crate) fn styled_dialog_frame(p: &ThemePalette) -> egui::Frame {
+    let [r, g, b, _] = p.canvas.to_srgba_unmultiplied();
+    let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, 248);
     egui::Frame::NONE
-        .fill(p.canvas)
+        .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, p.hairline))
         .corner_radius(egui::CornerRadius::same(RADIUS_LG))
         .inner_margin(egui::Margin::symmetric(20, 18))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(72),
+        })
 }
 
 pub(crate) fn modal_window(
@@ -3076,6 +3188,44 @@ pub(crate) fn form_enter(ui: &egui::Ui, field: &egui::Response) -> bool {
     (field.has_focus() || field.lost_focus())
         && !crate::win_hooks::is_ime_composing()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+}
+
+/// Consume `Ctrl+Enter` (or `Cmd+Enter`) BEFORE rendering a multiline `TextEdit`
+/// so plain `Enter` inserts a newline while `Ctrl+Enter` submits without adding a stray newline.
+pub(crate) fn consume_ctrl_enter(ui: &egui::Ui, field_id: egui::Id) -> bool {
+    let focused = ui.ctx().memory(|m| m.has_focus(field_id));
+    if !focused || crate::win_hooks::is_ime_composing() {
+        return false;
+    }
+    ui.input_mut(|i| {
+        let pressed = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl || modifiers.command
+            )
+        });
+        if pressed {
+            i.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl || modifiers.command
+                )
+            });
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter);
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
+        }
+        pressed
+    })
 }
 
 /// Clean status / verification pill badge (no neon glow, disciplined editorial contrast).

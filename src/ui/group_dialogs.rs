@@ -43,21 +43,21 @@ impl PaperApp {
             }
             Dialog::Create { .. } => {
                 if zh {
-                    "创建群组"
+                    "创建讨论组"
                 } else {
-                    "Create group"
+                    "Create discussion"
                 }
             }
             Dialog::Join { .. } => {
                 if zh {
-                    "加入群组"
+                    "加入讨论组"
                 } else {
-                    "Join group"
+                    "Join discussion"
                 }
             }
             Dialog::Info(_) => {
                 if zh {
-                    "群组连接信息"
+                    "讨论组连接信息"
                 } else {
                     "Connection"
                 }
@@ -80,9 +80,7 @@ impl PaperApp {
             .default_width(440.)
             .show(ctx, |ui| {
                 ui.set_width(440.);
-                ui.add_space(4.);
-                ui.separator();
-                ui.add_space(10.);
+                ui.add_space(6.);
                 match &mut dialog{
                     Dialog::Admins { group, selected, known } => {
                         let admins = self.lan.admins.get(group).cloned().unwrap_or_default();
@@ -107,11 +105,26 @@ impl PaperApp {
                         if self.lan.online.contains(group) {
                             online.insert(self.identity.user_id.clone());
                         }
+                        let mut sorted_users: Vec<(&String, &String)> = users.iter().collect();
+                        sorted_users.sort_by(|(id_a, name_a), (id_b, name_b)| {
+                            let rank = |id: &String| -> u8 {
+                                if id == &self.identity.user_id {
+                                    0 // 组长永远排最前
+                                } else if admins.contains_key(id) {
+                                    1 // 管理员其次
+                                } else if online.contains(id) {
+                                    2 // 在线成员
+                                } else {
+                                    3 // 离线成员
+                                }
+                            };
+                            rank(id_a).cmp(&rank(id_b)).then_with(|| name_a.cmp(name_b))
+                        });
                         egui::ScrollArea::vertical().max_height(150.).show(ui, |ui| {
-                            for (id, name) in users.iter() {
-                                let role = if id == &self.identity.user_id { "群主" }
+                            for (id, name) in sorted_users {
+                                let role = if id == &self.identity.user_id { "组长" }
                                     else if admins.contains_key(id) { "管理员" } else { "成员" };
-                                let label = format!("{name}  ·  {role}  ·  {}", id.chars().take(8).collect::<String>());
+                                let label = format!("{name}  ·  {role}");
                                 centered_row(ui, |ui| {
                                     if online.contains(id) {
                                         ui.colored_label(p.success, "在线");
@@ -134,13 +147,8 @@ impl PaperApp {
                             ui.separator();
                             ui.strong(users.get(user).map(String::as_str).unwrap_or("该成员已离线"));
                             centered_row(ui, |ui| {
-                                crate::theme::field_label(ui, p, "专属头衔（本机）", true);
-                                ui.add(egui::TextEdit::singleline(title).char_limit(10).desired_width(112.));
-                                for preset in ["老师", "导师", "助教", "组长"] {
-                                    if ui.button(preset).clicked() {
-                                        *title = preset.into();
-                                    }
-                                }
+                                crate::theme::field_label(ui, p, "专属头衔（选填）", false);
+                                ui.add(egui::TextEdit::singleline(title).char_limit(10).desired_width(160.));
                             });
                             centered_row(ui, |ui| {
                                 ui.label("颜色");
@@ -172,7 +180,7 @@ impl PaperApp {
                                 ui.checkbox(&mut rights.trash,"移入回收站和恢复他人文献");
                                 ui.checkbox(&mut rights.purge,"彻底删除回收站中的他人文献");
                                 ui.checkbox(&mut rights.moderate,"删除他人的共享批注");
-                                ui.weak("仅群主能分配权限和解散群组。");
+                                ui.weak("仅组长能分配权限和解散讨论组。");
                                 let assigned=admins.contains_key(user);
                                 centered_row(ui, |ui|{
                                     let save=primary_button_state(ui,p,if assigned{"保存权限"}else{"设为管理员"},*rights!=Default::default() && users.contains_key(user),Some("请至少选择一项权限"),None).clicked();
@@ -308,7 +316,7 @@ impl PaperApp {
                             }
                         });
                         ui.add_space(8.);
-                        crate::theme::field_label(ui, p, "群组名称", true);
+                        crate::theme::field_label(ui, p, "讨论组名称", true);
                         let name_input = ui.add(
                             egui::TextEdit::singleline(name)
                                 .char_limit(80)
@@ -356,7 +364,7 @@ impl PaperApp {
                             if primary_button_state(
                                 ui,
                                 p,
-                                if busy { "正在创建…" } else { "在云端创建群组" },
+                                if busy { "正在创建…" } else { "在云端创建讨论组" },
                                 !busy && !name.trim().is_empty() && !server_addr.trim().is_empty(),
                                 None,
                                 None,
@@ -421,7 +429,7 @@ impl PaperApp {
                         if primary_button_state(
                             ui,
                             p,
-                            if busy { "正在加入…" } else { "加入群组" },
+                            if busy { "正在加入…" } else { "加入讨论组" },
                             !busy && !addr.trim().is_empty() && pin.len() == 6,
                             None,
                             None,
@@ -477,14 +485,8 @@ impl PaperApp {
                             let is_cloud = g.role == "cloud_host" || g.host_addr.contains("/g/");
                             let share_addr =
                                 crate::collab::client::display_server_addr(&g.host_addr);
-                            ui.label(egui::RichText::new(&g.name).color(p.ink).size(19.));
-                            ui.label(match g.role.as_str() {
-                                "cloud_host" => "云端群主（全天候在线）",
-                                "host" => "本机局域网群主",
-                                _ if is_cloud => "云端群组成员",
-                                _ => "局域网群组成员",
-                            });
-                            ui.separator();
+                            ui.label(egui::RichText::new(&g.name).color(p.ink).strong().size(18.));
+                            ui.add_space(8.);
                             centered_row(ui, |ui| {
                                 ui.label(if is_cloud { "服务器" } else { "IP:Port" });
                                 ui.monospace(&share_addr);
@@ -543,7 +545,7 @@ impl PaperApp {
                             ui.add_space(6.);
                             let cur_nick = self.identity_for_group(&g.id).user_name;
                             centered_row(ui, |ui| {
-                                ui.label(format!("本群用户名：{cur_nick}"));
+                                ui.label(format!("本讨论组昵称：{cur_nick}"));
                                 if compact_button(ui, p, "修改…").clicked() {
                                     let existing = self
                                         .group_nicknames
@@ -557,13 +559,11 @@ impl PaperApp {
                                     done = true;
                                 }
                             });
-                            ui.add_space(6.);
-                            ui.separator();
-                            ui.add_space(4.);
+                            ui.add_space(10.);
                             let dissolve_label = if is_owner {
-                                "解散群组…"
+                                "解散讨论组…"
                             } else {
-                                "退出群组…"
+                                "退出讨论组…"
                             };
                             if danger_button(ui, p, dissolve_label).clicked() {
                                 self.lan.dialog = Some(Dialog::Dissolve(g.id.clone()));

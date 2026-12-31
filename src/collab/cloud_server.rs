@@ -108,7 +108,6 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS developer_binding (
              singleton INTEGER PRIMARY KEY CHECK(singleton=1), user_id TEXT REFERENCES accounts(user_id)
          );
-         INSERT OR IGNORE INTO developer_binding VALUES(1,(SELECT user_id FROM accounts WHERE username='shiscool'));
          CREATE TABLE IF NOT EXISTS verification_requests (
              id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES accounts(user_id),university TEXT NOT NULL,
              note TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL
@@ -149,7 +148,9 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
              lab_name TEXT NOT NULL,
              max_uses INTEGER NOT NULL,
              used_count INTEGER NOT NULL DEFAULT 0,
-             created_at TEXT NOT NULL
+             created_at TEXT NOT NULL,
+             expires_at TEXT NOT NULL DEFAULT '',
+             revoked INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS public_pools (
              id TEXT PRIMARY KEY,
@@ -223,7 +224,32 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
          );",
     )
     .map_err(|e| format!("初始化账号表失败：{e}"))?;
+    apply_developer_binding_from_env(&db);
     Ok(db)
+}
+
+fn apply_developer_binding_from_env(db: &Connection) {
+    if let Ok(raw_id) = std::env::var("FOLIOLAB_DEVELOPER_ID") {
+        let uid = raw_id.trim();
+        if !uid.is_empty() {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO developer_binding(singleton, user_id)
+                 SELECT 1, user_id FROM accounts WHERE user_id = ?1",
+                [uid],
+            );
+            return;
+        }
+    }
+    if let Ok(raw_user) = std::env::var("FOLIOLAB_DEVELOPER_USERNAME") {
+        let uname = raw_user.trim();
+        if !uname.is_empty() {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO developer_binding(singleton, user_id)
+                 SELECT 1, user_id FROM accounts WHERE username = ?1",
+                [uname],
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -235,6 +261,8 @@ impl CloudState {
     pub fn open(data_dir: PathBuf, server_key: Option<String>) -> Result<Self, String> {
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
         let accounts_db = init_accounts_db(&data_dir.join("accounts.sqlite3"))?;
+        let _ = accounts_db.execute("ALTER TABLE endorse_codes ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''", []);
+        let _ = accounts_db.execute("ALTER TABLE endorse_codes ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0", []);
         let mut hubs = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(&data_dir) {
             for entry in entries.flatten() {
@@ -301,6 +329,7 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route("/api/auth/logout", post(handle_auth_logout))
         .route("/api/auth/delete-account", post(handle_auth_delete_account))
         .route("/api/community/verification", post(handle_verification))
+        .route("/api/community/university-stats", post(handle_university_stats))
         .route("/api/community/profile", get(handle_community_profile))
         .route("/api/auth/edu/send-code", post(handle_edu_send_code))
         .route("/api/auth/edu/verify", post(handle_edu_verify))
@@ -723,6 +752,17 @@ async fn handle_auth_profile(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "登录会话已失效，请重新登录。").into_response();
     };
+    let name_taken: bool = inner
+        .accounts_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(display_name) = LOWER(?1) AND user_id <> ?2)",
+            params![display_name, acc.user_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if name_taken {
+        return (StatusCode::CONFLICT, "该用户名称已被占用，请更换一个。").into_response();
+    }
     if let Err(err) = inner.accounts_db.execute(
         "UPDATE accounts SET display_name = ?1, user_color = ?2 WHERE user_id = ?3",
         params![display_name, req.user_color, acc.user_id],
@@ -885,6 +925,17 @@ async fn handle_create_group(
     };
     record_rate_attempt(&mut inner.create_attempts, addr.ip());
 
+    let dup_group: bool = inner
+        .accounts_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE LOWER(group_name) = LOWER(?1))",
+            [&group_name],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if dup_group {
+        return (StatusCode::CONFLICT, "该讨论组名称已存在，请更换名称。").into_response();
+    }
     let existing_pins: Vec<String> = inner.hubs.values().map(HubState::group_pin).collect();
     let mut pin = String::new();
     for _ in 0..64 {
@@ -1144,7 +1195,39 @@ async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
                 tx.execute("UPDATE verification_requests SET status=?1 WHERE id=?2",params![action,field("id")])?;
             }
             "revoke" => {
-                if tx.execute("UPDATE endorse_codes SET used_count=max_uses WHERE creator_user_id=?1 AND code=?2 AND used_count<max_uses",params![uid,field("code")])?!=1 {return Err(rusqlite::Error::QueryReturnedNoRows);}
+                let code = field("code");
+                let existing: Option<(u32, u32, i64)> = tx
+                    .query_row(
+                        "SELECT used_count, max_uses, COALESCE(revoked, 0) FROM endorse_codes WHERE creator_user_id=?1 AND code=?2",
+                        params![uid, code],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                match existing {
+                    Some((_, _, rev)) if rev != 0 => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            "该邀请码已提前收回".into(),
+                        ));
+                    }
+                    Some((used, max_u, _)) if used >= max_u || used > 0 => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            "该邀请码已被使用，无法收回（已消耗个人邀请名额）".into(),
+                        ));
+                    }
+                    Some(_) => {
+                        if tx.execute(
+                            "UPDATE endorse_codes SET revoked = 1 WHERE creator_user_id=?1 AND code=?2 AND revoked = 0 AND used_count = 0",
+                            params![uid, code],
+                        )? != 1 {
+                            return Err(rusqlite::Error::QueryReturnedNoRows);
+                        }
+                    }
+                    None => return Err(rusqlite::Error::QueryReturnedNoRows),
+                }
             }
             "clear" if !admin=>{
                 tx.execute("UPDATE user_verification SET edu_email='',edu_verified=0,edu_university='',endorsed=0,endorsed_university='',endorsed_by='',endorsed_lab='' WHERE user_id=?1",[uid])?;
@@ -1155,8 +1238,8 @@ async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
         let requests=tx.prepare("SELECT v.id,v.user_id,a.display_name,v.university,v.note,v.status,v.created_at FROM verification_requests v JOIN accounts a ON a.user_id=v.user_id WHERE (?1 AND v.status='pending') OR v.user_id=?2 ORDER BY v.created_at DESC")?
             .query_map(params![admin,uid],|r|Ok(json!({"id":r.get::<_,String>(0)?,"user_id":r.get::<_,String>(1)?,"user_name":r.get::<_,String>(2)?,"university":r.get::<_,String>(3)?,"note":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"created_at":r.get::<_,String>(6)?})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let codes=tx.prepare("SELECT code,university,lab_name,creator_name,max_uses,used_count,created_at FROM endorse_codes WHERE creator_user_id=?1 ORDER BY created_at DESC")?
-            .query_map([uid],|r|Ok(EndorseCodeRecord{code:r.get(0)?,university:r.get(1)?,lab_name:r.get(2)?,creator_name:r.get(3)?,max_uses:r.get(4)?,used_count:r.get(5)?,created_at:r.get(6)?}))?
+        let codes=tx.prepare("SELECT code,university,lab_name,creator_name,max_uses,used_count,created_at,COALESCE(expires_at,''),COALESCE(revoked,0) FROM endorse_codes WHERE creator_user_id=?1 ORDER BY created_at DESC")?
+            .query_map([uid],|r|Ok(EndorseCodeRecord{code:r.get(0)?,university:r.get(1)?,lab_name:r.get(2)?,creator_name:r.get(3)?,max_uses:r.get(4)?,used_count:r.get(5)?,created_at:r.get(6)?,expires_at:r.get(7)?,revoked:r.get::<_,i64>(8)?!=0}))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.commit()?;
         Ok(json!({"admin":admin,"profile":load_verification_profile(db,uid),"requests":requests,"codes":codes}))
@@ -1164,9 +1247,47 @@ async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
     match result{
         Ok(v)=>Json(v).into_response(),
         Err(rusqlite::Error::InvalidQuery)=>(StatusCode::FORBIDDEN,"无权操作或申请信息不完整").into_response(),
+        Err(rusqlite::Error::FromSqlConversionFailure(_,_,err))=>(StatusCode::CONFLICT,err.to_string()).into_response(),
         Err(rusqlite::Error::QueryReturnedNoRows)=>(StatusCode::CONFLICT,"已提交或状态已变化，请刷新").into_response(),
         Err(_)=>(StatusCode::INTERNAL_SERVER_ERROR,"认证数据保存失败").into_response()
     }
+}
+
+async fn handle_university_stats(
+    State(cloud): State<CloudState>,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let uni = req["university"].as_str().unwrap_or("").trim();
+    if uni.is_empty() {
+        return Json(serde_json::json!({ "university": "", "online": 0, "total": 0 })).into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let db = &inner.accounts_db;
+    let total: i64 = db
+        .query_row(
+            "SELECT COUNT(DISTINCT user_id) FROM user_verification
+             WHERE (edu_verified != 0 AND edu_university = ?1)
+                OR (endorsed != 0 AND endorsed_university = ?1)",
+            [uni],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let online: i64 = db
+        .query_row(
+            "SELECT COUNT(DISTINCT uv.user_id) FROM user_verification uv
+             INNER JOIN sessions s ON s.user_id = uv.user_id
+             WHERE (uv.edu_verified != 0 AND uv.edu_university = ?1)
+                OR (uv.endorsed != 0 AND uv.endorsed_university = ?1)",
+            [uni],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Json(serde_json::json!({
+        "university": uni,
+        "online": online.max(0),
+        "total": total.max(0),
+    }))
+    .into_response()
 }
 
 async fn handle_community_profile(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
@@ -1297,6 +1418,16 @@ async fn handle_edu_verify(
     Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
 }
 
+fn is_endorse_code_expired(expires_at: &str, created_at: &str) -> bool {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(expires_at.trim()) {
+        return chrono::Utc::now() >= dt.with_timezone(&chrono::Utc);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(created_at.trim()) {
+        return chrono::Utc::now() >= dt.with_timezone(&chrono::Utc) + chrono::Duration::hours(12);
+    }
+    false
+}
+
 async fn handle_endorse_create(
     State(cloud): State<CloudState>,
     headers: HeaderMap,
@@ -1309,24 +1440,67 @@ async fn handle_endorse_create(
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
     let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
-    let admin=developer(&inner.accounts_db,&acc.user_id);
-    let max_uses=if admin {max_uses} else {1};
-    let university=if admin {
-        if req.university.trim().is_empty() {"不限高校（受邀者自选）".to_string()} else {req.university.trim().to_string()}
-    } else if prof.edu_verified && !prof.edu_university.is_empty(){prof.edu_university}
-    else if prof.endorsed && !prof.endorsed_university.is_empty(){prof.endorsed_university}
-    else {return (StatusCode::FORBIDDEN,"请先完成认证").into_response();};
+    let is_dev_bound = developer(&inner.accounts_db, &acc.user_id);
+    let use_dev_mode = is_dev_bound && req.developer_mode;
+    let max_uses = if use_dev_mode { max_uses } else { 1 };
+    let university = if use_dev_mode {
+        if req.university.trim().is_empty() {
+            "不限高校（受邀者自选）".to_string()
+        } else {
+            req.university.trim().to_string()
+        }
+    } else if prof.edu_verified && !prof.edu_university.is_empty() {
+        prof.edu_university
+    } else if prof.endorsed && !prof.endorsed_university.is_empty() {
+        prof.endorsed_university
+    } else {
+        return (
+            StatusCode::FORBIDDEN,
+            "请先完成本校高校认证后再生成校友邀请码",
+        )
+            .into_response();
+    };
+    if !use_dev_mode {
+        let existing: Vec<(u32, i64, String, String)> = inner
+            .accounts_db
+            .prepare("SELECT used_count, COALESCE(revoked,0), COALESCE(expires_at,''), created_at FROM endorse_codes WHERE creator_user_id=?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([&acc.user_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        if existing.iter().any(|(used, _, _, _)| *used > 0) {
+            return (
+                StatusCode::CONFLICT,
+                "您已使用过校友邀请码名额（每人永久限 1 次成功邀请）",
+            )
+                .into_response();
+        }
+        if existing
+            .iter()
+            .any(|(_, rev, exp, created)| *rev == 0 && !is_endorse_code_expired(exp, created))
+        {
+            return (
+                StatusCode::CONFLICT,
+                "您当前已有 1 个有效校友邀请码，需等待 12 小时过期或提前收回后才能重新生成",
+            )
+                .into_response();
+        }
+    }
     let raw = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
     let code = format!("FL-{}-{}", &raw[..4], &raw[4..8]);
     let ts = now();
-    match inner.accounts_db.execute(
-        "INSERT INTO endorse_codes(code, creator_user_id, creator_name, university, lab_name, max_uses, used_count, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7 WHERE ?8 OR NOT EXISTS(SELECT 1 FROM endorse_codes WHERE creator_user_id=?2)",
-        params![code, acc.user_id, acc.display_name, university, lab_name, max_uses, ts,admin],
+    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(12)).to_rfc3339();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO endorse_codes(code, creator_user_id, creator_name, university, lab_name, max_uses, used_count, created_at, expires_at, revoked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, 0)",
+        params![code, acc.user_id, acc.display_name, university, lab_name, max_uses, ts, expires_at],
     ) {
-        Ok(1)=>{},
-        Ok(_)=>return (StatusCode::CONFLICT,"每人只能生成一个邀请码").into_response(),
-        Err(err)=>return (StatusCode::INTERNAL_SERVER_ERROR,err.to_string()).into_response(),
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
     Json(EndorseCodeRecord {
         code,
@@ -1336,6 +1510,8 @@ async fn handle_endorse_create(
         max_uses,
         used_count: 0,
         created_at: ts,
+        expires_at,
+        revoked: false,
     })
     .into_response()
 }
@@ -1353,26 +1529,35 @@ async fn handle_endorse_redeem(
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
-    let row: Option<(String, String, String, u32, u32)> = inner
+    let row: Option<(String, String, String, String, u32, u32, String, String, i64)> = inner
         .accounts_db
         .query_row(
-            "SELECT university, lab_name, creator_name, max_uses, used_count FROM endorse_codes WHERE code = ?1",
+            "SELECT creator_user_id, university, lab_name, creator_name, max_uses, used_count, created_at, COALESCE(expires_at,''), COALESCE(revoked,0) FROM endorse_codes WHERE code = ?1",
             [&code],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()
         .unwrap_or(None);
-    let Some((university, lab_name, creator_name, max_uses, used_count)) = row else {
-        return (StatusCode::NOT_FOUND, "邀请码不存在或已失效。").into_response();
+    let Some((creator_user_id, university, lab_name, creator_name, max_uses, used_count, created_at, expires_at, revoked)) = row else {
+        return (StatusCode::NOT_FOUND, "邀请码不存在，请检查拼写。").into_response();
     };
+    if revoked != 0 {
+        return (StatusCode::BAD_REQUEST, "该邀请码已被签发者提前收回。").into_response();
+    }
     if used_count >= max_uses {
-        return (StatusCode::BAD_REQUEST, "该邀请码使用次数已用尽。").into_response();
+        return (StatusCode::BAD_REQUEST, "该邀请码已被使用（次数已用尽）。").into_response();
+    }
+    if is_endorse_code_expired(&expires_at, &created_at) {
+        return (StatusCode::BAD_REQUEST, "该邀请码已过期（超过 12 小时未兑换，已自动收回）。").into_response();
+    }
+    if creator_user_id == acc.user_id {
+        return (StatusCode::CONFLICT, "不能兑换自己生成的邀请码。").into_response();
     }
     let university=if university=="不限高校（受邀者自选）" {req.university.trim().to_owned()} else {university};
     if university.is_empty() || university.len()>256 {return (StatusCode::BAD_REQUEST,"请填写高校").into_response();}
     let Ok(tx)=inner.accounts_db.unchecked_transaction() else {return StatusCode::INTERNAL_SERVER_ERROR.into_response();};
-    if !matches!(tx.execute("UPDATE endorse_codes SET used_count=used_count+1 WHERE code=?1 AND used_count<max_uses AND creator_user_id<>?2",params![code,acc.user_id]),Ok(1)){
-        return (StatusCode::CONFLICT,"邀请码已失效或不能自用").into_response();
+    if !matches!(tx.execute("UPDATE endorse_codes SET used_count=used_count+1 WHERE code=?1 AND revoked=0 AND used_count<max_uses AND creator_user_id<>?2",params![code,acc.user_id]),Ok(1)){
+        return (StatusCode::CONFLICT,"该邀请码已被使用或已收回。").into_response();
     }
     let ts = now();
     if tx.execute(
@@ -1395,7 +1580,7 @@ async fn handle_endorse_list(State(cloud): State<CloudState>, headers: HeaderMap
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
     let mut stmt = match inner.accounts_db.prepare(
-        "SELECT code, university, lab_name, creator_name, max_uses, used_count, created_at
+        "SELECT code, university, lab_name, creator_name, max_uses, used_count, created_at, COALESCE(expires_at,''), COALESCE(revoked,0)
          FROM endorse_codes WHERE creator_user_id = ?1 ORDER BY created_at DESC",
     ) {
         Ok(s) => s,
@@ -1411,6 +1596,8 @@ async fn handle_endorse_list(State(cloud): State<CloudState>, headers: HeaderMap
                 max_uses: r.get(4)?,
                 used_count: r.get(5)?,
                 created_at: r.get(6)?,
+                expires_at: r.get(7)?,
+                revoked: r.get::<_, i64>(8)? != 0,
             })
         })
         .ok()

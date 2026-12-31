@@ -2,7 +2,8 @@
 use super::*;
 use crate::app::lan::Dialog;
 use crate::collab::community_proto::DiscussionGroupMeta;
-use crate::theme::{aligned_dropdown, ctx_menu_item, row_centered, status_pill, toggle_switch};
+use crate::theme::{aligned_dropdown, row_centered, status_pill, toggle_switch};
+use crate::wallpaper::WallpaperRegion;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Filter {
@@ -12,11 +13,11 @@ enum Filter {
     Public,
 }
 impl Filter {
-    fn label(self) -> &'static str {
+    fn label(self, is_zh: bool) -> &'static str {
         match self {
-            Self::All => "全部讨论组",
-            Self::Joined => "我的讨论组",
-            Self::Public => "公开讨论组",
+            Self::All => if is_zh { "全部" } else { "All" },
+            Self::Joined => if is_zh { "我的" } else { "Mine" },
+            Self::Public => if is_zh { "公开" } else { "Public" },
         }
     }
 }
@@ -26,9 +27,30 @@ impl PaperApp {
         &mut self,
         ctx: &egui::Context,
         p: &ThemePalette,
-        _dark: bool,
+        dark: bool,
         is_zh: bool,
     ) {
+        // Paint the same Center wallpaper or solid canvas behind Discussions panels so it never falls through to black.
+        let avail_rect = ctx.available_rect();
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        let center_wp = self.wallpaper.is_active_on(WallpaperRegion::Center);
+        // Always fill the theme canvas FIRST (warm paper in light mode, charcoal in dark mode),
+        // then paint the semi-transparent wallpaper on top — identical to Pools/Blog CentralPanel!
+        bg_painter.rect_filled(avail_rect, 0.0, p.canvas);
+        let p = if center_wp {
+            self.wallpaper.paint_on_region(
+                ctx,
+                &bg_painter,
+                avail_rect,
+                WallpaperRegion::Center,
+                p,
+                dark,
+            );
+            p.for_wallpaper(dark)
+        } else {
+            *p
+        };
+        let p = &p;
         // Keep a dialog opened here in this viewport. The main window also renders lan.dialog.
         let dialog = ctx.data_mut(|d| {
             d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<Option<Dialog>>>>(
@@ -45,7 +67,7 @@ impl PaperApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(p.canvas)
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(18, 10)),
             )
             .show(ctx, |ui| {
@@ -57,31 +79,41 @@ impl PaperApp {
                 );
                 row_centered(ui, 34., |ui| {
                     ui.label(
-                        egui::RichText::new("讨论组")
+                        egui::RichText::new(if is_zh { "讨论组" } else { "Discussions" })
                             .strong()
                             .size(TEXT_LG)
                             .color(p.ink),
                     );
-                    aligned_dropdown(
-                        ui,
-                        p,
-                        "discussion_filter_menu",
-                        124.,
-                        filter.label(),
-                        |ui| {
-                            for f in [Filter::All, Filter::Joined, Filter::Public] {
-                                if ctx_menu_item(ui, p, f.label(), None, true).clicked() {
-                                    filter = f;
-                                    ui.memory_mut(|m| m.close_popup());
-                                }
-                            }
-                        },
-                    );
+                    ui.add_space(10.0);
+                    for f in [Filter::All, Filter::Joined, Filter::Public] {
+                        ui.selectable_value(&mut filter, f, f.label(is_zh));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, p, "加入讨论组").clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icon_button(
+                            ui,
+                            Icon::Link,
+                            p.ink,
+                            p.surface_card,
+                            None,
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh { "加入讨论组" } else { "Join discussion group" })
+                        .clicked()
+                        {
                             self.lan.join_dialog(None, &self.cloud_server_addr);
                         }
-                        if primary_button(ui, p, "+ 创建讨论组").clicked() {
+                        if icon_button(
+                            ui,
+                            Icon::Plus,
+                            p.on_primary,
+                            p.primary_hover,
+                            Some(p.primary),
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh { "创建讨论组" } else { "Create discussion group" })
+                        .clicked()
+                        {
                             self.lan.health_feedback = None;
                             self.lan.dialog = Some(Dialog::Create {
                                 name: String::new(),
@@ -99,7 +131,7 @@ impl PaperApp {
             .resizable(false)
             .show_separator_line(false)
             .exact_width(left + 7.)
-            .frame(egui::Frame::NONE.fill(p.canvas))
+            .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let avail_h = ui.available_height();
                 ui.horizontal_top(|ui| {
@@ -149,36 +181,43 @@ impl PaperApp {
                     .show_separator_line(false)
                     .frame(
                         egui::Frame::NONE
-                            .fill(p.canvas)
+                            .fill(egui::Color32::TRANSPARENT)
                             .inner_margin(egui::Margin::symmetric(14, 8)),
                     )
                     .show(ctx, |ui| {
-                        self.discussion_workspace_header(ui, p, &meta, joined);
+                        self.discussion_workspace_header(ui, p, &meta, joined, is_zh);
                     });
                 if joined {
                     self.group_shortcuts(ctx);
-                    self.group_toolbar(ctx, p, is_zh);
                     self.group_library(ctx, p, is_zh);
                 } else {
                     egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(24))
+                        .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT).inner_margin(24))
                         .show(ctx, |ui| {
-                            ui.weak("这是公开讨论组，点击上方「加入讨论组」后即可查看组内文献与讨论");
+                            ui.weak(if is_zh {
+                                "这是公开讨论组，点击上方「加入讨论组」后即可查看组内文献与讨论"
+                            } else {
+                                "Public discussion group. Click Join above to view papers and join."
+                            });
                         });
                 }
             } else {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(24))
+                    .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT).inner_margin(24))
                     .show(ctx, |ui| {
-                        ui.weak("该讨论组为私密状态");
+                        ui.weak(if is_zh { "该讨论组为私密状态" } else { "This discussion group is private." });
                     });
             }
         } else {
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(24))
+                .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT).inner_margin(24))
                 .show(ctx, |ui| {
                     ui.add_space(40.);
-                    ui.weak("从左侧选择一个讨论组，或点击右上角「+ 创建讨论组」开始讨论论文");
+                    ui.weak(if is_zh {
+                        "从左侧选择一个讨论组，或点击右上角「+ 创建讨论组」开始讨论论文"
+                    } else {
+                        "Select a discussion group on the left or click + New group to get started."
+                    });
                 });
         }
         if self.lan.dialog.is_some() {
@@ -194,38 +233,38 @@ impl PaperApp {
         filter: Filter,
         is_zh: bool,
     ) {
-        let mut groups: Vec<_> = self
-            .groups
-            .iter()
-            .filter_map(|g| self.community.discussion_metas.get(&g.id).cloned())
-            .filter(|m| filter != Filter::Public || m.is_public)
-            .collect();
-        if filter != Filter::Joined {
+        if filter != Filter::Public {
+            if self.groups.is_empty() {
+                ui.weak(if is_zh {
+                    "暂无讨论组，点击右上角「+ 创建讨论组」或「加入讨论组」"
+                } else {
+                    "No groups yet. Click + New group or Join."
+                });
+            } else {
+                ui.scope(|ui| {
+                    ui.visuals_mut().indent_has_left_vline = false;
+                    self.group_sidebar(ui, p, is_zh);
+                });
+            }
+        } else {
             let mut others: Vec<_> = self
                 .community
                 .discussion_metas
                 .values()
-                .filter(|m| m.is_public && !self.groups.iter().any(|g| g.id == m.group_id))
+                .filter(|m| m.is_public)
                 .cloned()
                 .collect();
             others.sort_by(|a, b| a.group_name.cmp(&b.group_name));
-            groups.extend(others);
-        }
-        if groups.is_empty() {
-            ui.weak("暂无讨论组");
-        }
-        for meta in groups {
-            ui.push_id(&meta.group_id, |ui| {
-                if self.discussion_card(ui, p, &meta).clicked() {
-                    self.select_group(&meta.group_id, None, false);
-                }
-            });
-        }
-        // Reuse folder drop targets and trash/management menus for joined groups.
-        if !self.groups.is_empty() && filter != Filter::Public {
-            ui.collapsing("群组目录与回收站", |ui| {
-                self.group_sidebar(ui, p, is_zh)
-            });
+            if others.is_empty() {
+                ui.weak(if is_zh { "暂无公开讨论组" } else { "No public groups" });
+            }
+            for meta in others {
+                ui.push_id(&meta.group_id, |ui| {
+                    if self.discussion_card(ui, p, &meta, is_zh).clicked() {
+                        self.select_group(&meta.group_id, None, false);
+                    }
+                });
+            }
         }
     }
 
@@ -234,6 +273,7 @@ impl PaperApp {
         ui: &mut egui::Ui,
         p: &ThemePalette,
         meta: &DiscussionGroupMeta,
+        is_zh: bool,
     ) -> egui::Response {
         let id = &meta.group_id;
         let selected = self.lan.active.as_ref() == Some(id);
@@ -260,7 +300,11 @@ impl PaperApp {
                             3.5,
                             if online { p.success } else { p.muted_soft },
                         );
-                        resp.on_hover_text(if online { "在线" } else { "离线" });
+                        resp.on_hover_text(if online {
+                            if is_zh { "在线" } else { "Online" }
+                        } else {
+                            if is_zh { "离线" } else { "Offline" }
+                        });
                         ui.add(
                             egui::Label::new(egui::RichText::new(&meta.group_name).strong())
                                 .truncate(),
@@ -269,17 +313,25 @@ impl PaperApp {
                     });
                     row_centered(ui, 24., |ui| {
                         if meta.is_public {
-                            status_pill(ui, "公开", p.primary, p.primary_tint, p.primary_tint);
+                            status_pill(ui, if is_zh { "公开" } else { "Public" }, p.primary, p.primary_tint, p.primary_tint);
                         } else {
-                            status_pill(ui, "私密", p.muted, p.surface_input, p.hairline_soft);
+                            status_pill(ui, if is_zh { "私密" } else { "Private" }, p.muted, p.surface_input, p.hairline_soft);
                         }
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "{} 篇 · {} 人",
-                                    self.community.links_for_discussion(id).len(),
-                                    meta.member_count
-                                ))
+                                egui::RichText::new(if is_zh {
+                                    format!(
+                                        "{} 篇 · {} 人",
+                                        self.community.links_for_discussion(id).len(),
+                                        meta.member_count
+                                    )
+                                } else {
+                                    format!(
+                                        "{} papers · {} members",
+                                        self.community.links_for_discussion(id).len(),
+                                        meta.member_count
+                                    )
+                                })
                                 .small()
                                 .color(p.muted),
                             )
@@ -297,6 +349,7 @@ impl PaperApp {
         p: &ThemePalette,
         meta: &DiscussionGroupMeta,
         joined: bool,
+        is_zh: bool,
     ) {
         let gid = &meta.group_id;
         let uid = &self.identity.user_id;
@@ -316,7 +369,10 @@ impl PaperApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if joined {
-                    if compact_button(ui, p, "管理成员与群组").clicked() {
+                    if compact_button(ui, p, if is_zh { "连接信息" } else { "Connection" }).clicked() {
+                        self.lan.dialog = Some(Dialog::Info(gid.clone()));
+                    }
+                    if compact_button(ui, p, if is_zh { "管理成员" } else { "Members" }).clicked() {
                         let owner = self.groups.iter().any(|g| {
                             &g.id == gid && matches!(g.role.as_str(), "host" | "cloud_host")
                         });
@@ -342,22 +398,22 @@ impl PaperApp {
                             uid,
                         );
                     }
-                    ui.label("公开讨论");
-                } else if primary_button(ui, p, "加入讨论组").clicked() {
+                    ui.label(if is_zh { "公开讨论" } else { "Public" });
+                } else if primary_button(ui, p, if is_zh { "加入讨论组" } else { "Join" }).clicked() {
                     self.lan.join_dialog(None, &self.cloud_server_addr);
                 }
             });
         });
         row_centered(ui, 28., |ui| {
-            ui.strong("正在讨论的论文");
+            ui.strong(if is_zh { "正在讨论的论文" } else { "Linked Papers" });
             if joined {
                 aligned_dropdown(
                     ui,
                     p,
                     ("bind_paper", gid),
                     148.,
-                    "+ 关联讨论论文",
-                    |ui| self.discussion_picker(ui, gid),
+                    if is_zh { "+ 关联讨论论文" } else { "+ Link Paper" },
+                    |ui| self.discussion_picker(ui, gid, is_zh),
                 );
             }
         });
@@ -407,25 +463,58 @@ impl PaperApp {
         }
     }
 
-    fn discussion_picker(&mut self, ui: &mut egui::Ui, gid: &str) {
-        ui.set_width(328.);
+    fn discussion_picker(&mut self, ui: &mut egui::Ui, gid: &str, is_zh: bool) {
+        ui.set_width(380.);
         let key = ui.id().with("paper_source");
+        let search_key = ui.id().with("paper_search");
+        let coll_key = ui.id().with("paper_coll");
         let mut source = ui.data(|d| d.get_temp::<usize>(key).unwrap_or_default());
+        let mut query = ui.data(|d| d.get_temp::<String>(search_key).unwrap_or_default());
+        let mut coll_filter = ui.data(|d| d.get_temp::<Option<i64>>(coll_key).unwrap_or(None));
         row_centered(ui, 28., |ui| {
-            for (idx, label) in ["本组论文", "我的文库", "当前文库"].iter().enumerate()
-            {
+            let labels = if is_zh {
+                ["本组论文", "我的文库", "当前文库"]
+            } else {
+                ["Group Papers", "My Library", "Current Pool"]
+            };
+            for (idx, label) in labels.iter().enumerate() {
                 ui.selectable_value(&mut source, idx, *label);
             }
         });
-        ui.data_mut(|d| d.insert_temp(key, source));
+        ui.add(
+            egui::TextEdit::singleline(&mut query)
+                .desired_width(f32::INFINITY)
+                .hint_text(if is_zh { "搜索论文标题 / 作者…" } else { "Search title or author…" }),
+        );
+        if source == 1 && !self.collections.is_empty() {
+            ui.add_space(4.);
+            egui::ScrollArea::horizontal()
+                .id_salt((gid, "picker_colls"))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut coll_filter, None, if is_zh { "全部合集" } else { "All" });
+                        for col in &self.collections {
+                            ui.selectable_value(&mut coll_filter, Some(col.id), &col.name);
+                        }
+                    });
+                });
+        }
+        ui.data_mut(|d| {
+            d.insert_temp(key, source);
+            d.insert_temp(search_key, query.clone());
+            d.insert_temp(coll_key, coll_filter);
+        });
+        let q = query.trim().to_lowercase();
         let mut picked = None;
+        ui.add_space(4.);
         egui::ScrollArea::vertical()
-            .id_salt((gid, source))
-            .max_height(260.)
+            .id_salt((gid, source, coll_filter))
+            .max_height(300.)
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     let mut any = false;
                     let mut offer = |title: &str,
+                                     authors: &str,
                                      doi: &str,
                                      hash: &str,
                                      pool: Option<&str>,
@@ -433,12 +522,18 @@ impl PaperApp {
                         if title.trim().is_empty() {
                             return;
                         }
+                        if !q.is_empty()
+                            && !title.to_lowercase().contains(&q)
+                            && !authors.to_lowercase().contains(&q)
+                        {
+                            return;
+                        }
                         any = true;
                         let resp = ui
                             .scope_builder(
                                 egui::UiBuilder::new().sense(egui::Sense::click()),
                                 |ui| {
-                                    row_centered(ui, 24., |ui| {
+                                    row_centered(ui, 26., |ui| {
                                         ui.add(egui::Label::new(title).truncate());
                                     });
                                 },
@@ -459,13 +554,26 @@ impl PaperApp {
                         0 => {
                             for x in &self.lan.papers {
                                 if x.group_id == gid && x.deleted_at.is_none() {
-                                    offer(&x.title, &x.doi, &x.sha256, None, None);
+                                    offer(&x.title, &x.authors, &x.doi, &x.sha256, None, None);
                                 }
                             }
                         }
                         1 => {
+                            let allowed_ids: Option<std::collections::HashSet<i64>> = coll_filter.map(|cid| {
+                                self.db
+                                    .prepare("SELECT paper_id FROM paper_collections WHERE collection_id = ?1")
+                                    .ok()
+                                    .and_then(|mut s| {
+                                        s.query_map([cid], |r| r.get::<_, i64>(0))
+                                            .ok()
+                                            .map(|rows| rows.flatten().collect())
+                                    })
+                                    .unwrap_or_default()
+                            });
                             for x in &self.papers {
-                                offer(&x.title, &x.doi, &x.file_hash, None, None);
+                                if allowed_ids.as_ref().is_none_or(|set| set.contains(&x.id)) {
+                                    offer(&x.title, &x.authors, &x.doi, &x.file_hash, None, None);
+                                }
                             }
                         }
                         _ => {
@@ -473,6 +581,7 @@ impl PaperApp {
                                 if Some(&x.pool_id) == self.community.selected_pool_id.as_ref() {
                                     offer(
                                         &x.title,
+                                        &x.authors,
                                         &x.doi,
                                         &x.sha256,
                                         Some(&x.pool_id),
@@ -483,7 +592,7 @@ impl PaperApp {
                         }
                     }
                     if !any {
-                        ui.weak("暂无可关联的论文");
+                        ui.weak(if is_zh { "暂无可关联的论文" } else { "No matching papers" });
                     }
                 });
             });

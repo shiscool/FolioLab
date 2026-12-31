@@ -3,8 +3,8 @@
 
 use super::*;
 use super::community_overlays::PreviewTarget;
-use crate::community::{attachment_input, attachment_previews};
-use crate::community::{format_short_time, paint_emoji_picker, MessageCategory};
+use crate::community::{attachment_input_with_ctrl_enter, attachment_previews};
+use crate::community::{format_short_time, MessageCategory};
 use std::collections::BTreeMap;
 
 impl PaperApp {
@@ -29,9 +29,7 @@ impl PaperApp {
                 }
             });
         });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
@@ -142,7 +140,7 @@ impl PaperApp {
         total_w: f32,
         avail_h: f32,
     ) {
-        // Group messages by peer_name
+        // Group messages by peer_name, keeping pinned/drafted chats intact!
         let mut peers: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
         for m in &self.community.direct_messages {
             let entry = peers
@@ -161,11 +159,26 @@ impl PaperApp {
                 entry.2 += 1;
             }
         }
+        for pinned in &self.community.dm_pinned_peers {
+            peers
+                .entry(pinned.clone())
+                .or_insert_with(|| (String::new(), String::new(), 0));
+        }
+        for (peer_name, draft) in &self.community.dm_drafts_by_peer {
+            if !draft.trim().is_empty() {
+                let entry = peers
+                    .entry(peer_name.clone())
+                    .or_insert_with(|| (String::new(), String::new(), 0));
+                entry.0 = format!("[草稿] {}", draft.trim());
+            }
+        }
         if let Some(active) = &self.community.active_dm_peer {
             peers
                 .entry(active.clone())
                 .or_insert_with(|| (String::new(), String::new(), 0));
         }
+
+        let known_users = self.community.known_community_users();
 
         let list_w = self
             .community
@@ -174,7 +187,7 @@ impl PaperApp {
         let chat_w = (total_w - list_w - 20.0).max(180.0);
 
         ui.horizontal_top(|ui| {
-            // Left: Recent DM conversations + Start new DM
+            // Left: Recent DM conversations + Search registered users (by username or school)
             ui.allocate_ui(egui::vec2(list_w, avail_h), |ui| {
                 ui.vertical(|ui| {
                     crate::theme::row_centered(ui, 28.0, |ui| {
@@ -183,19 +196,100 @@ impl PaperApp {
                                 .desired_width((list_w - 64.0).max(80.0)),
                         );
                         if compact_button(ui, p, "发私信").clicked() {
-                            let peer = self.community.new_dm_peer_draft.trim().to_owned();
-                            if !peer.is_empty() {
-                                self.community.active_dm_peer = Some(peer);
-                                self.community.new_dm_peer_draft.clear();
+                            let q = self.community.new_dm_peer_draft.trim().to_owned();
+                            if !q.is_empty() {
+                                if let Some((matched, _, _)) = known_users
+                                    .iter()
+                                    .find(|(u, _, _)| u.eq_ignore_ascii_case(&q))
+                                {
+                                    self.community.pin_dm_peer(matched);
+                                    self.community.new_dm_peer_draft.clear();
+                                } else {
+                                    self.community.set_feedback(
+                                        false,
+                                        format!("未找到已注册用户「{q}」，请从下方候选列表选择"),
+                                    );
+                                }
                             }
                         }
                     });
+                    // Candidate search dropdown (matches registered username OR university!)
+                    let search_q = self.community.new_dm_peer_draft.trim().to_lowercase();
+                    if !search_q.is_empty() {
+                        let candidates: Vec<_> = known_users
+                            .iter()
+                            .filter(|(u, uni, _)| {
+                                u.to_lowercase().contains(&search_q)
+                                    || uni.to_lowercase().contains(&search_q)
+                            })
+                            .take(6)
+                            .cloned()
+                            .collect();
+                        ui.add_space(4.0);
+                        let solid_p = ThemePalette::for_mode_with_accent(self.dark_mode, self.accent_preset);
+                        egui::Frame::NONE
+                            .fill(solid_p.canvas)
+                            .stroke(egui::Stroke::new(1.0_f32, solid_p.hairline))
+                            .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    if candidates.is_empty() {
+                                        ui.weak("未找到匹配的已注册用户或学校成员");
+                                    } else {
+                                        for (u, uni, _) in candidates {
+                                            let row_w = ui.available_width().max(80.0);
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                egui::vec2(row_w, 26.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if ui.is_rect_visible(rect) {
+                                                if resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        egui::CornerRadius::same(RADIUS_SM),
+                                                        solid_p.primary_tint,
+                                                    );
+                                                }
+                                                let galley = ui.painter().layout_no_wrap(
+                                                    u.clone(),
+                                                    egui::FontId::proportional(TEXT_SM),
+                                                    solid_p.ink,
+                                                );
+                                                let name_w = galley.size().x;
+                                                ui.painter().galley(
+                                                    egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+                                                    galley,
+                                                    solid_p.ink,
+                                                );
+                                                if !uni.is_empty() {
+                                                    ui.painter().text(
+                                                        egui::pos2(rect.left() + 14.0 + name_w, rect.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        &uni,
+                                                        egui::FontId::proportional(TEXT_XS),
+                                                        solid_p.accent_teal,
+                                                    );
+                                                }
+                                            }
+                                            if resp.clicked() {
+                                                self.community.pin_dm_peer(&u);
+                                                self.community.new_dm_peer_draft.clear();
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    }
                     ui.add_space(6.0);
+                    let mut delete_peer: Option<String> = None;
                     egui::ScrollArea::vertical()
                         .id_salt("dm_peer_list")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
+                                ui.set_min_width(ui.available_width());
                                 if peers.is_empty() {
                                     ui.add_space(20.0);
                                     ui.weak("暂无私信会话");
@@ -203,71 +297,91 @@ impl PaperApp {
                                 for (peer, (preview, ts, unread)) in &peers {
                                     let active =
                                         self.community.active_dm_peer.as_deref() == Some(peer.as_str());
-                                    let resp = egui::Frame::NONE
-                                        .fill(if active { p.primary_tint } else { p.surface_input })
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            if active { p.primary } else { p.hairline_soft },
-                                        ))
-                                        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
-                                        .inner_margin(egui::Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.vertical(|ui| {
-                                                crate::theme::row_centered(ui, 20.0, |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(peer)
-                                                            .size(TEXT_SM)
-                                                            .strong()
-                                                            .color(p.ink),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if *unread > 0 {
-                                                                crate::theme::status_pill(
-                                                                    ui,
-                                                                    &unread.to_string(),
-                                                                    p.on_primary,
-                                                                    p.error,
-                                                                    p.error,
+                                    let resp = ui
+                                        .scope_builder(
+                                            egui::UiBuilder::new().sense(egui::Sense::click()),
+                                            |ui| {
+                                                egui::Frame::NONE
+                                                    .fill(if active { p.primary_tint } else { p.surface_input })
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        if active { p.primary } else { p.hairline_soft },
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.vertical(|ui| {
+                                                            crate::theme::row_centered(ui, 20.0, |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(peer)
+                                                                        .size(TEXT_SM)
+                                                                        .strong()
+                                                                        .color(p.ink),
+                                                                );
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if *unread > 0 {
+                                                                            crate::theme::status_pill(
+                                                                                ui,
+                                                                                &unread.to_string(),
+                                                                                p.on_primary,
+                                                                                p.error,
+                                                                                p.error,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                            if !preview.is_empty() {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(preview)
+                                                                            .size(TEXT_XS)
+                                                                            .color(if preview.starts_with("[草稿]") {
+                                                                                p.primary
+                                                                            } else {
+                                                                                p.muted
+                                                                            }),
+                                                                    )
+                                                                    .truncate(),
                                                                 );
                                                             }
-                                                        },
-                                                    );
-                                                });
-                                                if !preview.is_empty() {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(preview)
-                                                                .size(TEXT_XS)
-                                                                .color(p.muted),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                }
-                                                if !ts.is_empty() {
-                                                    ui.label(
-                                                        egui::RichText::new(format_short_time(ts))
-                                                            .size(10.0)
-                                                            .color(p.muted_soft),
-                                                    );
-                                                }
-                                            });
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click());
+                                                            if !ts.is_empty() {
+                                                                ui.label(
+                                                                    egui::RichText::new(format_short_time(ts))
+                                                                        .size(10.0)
+                                                                        .color(p.muted_soft),
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+                                            },
+                                        )
+                                        .response;
                                     if resp.clicked() {
-                                        self.community.active_dm_peer = Some(peer.clone());
+                                        self.community.pin_dm_peer(peer);
                                         let uid = self.identity.user_id.clone();
                                         self.community.mark_dm_peer_read(peer, &uid);
                                     }
+                                    resp.context_menu(|ui| {
+                                        crate::theme::apply_context_menu_style(ui, p);
+                                        if crate::theme::ctx_menu_danger(ui, p, "删除对话", None).clicked() {
+                                            delete_peer = Some(peer.clone());
+                                            ui.close_menu();
+                                        }
+                                    });
                                     ui.add_space(5.0);
                                 }
                             });
                         });
+                    if let Some(target_peer) = delete_peer {
+                        let uid = self.identity.user_id.clone();
+                        self.community.delete_dm_conversation(&target_peer, &uid);
+                    }
                 });
             });
 
@@ -311,10 +425,9 @@ impl PaperApp {
                                 .open_user_profile_window(None, &peer, &my_uid, &my_name);
                         }
                     });
-                    ui.separator();
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
-                    let composer_h = if self.community.show_dm_emoji { 164.0 } else { 116.0 };
+                    let composer_h = 74.0;
                     let msgs_h = (ui.available_height() - composer_h).max(120.0);
                     let my_name = self.identity.user_name.clone();
                     let msgs: Vec<_> = self
@@ -428,59 +541,61 @@ impl PaperApp {
                             });
                         });
 
-                    ui.separator();
-                    ui.add_space(4.0);
-                    crate::theme::row_centered(ui, 26.0, |ui| {
-                        if icon_button(
-                            ui,
-                            Icon::Smile,
-                            if self.community.show_dm_emoji {
-                                p.primary
-                            } else {
-                                p.muted
-                            },
-                            p.surface_card,
-                            None,
-                            24.0,
-                        )
-                        .on_hover_text("表情")
-                        .clicked()
-                        {
-                            self.community.show_dm_emoji = !self.community.show_dm_emoji;
-                        }
-                        if icon_button(ui, Icon::Image, p.muted, p.surface_card, None, 24.0)
-                            .on_hover_text("发送图片 / GIF")
-                            .clicked()
-                        {
-                            let uid = self.identity.user_id.clone();
-                            self.community
-                                .start_file_pick(&uid, crate::community::FilePickTarget::DmMedia);
-                        }
-                    });
+                    ui.add_space(6.0);
                     attachment_previews(ui, &mut self.community.media_cache,
                         &mut self.community.dm_media_draft, ("dm_attachments", &peer));
-                    if self.community.show_dm_emoji {
-                        ui.add_space(4.0);
-                        paint_emoji_picker(
-                            ctx,
-                            ui,
-                            p,
-                            &mut self.community.media_cache,
-                            &mut self.community.dm_input_draft,
-                            &mut self.community.dm_media_draft,
-                            &mut self.community.show_dm_emoji,
-                            ("dm_emoji", &peer),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    crate::theme::row_centered(ui, 30.0, |ui| {
+                    crate::theme::row_centered(ui, 34.0, |ui| {
                         let directory = self.community.media_dir();
-                        let width = (ui.available_width() - 78.0).max(120.0);
-                        let resp = attachment_input(ui,
-                            egui::TextEdit::singleline(&mut self.community.dm_input_draft).desired_width(width),
-                            ("dm_input", &peer), &directory, &mut self.community.dm_media_draft);
-                        let enter = crate::theme::form_enter(ui, &resp);
-                        if primary_button(ui, p, "发送").clicked() || enter {
+                        let total_w = ui.available_width();
+                        let right_w = 88.0;
+                        let input_w = (total_w - right_w).max(60.0);
+                        let draft_ref = self
+                            .community
+                            .dm_drafts_by_peer
+                            .entry(peer.clone())
+                            .or_default();
+                        let (_, ctrl_enter) = ui
+                            .allocate_ui(egui::vec2(input_w, 34.0), |ui| {
+                                ui.set_max_width(input_w);
+                                attachment_input_with_ctrl_enter(
+                                    ui,
+                                    egui::TextEdit::multiline(draft_ref)
+                                        .margin(egui::Margin::symmetric(10, 5))
+                                        .desired_rows(1)
+                                        .desired_width((input_w - 6.0).max(40.0)),
+                                    ("dm_input", &peer),
+                                    &directory,
+                                    &mut self.community.dm_media_draft,
+                                )
+                            })
+                            .inner;
+                        let mut send_clicked = false;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if icon_button(
+                                ui,
+                                Icon::Send,
+                                p.on_primary,
+                                p.primary_hover,
+                                Some(p.primary),
+                                26.0,
+                            )
+                            .on_hover_text("发送私信 (Ctrl+Enter)")
+                            .clicked()
+                            {
+                                send_clicked = true;
+                            }
+                            if icon_button(ui, Icon::Image, p.muted, p.surface_card, None, 26.0)
+                                .on_hover_text("发送图片 / GIF")
+                                .clicked()
+                            {
+                                let uid = self.identity.user_id.clone();
+                                self.community
+                                    .start_file_pick(&uid, crate::community::FilePickTarget::DmMedia);
+                            }
+                        });
+                        if send_clicked || ctrl_enter {
                             let uid = self.identity.user_id.clone();
                             let from = self.identity.user_name.clone();
                             self.community.send_direct_message(&peer, &from, &uid);
@@ -540,12 +655,115 @@ impl PaperApp {
                                 ui.set_width(ui.available_width());
                                 ui.vertical(|ui| {
                                     crate::theme::row_centered(ui, 22.0, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&item.title)
-                                                .size(TEXT_SM)
-                                                .strong()
-                                                .color(p.ink),
-                                        );
+                                        let ctrl = ui.input(|i| i.modifiers.ctrl);
+                                        let is_blog = item.ref_post_id.is_some();
+                                        let is_pool = item.ref_pool_id.is_some();
+                                        // Color-coded target type pill
+                                        if is_blog {
+                                            crate::theme::status_pill(ui, "博客", p.primary, p.primary_tint, p.primary_tint);
+                                        } else if is_pool {
+                                            crate::theme::status_pill(ui, "文库", p.accent_teal, p.accent_teal_tint, p.accent_teal_tint);
+                                        } else {
+                                            crate::theme::status_pill(ui, "系统", p.warning, p.warning_tint, p.warning_tint);
+                                        }
+                                        // Clickable sender link with profile hover info
+                                        if item.from_user_name != "系统" && !item.from_user_name.is_empty() {
+                                            let sender_info = self
+                                                .community
+                                                .known_community_users()
+                                                .into_iter()
+                                                .find(|(u, _, _)| u == &item.from_user_name)
+                                                .map(|(_, uni, _)| {
+                                                    if uni.is_empty() {
+                                                        format!("点击查看 {} 的个人主页", item.from_user_name)
+                                                    } else {
+                                                        format!("{} · {uni}（点击查看个人主页）", item.from_user_name)
+                                                    }
+                                                })
+                                                .unwrap_or_else(|| format!("点击查看 {} 的个人主页", item.from_user_name));
+                                            if ui
+                                                .link(
+                                                    egui::RichText::new(&item.from_user_name)
+                                                        .size(TEXT_SM)
+                                                        .strong()
+                                                        .color(p.ink),
+                                                )
+                                                .on_hover_text(sender_info)
+                                                .clicked()
+                                            {
+                                                let my_uid = self.identity.user_id.clone();
+                                                let my_name = self.identity.user_name.clone();
+                                                self.community.open_user_profile_window(
+                                                    None,
+                                                    &item.from_user_name,
+                                                    &my_uid,
+                                                    &my_name,
+                                                );
+                                            }
+                                        }
+                                        // Action + clickable colored target title with rich hover tooltip
+                                        if let Some((prefix, target_raw)) = item.title.split_once('「') {
+                                            let verb = prefix
+                                                .strip_prefix(&item.from_user_name)
+                                                .unwrap_or(prefix)
+                                                .trim();
+                                            if !verb.is_empty() {
+                                                ui.label(egui::RichText::new(verb).size(TEXT_SM).color(p.muted));
+                                            }
+                                            let target_title = target_raw.trim_end_matches('」');
+                                            let target_color = if is_blog {
+                                                p.primary
+                                            } else if is_pool {
+                                                p.accent_teal
+                                            } else {
+                                                p.ink
+                                            };
+                                            let hover_tip = if let Some(pid) = &item.ref_post_id {
+                                                self.community
+                                                    .posts
+                                                    .iter()
+                                                    .find(|po| &po.id == pid)
+                                                    .map(|po| format!("博客《{}》· 作者：{}（单击速览 / Ctrl+左键跳转）", po.title, po.author_name))
+                                                    .unwrap_or_else(|| format!("博客《{target_title}》（单击速览 / Ctrl+左键跳转）"))
+                                            } else if let Some(plid) = &item.ref_pool_id {
+                                                self.community
+                                                    .pools
+                                                    .iter()
+                                                    .find(|pl| &pl.id == plid)
+                                                    .map(|pl| format!("公开文库《{}》· {} 篇文献（单击速览 / Ctrl+左键跳转）", pl.title, pl.paper_count))
+                                                    .unwrap_or_else(|| format!("公开文库《{target_title}》（单击速览 / Ctrl+左键跳转）"))
+                                            } else {
+                                                target_title.to_owned()
+                                            };
+                                            if ui
+                                                .link(
+                                                    egui::RichText::new(format!("「{target_title}」"))
+                                                        .size(TEXT_SM)
+                                                        .strong()
+                                                        .color(target_color),
+                                                )
+                                                .on_hover_text(hover_tip)
+                                                .clicked()
+                                            {
+                                                self.community.highlight_reply_match = Some((
+                                                    item.from_user_name.clone(),
+                                                    item.content.clone(),
+                                                    Instant::now(),
+                                                ));
+                                                if let Some(pid) = &item.ref_post_id {
+                                                    self.open_community_target(ctx, PreviewTarget::Post(pid.clone()), ctrl, &item.content, None);
+                                                } else if let Some(plid) = &item.ref_pool_id {
+                                                    self.open_community_target(ctx, PreviewTarget::Pool(plid.clone()), ctrl, &item.content, None);
+                                                }
+                                            }
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(&item.title)
+                                                    .size(TEXT_SM)
+                                                    .strong()
+                                                    .color(p.ink),
+                                            );
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -559,13 +777,20 @@ impl PaperApp {
                                             },
                                         );
                                     });
-                                    if !item.content.is_empty() {
+                                    let display_content = if !item.content.trim().is_empty() {
+                                        item.content.clone()
+                                    } else if kind == "reply" {
+                                        "[图片回复]".to_owned()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if !display_content.is_empty() {
                                         ui.add_space(4.0);
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(&item.content)
+                                                egui::RichText::new(&display_content)
                                                     .size(TEXT_SM)
-                                                    .color(p.body),
+                                                    .color(if display_content == "[图片回复]" { p.primary } else { p.body }),
                                             )
                                             .wrap(),
                                         );
@@ -597,6 +822,11 @@ impl PaperApp {
                                             if compact_button(ui, p, "查看原文")
                                                 .on_hover_text("单击弹窗速览 · Ctrl+左键跳转").clicked()
                                             {
+                                                self.community.highlight_reply_match = Some((
+                                                    item.from_user_name.clone(),
+                                                    item.content.clone(),
+                                                    Instant::now(),
+                                                ));
                                                 self.open_community_target(ctx, PreviewTarget::Post(post_id.clone()),
                                                     ctrl, &item.content, None);
                                             }
@@ -620,8 +850,7 @@ impl PaperApp {
                                         {
                                             self.community.msg_category =
                                                 MessageCategory::DirectMessages;
-                                            self.community.active_dm_peer =
-                                                Some(item.from_user_name.clone());
+                                            self.community.pin_dm_peer(&item.from_user_name);
                                         }
                                     });
                                 });
@@ -663,6 +892,12 @@ impl PaperApp {
                         });
                         ui.add_space(4.0);
                     };
+                    row(
+                        ui,
+                        "在本地文库顶栏显示社区未读提示（关闭时仅在社区窗口内通知）",
+                        "pref_notify_in_main_window",
+                        &mut self.community.pref_notify_in_main_window,
+                    );
                     row(
                         ui,
                         "接收「回复我的」通知",

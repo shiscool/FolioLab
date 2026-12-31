@@ -46,6 +46,7 @@ pub(crate) enum Icon {
     RoleStudent,
     RoleAlumni,
     Flame,
+    Pin,
 }
 
 /// Paint a crisp, anti-aliased Lucide-style vector icon inside `rect`.
@@ -596,20 +597,25 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
             painter.line_segment([v(-0.12, 0.14), v(0.36, -0.26)], stroke);
         }
         Icon::Heart => {
-            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    v(0.0, 0.36),
-                    v(-0.36, 0.02),
-                    v(-0.38, -0.20),
-                    v(-0.20, -0.34),
-                    v(0.0, -0.16),
-                    v(0.20, -0.34),
-                    v(0.38, -0.20),
-                    v(0.36, 0.02),
-                ],
-                stroke,
-            ));
+            // Classic upright plump heart (two symmetric circular top lobes + smooth curved bottom tip)
+            let mut pts = Vec::with_capacity(34);
+            let r = 0.215 * s;
+            let left_c = c + Vec2::new(-0.185 * s, -0.115 * s);
+            let right_c = c + Vec2::new(0.185 * s, -0.115 * s);
+            // Bottom tip
+            pts.push(c + Vec2::new(0.0, 0.36 * s));
+            // Left lower cheek -> left lobe top -> center cleft
+            for i in 0..=10 {
+                let a = std::f32::consts::FRAC_PI_4 * 3.0 + (i as f32 / 10.0) * (std::f32::consts::PI * 1.15);
+                pts.push(left_c + Vec2::new(a.cos() * r, a.sin() * r));
+            }
+            pts.push(c + Vec2::new(0.0, -0.16 * s));
+            // Center cleft -> right lobe top -> right lower cheek
+            for i in 0..=10 {
+                let a = std::f32::consts::PI * 1.10 + (i as f32 / 10.0) * (std::f32::consts::PI * 1.15);
+                pts.push(right_c + Vec2::new(a.cos() * r, a.sin() * r));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
         }
         Icon::Bell => {
             let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
@@ -693,6 +699,15 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                 vec![v(-0.38, -0.32), v(0.42, 0.0), v(-0.38, 0.32), v(-0.20, 0.0)],
                 stroke,
             ));
+        }
+        Icon::Pin => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            // Tilted pushpin: head bar, tapered body, shoulder flange, and pin needle
+            painter.line_segment([v(0.06, -0.38), v(0.38, -0.06)], stroke);
+            painter.line_segment([v(0.14, -0.30), v(-0.10, -0.06)], stroke);
+            painter.line_segment([v(0.30, -0.14), v(0.06, 0.10)], stroke);
+            painter.line_segment([v(-0.22, -0.14), v(0.14, 0.22)], stroke);
+            painter.line_segment([v(-0.04, 0.04), v(-0.36, 0.36)], stroke);
         }
         Icon::Edit => {
             let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);

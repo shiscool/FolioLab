@@ -252,14 +252,8 @@ impl ReaderState {
                         {
                             self.left_tab = ReaderLeftTab::Library;
                         }
-                        if ui
-                            .selectable_label(
-                                self.left_tab == ReaderLeftTab::Outline,
-                                if is_zh { "文档大纲" } else { "Outline" },
-                            )
-                            .clicked()
-                        {
-                            self.left_tab = ReaderLeftTab::Outline;
+                        if self.left_tab == ReaderLeftTab::Outline {
+                            self.left_tab = ReaderLeftTab::Library;
                         }
                         if ui
                             .selectable_label(
@@ -271,8 +265,7 @@ impl ReaderState {
                             self.left_tab = ReaderLeftTab::Bookmarks;
                         }
                     });
-                    ui.separator();
-                    ui.add_space(4.);
+                    ui.add_space(6.);
 
                     match self.left_tab {
                         ReaderLeftTab::Library => {
@@ -290,6 +283,7 @@ impl ReaderState {
                             egui::ScrollArea::vertical()
                                 .id_salt(("reader_library_drawer", ctx.viewport_id()))
                                 .show(ui, |ui| {
+                                    ui.visuals_mut().indent_has_left_vline = false;
                                     if q.is_empty() {
                                         let mut by_folder = std::collections::HashMap::<
                                             i64,
@@ -484,11 +478,18 @@ impl ReaderState {
                 ui.horizontal(|ui| {
                     ui.set_min_height(28.0);
                     if ctx.viewport_id() == egui::ViewportId::ROOT {
-                        use crate::theme::Workspace;
-                        match crate::theme::workspace_buttons(ui, p, is_zh, None) {
-                            Some(Workspace::Library) => action.to_library = true,
-                            Some(Workspace::Groups) => action.to_group = true,
-                            None => {}
+                        if crate::icons::icon_button(
+                            ui,
+                            crate::icons::Icon::Library,
+                            p.muted,
+                            p.surface_card,
+                            None,
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh { "返回本地文库" } else { "Back to library" })
+                        .clicked()
+                        {
+                            action.to_library = true;
                         }
                         if secondary_button(ui, p, if is_zh { "独立窗口" } else { "Pop out" })
                             .clicked()

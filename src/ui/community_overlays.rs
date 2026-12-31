@@ -1,6 +1,6 @@
 use super::*;
 use crate::community::{
-    attachment_input, attachment_previews, BlogSubTab, CommunityTab, LightboxTarget,
+    attachment_input_with_ctrl_enter, attachment_previews, BlogSubTab, CommunityTab, LightboxTarget,
 };
 use crate::theme::{dialog_escape, modal_window, render_markdown_rich, row_centered};
 
@@ -65,6 +65,7 @@ impl PaperApp {
                     self.community.load_pool_folders(&id);
                     self.community.load_pool_papers(&id);
                     self.community.load_pool_comments(&id, &uid);
+                    self.community.sync_open_comments_for_pool(&id, &uid);
                 }
                 PreviewTarget::Post(id) => {
                     self.community.tab = CommunityTab::Blog;
@@ -121,77 +122,195 @@ impl PaperApp {
         let uid = self.identity.user_id.clone();
         let uname = self.identity.user_name.clone();
         let width = (ctx.screen_rect().width() - 66.).clamp(220., 544.);
-        let can_write = post.is_some() || pool.as_ref().is_some_and(|p| self.community.can_access_pool(p));
-        let title = match preview.target {
-            PreviewTarget::Pool(_) => "文库速览",
-            PreviewTarget::Post(_) => "博客速览",
+        let is_pool_preview = matches!(preview.target, PreviewTarget::Pool(_));
+        let comment_preview_body = preview.context.strip_prefix("__COMMENT__:").map(str::to_owned);
+        let is_comment_preview = comment_preview_body.is_some();
+        let can_write = !is_pool_preview && !is_comment_preview && post.is_some();
+        let can_read_pool = pool.as_ref().is_some_and(|p| self.community.can_access_pool(p));
+        let title = if is_comment_preview {
+            "留言记录"
+        } else {
+            match preview.target {
+                PreviewTarget::Pool(_) => "文库速览",
+                PreviewTarget::Post(_) => "博客速览",
+            }
         };
         let mut jump = false;
+        let mut close_clicked = false;
+        let target_key = preview.target_id().to_owned();
+        let last_seen_key = overlay_id(ctx, "preview_last_target");
+        let is_newly_opened = ctx.data(|d| d.get_temp::<String>(last_seen_key)).as_deref() != Some(target_key.as_str());
+        if is_newly_opened {
+            ctx.data_mut(|d| d.insert_temp(last_seen_key, target_key.clone()));
+        }
         modal_window(ctx, p, title).id(id).open(&mut open).show(ctx, |ui| {
             ui.set_width(width);
-            if !preview.context.is_empty() {
+            if !is_comment_preview && !preview.context.is_empty() {
                 ui.weak(&preview.context);
+                ui.add_space(4.0);
             }
-            egui::ScrollArea::vertical()
-                .id_salt(&preview.target_id())
-                .max_height((ctx.screen_rect().height() - if can_write { 290. } else { 150. }).max(80.))
-                .show(ui, |ui| {
-                    if let Some(pool) = &pool {
-                        ui.heading(&pool.title);
-                        ui.label([pool.university.as_str(), &pool.discipline, &pool.tags]
-                            .into_iter().filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · "));
-                        if !can_write {
-                            ui.weak("该文库仅限已认证同校师生查看");
-                            return;
-                        }
-                        if !pool.description.is_empty() {
-                            ui.label(&pool.description);
-                        }
-                        ui.strong(format!("文献 · {} 篇", pool.paper_count));
-                        for paper in self.community.read_pool_papers(&pool.id).into_iter().take(5) {
-                            ui.label(paper.title);
-                        }
-                        let comments = self.community.read_pool_comments(&pool.id, &uid);
-                        ui.strong(format!("留言 · {}", comments.len()));
-                        for comment in comments.iter().rev().take(12) {
-                            preview_comment(ui, p, &mut self.community.media_cache,
-                                &comment.author_name, &comment.content, &comment.media_paths);
-                        }
-                    } else if let Some(post) = &post {
-                        ui.heading(&post.title);
-                        ui.weak(&post.author_name);
-                        if post.is_markdown {
-                            render_markdown_rich(ctx, ui, p, &post.content_md, Some(&mut self.community.media_cache));
-                        } else {
-                            ui.label(&post.content_md);
-                        }
-                        for path in post.attachments.lines().filter(|path| !path.is_empty()) {
-                            if super::community_window::is_image_attachment(path) {
-                                self.community.media_cache.paint_media(ctx, ui, path, width, 300.);
-                            } else {
-                                ui.weak(Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path));
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(&target_key)
+                .auto_shrink([false, false])
+                .max_height((ctx.screen_rect().height() - if can_write { 290. } else { 170. }).max(120.));
+            if is_newly_opened {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        if let Some(comment_body) = &comment_preview_body {
+                            let target_name = pool
+                                .as_ref()
+                                .map(|pl| pl.title.as_str())
+                                .or_else(|| post.as_ref().map(|po| po.title.as_str()))
+                                .unwrap_or("未知页面");
+                            row_centered(ui, 24., |ui| {
+                                crate::theme::status_pill(
+                                    ui,
+                                    if is_pool_preview { "文库留言" } else { "博客留言" },
+                                    p.primary,
+                                    p.primary_tint,
+                                    p.primary,
+                                );
+                                ui.label(egui::RichText::new(target_name).strong().color(p.ink));
+                            });
+                            ui.add_space(8.0);
+                            egui::Frame::NONE
+                                .fill(p.surface_input)
+                                .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
+                                .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(egui::RichText::new(comment_body).size(TEXT_BASE).color(p.ink)).wrap());
+                                });
+                        } else if let Some(pool) = &pool {
+                            // Clean Argus-inspired Pool Quick Preview (read-only, no comment composer)
+                            ui.label(egui::RichText::new(&pool.title).size(18.0).strong().color(p.ink));
+                            ui.add_space(4.0);
+                            let mut meta_tags: Vec<&str> = Vec::new();
+                            if !pool.university.trim().is_empty() {
+                                meta_tags.push(pool.university.trim());
                             }
+                            if !pool.discipline.trim().is_empty() {
+                                meta_tags.push(pool.discipline.trim());
+                            }
+                            for t in pool.tags.split(&[',', '，', ';', '；'][..]) {
+                                let t = t.trim();
+                                if !t.is_empty() && !meta_tags.contains(&t) {
+                                    meta_tags.push(t);
+                                }
+                            }
+                            if !meta_tags.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for tag in meta_tags.iter().take(5) {
+                                        crate::theme::status_pill(ui, tag, p.primary, p.primary_tint, p.primary_tint);
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                            if !can_read_pool {
+                                ui.weak("该文库仅限已认证同校师生查看");
+                                return;
+                            }
+                            if !pool.description.trim().is_empty() {
+                                ui.label(egui::RichText::new(pool.description.trim()).size(TEXT_SM).color(p.body));
+                                ui.add_space(10.0);
+                            }
+                            egui::Frame::NONE
+                                .fill(p.surface_input)
+                                .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
+                                .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("收录文献（{} 篇）", pool.paper_count))
+                                                .size(TEXT_SM)
+                                                .strong()
+                                                .color(p.ink),
+                                        );
+                                        ui.add_space(6.0);
+                                        let preview_papers = self.community.read_pool_papers(&pool.id);
+                                        if preview_papers.is_empty() {
+                                            ui.weak("暂无收录文献");
+                                        } else {
+                                            for paper in preview_papers.into_iter().take(6) {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!("•  {}", paper.title))
+                                                            .size(TEXT_SM)
+                                                            .color(p.body),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_space(2.0);
+                                            }
+                                        }
+                                    });
+                                });
+                        } else if let Some(post) = &post {
+                            ui.heading(&post.title);
+                            ui.weak(&post.author_name);
+                            ui.add_space(6.0);
+                            if post.is_markdown {
+                                render_markdown_rich(ctx, ui, p, &post.content_md, Some(&mut self.community.media_cache));
+                            } else {
+                                ui.label(&post.content_md);
+                            }
+                            for path in post.attachments.lines().filter(|path| !path.is_empty()) {
+                                if super::community_window::is_image_attachment(path) {
+                                    self.community.media_cache.paint_media(ctx, ui, path, width, 300.);
+                                } else {
+                                    ui.weak(Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path));
+                                }
+                            }
+                            ui.add_space(8.0);
+                            let comments = self.community.read_post_comments(&post.id, &uid);
+                            ui.strong(format!("评论 · {}", comments.len()));
+                            for comment in comments.iter().rev().take(12) {
+                                preview_comment(ui, p, &mut self.community.media_cache,
+                                    &comment.author_name, &comment.content, &comment.media_paths);
+                            }
+                        } else {
+                            ui.weak("目标内容已删除或不可查看");
                         }
-                        let comments = self.community.read_post_comments(&post.id, &uid);
-                        ui.strong(format!("评论 · {}", comments.len()));
-                        for comment in comments.iter().rev().take(12) {
-                            preview_comment(ui, p, &mut self.community.media_cache,
-                                &comment.author_name, &comment.content, &comment.media_paths);
-                        }
-                    } else {
-                        ui.weak("目标内容已删除或不可查看");
-                    }
+                    });
                 });
-            if can_write {
-                ui.separator();
+            if is_comment_preview || (is_pool_preview && pool.is_some()) {
+                ui.add_space(10.0);
+                row_centered(ui, 30., |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        jump = primary_button(
+                            ui,
+                            p,
+                            if is_comment_preview { "前往查看留言" } else { "进入完整页面" },
+                        )
+                        .clicked();
+                        if secondary_button(ui, p, "关闭").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            } else if can_write {
+                ui.add_space(8.0);
                 attachment_previews(ui, &mut self.community.media_cache, &mut preview.media, "preview_attachments");
                 let directory = self.community.media_dir();
                 let hint = preview.reply_to.as_deref().map_or_else(
                     || "写下留言或回复…".to_owned(), |name| format!("回复 @{name}"),
                 );
-                attachment_input(ui, egui::TextEdit::multiline(&mut preview.draft)
-                    .hint_text(hint).desired_rows(2).desired_width(width),
-                    "preview_reply", &directory, &mut preview.media);
+                let (_, ctrl_enter) = attachment_input_with_ctrl_enter(
+                    ui,
+                    egui::TextEdit::multiline(&mut preview.draft)
+                        .hint_text(hint)
+                        .desired_rows(2)
+                        .desired_width(width),
+                    "preview_reply",
+                    &directory,
+                    &mut preview.media,
+                );
                 row_centered(ui, 30., |ui| {
                     if compact_button(ui, p, "添加图片").clicked() {
                         self.community.start_file_pick(
@@ -200,7 +319,10 @@ impl PaperApp {
                         );
                     }
                     let has_content = !preview.draft.trim().is_empty() || !preview.media.is_empty();
-                    if crate::theme::compact_button_state(ui, p, "发送留言", has_content).clicked() {
+                    let send_clicked = crate::theme::compact_button_state(ui, p, "发送留言", has_content)
+                        .on_hover_text("发送留言 (Ctrl+Enter)")
+                        .clicked();
+                    if send_clicked || (ctrl_enter && has_content) {
                         let sent = match &preview.target {
                             PreviewTarget::Pool(id) => self.community.submit_pool_comment(
                                 id, &uid, &uname, &preview.draft, &preview.media,
@@ -222,18 +344,21 @@ impl PaperApp {
             }
         });
         ctx.data_mut(|data| {
-            if open && !jump {
+            if open && !jump && !close_clicked {
                 data.insert_temp(id, preview.clone());
             } else {
                 data.remove::<CommunityPreview>(id);
             }
         });
         if jump {
+            if is_comment_preview && is_pool_preview {
+                self.community.pools_comments_collapsed = false;
+            }
             self.open_community_target(ctx, preview.target, true, "", None);
         }
     }
 
-    fn draw_community_lightbox(&mut self, ctx: &egui::Context, p: &ThemePalette) -> bool {
+    pub(super) fn draw_community_lightbox(&mut self, ctx: &egui::Context, p: &ThemePalette) -> bool {
         if let Some(path) = self.community.media_cache.clicked_image.take() {
             show_lightbox(ctx, LightboxTarget::Image { path });
         }
@@ -246,7 +371,9 @@ impl PaperApp {
             return true;
         }
         let screen = ctx.screen_rect();
-        let limit = egui::vec2((screen.width() - 84.).max(140.), (screen.height() - 156.).max(100.));
+        let margin_x = if screen.width() < 560.0 { 36.0 } else { 84.0 };
+        let margin_y = if screen.height() < 600.0 { 96.0 } else { 156.0 };
+        let limit = egui::vec2((screen.width() - margin_x).max(160.), (screen.height() - margin_y).max(120.));
         let zoom_id = overlay_id(ctx, "lightbox_zoom");
         let mut zoom = ctx.data(|data| data.get_temp::<f32>(zoom_id)).unwrap_or(1.);
         let overlay = egui::Modal::new(id)
@@ -256,32 +383,58 @@ impl PaperApp {
                 let mut close = false;
                 match target {
                     LightboxTarget::Image { path } => {
-                        let texture = self.community.media_cache.texture_and_size(ctx, &path);
-                        if let Some((texture, size)) = texture {
-                            let fit = (limit.x / size.x).min(limit.y / size.y).min(1.);
-                            zoom = (zoom * (ui.input(|i| i.raw_scroll_delta.y) / 420.).exp()).clamp(0.25, 4.);
-                            let display = size * fit * zoom;
-                            egui::ScrollArea::both().max_width(limit.x).max_height(limit.y)
-                                .auto_shrink([true, true]).show(ui, |ui| {
-                                    ui.add(egui::Image::new(egui::load::SizedTexture::new(texture, display)));
-                                });
-                        } else {
-                            ui.weak("图片加载中或暂不可用");
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if compact_button(ui, p, "－").clicked() { zoom = (zoom / 1.2).max(0.25); }
-                            if compact_button(ui, p, "＋").clicked() { zoom = (zoom * 1.2).min(4.); }
-                            if compact_button(ui, p, "适应窗口").clicked() { zoom = 1.; }
-                            if compact_button(ui, p, "复制路径").clicked() { ctx.copy_text(path.clone()); }
-                            if compact_button(ui, p, "外部打开").clicked() {
-                                let url = url::Url::parse(&path).ok();
-                                if url.as_ref().is_some_and(|url| matches!(url.scheme(), "https" | "http"))
-                                    || Path::new(&path).is_file()
-                                {
-                                    let _ = open::that(&path);
+                        let pan_id = overlay_id(ctx, "lightbox_pan");
+                        let mut pan = ctx.data(|data| data.get_temp::<egui::Vec2>(pan_id)).unwrap_or(egui::Vec2::ZERO);
+                        let canvas_size = egui::vec2(limit.x.min(720.), limit.y.min(500.));
+                        ui.set_width(canvas_size.x);
+                        let (canvas_rect, canvas_resp) =
+                            ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+                        ui.painter().rect_filled(canvas_rect, RADIUS_MD, p.surface_input);
+                        if let Some((texture, size)) = self.community.media_cache.texture_and_size(ctx, &path) {
+                            if canvas_resp.hovered() {
+                                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                                if scroll.abs() > 0.01 {
+                                    zoom = (zoom * (scroll / 360.).exp()).clamp(0.25, 5.0);
                                 }
                             }
-                            close = compact_button(ui, p, "关闭").clicked();
+                            if canvas_resp.dragged() {
+                                pan += canvas_resp.drag_delta();
+                            }
+                            if canvas_resp.double_clicked() {
+                                zoom = 1.0;
+                                pan = egui::Vec2::ZERO;
+                            }
+                            let fit = (canvas_size.x / size.x).min(canvas_size.y / size.y).min(1.);
+                            let display = size * fit * zoom;
+                            let img_rect = egui::Rect::from_center_size(canvas_rect.center() + pan, display);
+                            ui.painter().with_clip_rect(canvas_rect).image(
+                                texture,
+                                img_rect,
+                                full_uv(),
+                                egui::Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().text(
+                                canvas_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "图片加载中或暂不可用",
+                                egui::FontId::proportional(TEXT_SM),
+                                p.muted,
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            canvas_rect,
+                            RADIUS_MD,
+                            egui::Stroke::new(1.0_f32, p.hairline_soft),
+                            egui::StrokeKind::Inside,
+                        );
+                        ctx.data_mut(|data| data.insert_temp(pan_id, pan));
+                        ui.add_space(6.0);
+                        row_centered(ui, 28., |ui| {
+                            ui.weak("滚轮缩放 · 拖动平移 · 双击复原");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                close = secondary_button(ui, p, "关闭").clicked();
+                            });
                         });
                     }
                     LightboxTarget::Avatar {

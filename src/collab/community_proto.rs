@@ -192,6 +192,8 @@ pub(crate) struct EndorseCreateRequest {
     pub university: String,
     pub lab_name: String,
     pub max_uses: u32,
+    #[serde(default)]
+    pub developer_mode: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,6 +212,10 @@ pub(crate) struct EndorseCodeRecord {
     pub max_uses: u32,
     pub used_count: u32,
     pub created_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

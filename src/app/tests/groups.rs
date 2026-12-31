@@ -793,14 +793,14 @@ fn root_folder_and_admin_buttons_work_from_child_directory() {
     }
     // The document root folds independently of the group and of nested folders.
     for visible in [false, true] {
-        let pos = sidebar(&frame(&mut app, &ctx, vec![]), "全部群组文献").unwrap();
+        let pos = sidebar(&frame(&mut app, &ctx, vec![]), "全部文献").unwrap();
         for pressed in [true, false] {
             frame(&mut app, &ctx, pointer(pos, pressed));
         }
         let out = frame(&mut app, &ctx, vec![]);
         assert_eq!(sidebar(&out, "Nested").is_some(), visible);
         assert_eq!(sidebar(&out, "Leaf").is_some(), visible);
-        assert!(sidebar(&out, "群组回收站").is_some());
+        assert!(sidebar(&out, "回收站").is_some());
         assert!(!app.lan.tree_collapsed);
     }
     assert_eq!(app.lan.active.as_ref(),Some(&group));
@@ -819,11 +819,11 @@ fn root_folder_and_admin_buttons_work_from_child_directory() {
         frame(&mut app, &ctx, pointer(group_pos, pressed));
     }
     assert!(app.lan.tree_collapsed);
-    assert!(sidebar(&frame(&mut app, &ctx, vec![]), "全部群组文献").is_none());
+    assert!(sidebar(&frame(&mut app, &ctx, vec![]), "全部文献").is_none());
     for pressed in [true, false] {
         frame(&mut app, &ctx, pointer(group_pos, pressed));
     }
-    let root = sidebar(&frame(&mut app, &ctx, vec![]), "全部群组文献").unwrap();
+    let root = sidebar(&frame(&mut app, &ctx, vec![]), "全部文献").unwrap();
     for pressed in [true, false] {
         frame(
             &mut app,
@@ -851,11 +851,8 @@ fn root_folder_and_admin_buttons_work_from_child_directory() {
     app.lan.dialog = None;
     click_named(&mut app, &ctx, "管理员权限");
     assert!(matches!(app.lan.dialog, Some(lan::Dialog::Admins { .. })));
-    let name = format!(
-        "Luna  ·  成员  ·  {}",
-        peer.identity.user_id.chars().take(8).collect::<String>()
-    );
-    click_named(&mut app, &ctx, &name);
+    let name = "Luna  ·  成员";
+    click_named(&mut app, &ctx, name);
     click_named(&mut app, &ctx, "管理文件夹（重命名、移动、删除）");
     click_named(&mut app, &ctx, "设为管理员");
     assert!(app.lan.dialog.is_none());

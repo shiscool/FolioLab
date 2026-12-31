@@ -392,34 +392,19 @@ impl PaperApp {
                                         self.settings_tab = SettingsTab::Reader;
                                     }
                                     if matches_q(
-                                        "账号 登录 注册 云端 共读 身份 昵称 用户名 颜色",
-                                        "account login register cloud profile identity nickname color",
+                                        "账号 登录 注册 云端 共读 身份 昵称 用户名 颜色 讨论组",
+                                        "account login register cloud profile identity nickname color discussion",
                                     ) && sidebar_nav_item(
                                         ui,
                                         &p,
                                         Icon::Bookmark,
                                         self.settings_tab == SettingsTab::Profile,
-                                        if is_zh { "账号与群组身份" } else { "Account & Profile" },
+                                        if is_zh { "账号与讨论组身份" } else { "Account & Profile" },
                                         None,
                                     )
                                     .clicked()
                                     {
                                         self.settings_tab = SettingsTab::Profile;
-                                    }
-                                    if matches_q(
-                                        "高校 认证 邮箱 edu 校友 邀请码",
-                                        "university verification edu email alumni",
-                                    ) && sidebar_nav_item(
-                                        ui,
-                                        &p,
-                                        Icon::ShieldCheck,
-                                        self.settings_tab == SettingsTab::Verification,
-                                        if is_zh { "高校认证" } else { "Verification" },
-                                        None,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.settings_tab = SettingsTab::Verification;
                                     }
 
                                     ui.add_space(10.0);
@@ -723,55 +708,57 @@ impl PaperApp {
                             }
                         });
                 }
-                let card_w = (screen.width() - 64.0).clamp(420.0, 500.0);
+                let card_w = (screen.width() - 64.0).clamp(480.0, 580.0);
                 egui::Area::new(egui::Id::new("update_modal_card"))
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ctx, |ui| {
                         let shadow = egui::epaint::Shadow {
-                            offset: [0, 12],
-                            blur: 32,
+                            offset: [0, 14],
+                            blur: 36,
                             spread: 2,
-                            color: egui::Color32::from_black_alpha(70),
+                            color: egui::Color32::from_black_alpha(78),
                         };
+                        let [r, g, b, _] = p.canvas.to_srgba_unmultiplied();
+                        let solid_bg = egui::Color32::from_rgba_unmultiplied(r, g, b, 250);
                         egui::Frame::NONE
-                            .fill(p.canvas)
+                            .fill(solid_bg)
                             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
                             .corner_radius(egui::CornerRadius::same(16))
                             .shadow(shadow)
-                            .inner_margin(egui::Margin::same(20))
+                            .inner_margin(egui::Margin::same(22))
                             .show(ui, |ui| {
-                                ui.set_width(card_w - 40.0);
-                                // Clean header row
+                                ui.set_width(card_w - 44.0);
+                                // Argus-inspired editorial release header: icon badge + bold title + version subtitle
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(if is_zh {
-                                            format!("发现新版本 {}", info.tag_name)
-                                        } else {
-                                            format!("Update Available {}", info.tag_name)
-                                        })
-                                        .size(16.5)
-                                        .strong()
-                                        .color(p.ink),
-                                    );
-                                    egui::Frame::NONE
-                                        .fill(p.primary_tint)
-                                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "v{} → v{}",
-                                                    env!("CARGO_PKG_VERSION"),
-                                                    info.version
-                                                ))
-                                                .size(TEXT_XS)
-                                                .strong()
-                                                .color(p.primary_active),
-                                            );
-                                        });
+                                    let (ir, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(ir, egui::CornerRadius::same(10), p.primary_tint);
+                                    crate::icons::paint_icon(ui.painter(), ir.shrink(8.0), Icon::BookOpen, p.primary);
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(
+                                            egui::RichText::new(if is_zh {
+                                                format!("FolioLab {} 的更新内容", info.tag_name)
+                                            } else {
+                                                format!("What's New in FolioLab {}", info.tag_name)
+                                            })
+                                            .size(18.0)
+                                            .strong()
+                                            .color(p.ink),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "v{} → v{}",
+                                                env!("CARGO_PKG_VERSION"),
+                                                info.version
+                                            ))
+                                            .size(TEXT_XS)
+                                            .color(p.muted),
+                                        );
+                                    });
                                     ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        egui::Layout::right_to_left(egui::Align::Min),
                                         |ui| {
                                             if !self.update_downloading {
                                                 let (cr, cresp) = ui.allocate_exact_size(
@@ -799,33 +786,58 @@ impl PaperApp {
                                         },
                                     );
                                 });
-                                ui.add_space(10.0);
-                                egui::Frame::NONE
-                                    .fill(p.surface_input)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                                    .corner_radius(egui::CornerRadius::same(12))
-                                    .inner_margin(egui::Margin::symmetric(14, 12))
+                                ui.add_space(12.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update_notes_scroll")
+                                    .max_height((screen.height() - 260.0).clamp(200.0, 380.0))
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
-                                        ui.set_width((card_w - 68.0).max(260.0));
-                                        ui.style_mut().spacing.scroll.floating = true;
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("update_notes_scroll")
-                                            .max_height(240.0)
-                                            .scroll_bar_visibility(
-                                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                            )
-                                            .show(ui, |ui| {
-                                                let body = if info.notes.is_empty() {
-                                                    if is_zh {
-                                                        "作者未填写更新说明，可前往 GitHub 发布页查看详情。"
-                                                    } else {
-                                                        "No release notes provided."
-                                                    }
+                                        let body = if info.notes.is_empty() {
+                                            if is_zh {
+                                                "作者未填写更新说明，可前往 GitHub 发布页查看详情。"
+                                            } else {
+                                                "No release notes provided."
+                                            }
+                                        } else {
+                                            info.notes.as_str()
+                                        };
+                                        // Argus-style categorized release notes renderer (colored dot pills + crisp items)
+                                        let mut section_color = p.accent_teal;
+                                        for raw in body.lines() {
+                                            let line = raw.trim();
+                                            if line.is_empty() {
+                                                ui.add_space(6.0);
+                                                continue;
+                                            }
+                                            if let Some(heading) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")) {
+                                                let h = heading.trim();
+                                                let (fg, bg) = if h.contains("修复") || h.to_lowercase().contains("fix") {
+                                                    (p.warning, p.warning_tint)
+                                                } else if h.contains("新功能") || h.contains("新增") || h.to_lowercase().contains("feat") {
+                                                    (p.success, p.success_tint)
+                                                } else if h.contains("提示") || h.contains("破坏") {
+                                                    (p.primary, p.primary_tint)
                                                 } else {
-                                                    info.notes.as_str()
+                                                    (p.accent_teal, p.accent_teal_tint)
                                                 };
-                                                crate::theme::render_markdown_notes(ui, &p, body);
-                                            });
+                                                section_color = fg;
+                                                ui.add_space(8.0);
+                                                crate::theme::status_pill(ui, &format!("●  {h}"), fg, bg, bg);
+                                                ui.add_space(6.0);
+                                            } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    ui.label(egui::RichText::new("•").strong().color(section_color));
+                                                    let clean = item.replace("**", "");
+                                                    ui.add(egui::Label::new(egui::RichText::new(clean).size(TEXT_SM).color(p.body)).wrap());
+                                                });
+                                                ui.add_space(4.0);
+                                            } else {
+                                                let clean = line.replace("**", "");
+                                                ui.add(egui::Label::new(egui::RichText::new(clean).size(TEXT_SM).color(p.body)).wrap());
+                                                ui.add_space(4.0);
+                                            }
+                                        }
                                     });
                                 ui.add_space(14.0);
                                 if self.update_downloading {
@@ -1621,6 +1633,217 @@ impl PaperApp {
                 });
             },
         );
+        ui.add_space(12.0);
+        // Interface Font card (System + 6 free open-source Chinese fonts + local custom font)
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(w - 32.0);
+                ui.vertical(|ui| {
+                    crate::theme::row_centered(ui, 26.0, |ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh { "界面字体" } else { "Interface Font" })
+                                .size(TEXT_BASE)
+                                .strong()
+                                .color(p.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_button(
+                                ui,
+                                p,
+                                if is_zh { "选择本地字体…" } else { "Browse .ttf/.otf…" },
+                            )
+                            .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Font", &["ttf", "otf", "ttc"])
+                                    .pick_file()
+                                {
+                                    if crate::fonts::validate_font_file(&path) {
+                                        self.custom_font_path = path.to_string_lossy().into_owned();
+                                        self.ui_font_preset = crate::fonts::UiFontPreset::Custom;
+                                        self.font_needs_reload = true;
+                                        self.save_prefs();
+                                        self.set_notice(
+                                            NoticeKind::Success,
+                                            if is_zh {
+                                                "已切换为本地自定义字体"
+                                            } else {
+                                                "Applied custom local font"
+                                            },
+                                        );
+                                    } else {
+                                        self.set_notice(
+                                            NoticeKind::Error,
+                                            if is_zh {
+                                                "所选字体文件无效或已损坏，未更改当前字体"
+                                            } else {
+                                                "Selected font file is invalid or corrupted; keeping current font"
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    // Live font & size preview box
+                    egui::Frame::NONE
+                        .fill(p.surface_card)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(if is_zh {
+                                        "公开文库 · 学术阅读与协作"
+                                    } else {
+                                        "Public Library · Research & Reading"
+                                    })
+                                    .size(16.0)
+                                    .strong()
+                                    .color(p.ink),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "FolioLab 2026 — 0123456789 · AaBbCc 文献管理与批注",
+                                    )
+                                    .size(TEXT_SM)
+                                    .color(p.body),
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                    // Global font / UI scale selector
+                    crate::theme::row_centered(ui, 26.0, |ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh { "字号大小" } else { "Font Size" })
+                                .size(TEXT_SM)
+                                .color(p.body),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for (scale, lbl) in [
+                                (1.20_f32, if is_zh { "大 120%" } else { "120%" }),
+                                (1.10_f32, if is_zh { "偏大 110%" } else { "110%" }),
+                                (1.00_f32, if is_zh { "标准 100%" } else { "100%" }),
+                                (0.90_f32, if is_zh { "小 90%" } else { "90%" }),
+                            ] {
+                                let selected = (self.ui_font_scale - scale).abs() < 0.02;
+                                if ui.selectable_label(selected, lbl).clicked() {
+                                    self.ui_font_scale = scale;
+                                    self.save_prefs();
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let mut picked: Option<crate::fonts::UiFontPreset> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                        for &preset in crate::fonts::UiFontPreset::DOWNLOADABLE {
+                            let active = self.ui_font_preset == preset;
+                            let downloading = self.font_downloading == Some(preset);
+                            let ready = crate::fonts::is_font_ready(
+                                self.font_data_dir(),
+                                preset,
+                                &self.custom_font_path,
+                            );
+                            let card_w = ((w - 48.0) * 0.5 - 4.0).clamp(180.0, 265.0);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(card_w, 46.0),
+                                egui::Sense::click(),
+                            );
+                            if ui.is_rect_visible(rect) {
+                                let bg = if active {
+                                    p.primary_tint
+                                } else if resp.hovered() {
+                                    p.sidebar
+                                } else {
+                                    p.surface_card
+                                };
+                                let border = if active { p.primary } else { p.hairline };
+                                ui.painter().rect_filled(rect, egui::CornerRadius::same(8), bg);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    egui::CornerRadius::same(8),
+                                    egui::Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let candidate_family =
+                                    egui::FontFamily::Name(format!("preview_{}", preset.as_str()).into());
+                                let has_preview_font = ready
+                                    && ui.ctx().fonts(|f| f.families().contains(&candidate_family));
+                                let preview_family = if has_preview_font {
+                                    candidate_family
+                                } else {
+                                    egui::FontFamily::Proportional
+                                };
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0, rect.top() + 15.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    preset.label(is_zh),
+                                    egui::FontId::new(TEXT_SM, preview_family.clone()),
+                                    if active { p.ink } else { p.body },
+                                );
+                                let sample = if ready {
+                                    if is_zh { "公开文库 · 西安电子科技大学" } else { "Public Library · FolioLab" }
+                                } else {
+                                    preset.tagline(is_zh)
+                                };
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0, rect.bottom() - 13.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    sample,
+                                    egui::FontId::new(TEXT_XS, preview_family),
+                                    p.muted,
+                                );
+                                let badge = if downloading {
+                                    if is_zh { "下载中…" } else { "Downloading…" }
+                                } else if active {
+                                    if is_zh { "当前" } else { "Active" }
+                                } else if ready {
+                                    if is_zh { "已就绪" } else { "Ready" }
+                                } else {
+                                    if is_zh { "下载" } else { "Get" }
+                                };
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 10.0, rect.top() + 15.0),
+                                    egui::Align2::RIGHT_CENTER,
+                                    badge,
+                                    egui::FontId::proportional(TEXT_XS),
+                                    if active || downloading { p.primary } else { p.muted_soft },
+                                );
+                            }
+                            if resp.clicked() && !downloading {
+                                picked = Some(preset);
+                            }
+                        }
+                    });
+                    if self.ui_font_preset == crate::fonts::UiFontPreset::Custom
+                        && !self.custom_font_path.is_empty()
+                    {
+                        ui.add_space(6.0);
+                        ui.weak(format!(
+                            "{}{}",
+                            if is_zh { "当前本地字体：" } else { "Custom font: " },
+                            std::path::Path::new(&self.custom_font_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&self.custom_font_path)
+                        ));
+                    }
+                    if let Some(preset) = picked {
+                        self.select_ui_font(preset);
+                    }
+                });
+            });
+
         ui.add_space(16.0);
         ui.label(
             egui::RichText::new(if is_zh { "语言与地区" } else { "Language" })
@@ -1832,6 +2055,15 @@ impl PaperApp {
                             .color(p.ink),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_button(ui, p, if is_zh { "恢复默认 (50%)" } else { "Reset 50%" })
+                                .clicked()
+                            {
+                                self.wallpaper.opacity_top = 0.50;
+                                self.wallpaper.opacity_left = 0.50;
+                                self.wallpaper.opacity_center = 0.50;
+                                self.wallpaper.opacity_right = 0.50;
+                                changed = true;
+                            }
                             if compact_button(ui, p, if is_zh { "全部开启" } else { "Enable All" })
                                 .clicked()
                             {
@@ -2261,9 +2493,9 @@ impl PaperApp {
     fn settings_profile(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
         ui.label(
             egui::RichText::new(if is_zh {
-                "账号与群组身份"
+                "账号与讨论组身份"
             } else {
-                "Account & Group Profile"
+                "Account & Discussion Profile"
             })
             .size(TEXT_LG)
             .strong()
@@ -2271,9 +2503,9 @@ impl PaperApp {
         );
         ui.label(
             egui::RichText::new(if is_zh {
-                "管理云端登录账号（换电脑自动恢复群组）以及各群组独立的显示用户名与批注颜色。"
+                "管理云端登录账号（换电脑自动恢复讨论组）以及默认显示用户名与批注颜色。"
             } else {
-                "Manage your cloud login account and per-group display nicknames."
+                "Manage your cloud login account and default display name."
             })
             .size(TEXT_SM)
             .color(p.muted),
@@ -2331,13 +2563,13 @@ impl PaperApp {
                     });
                     ui.label(
                         egui::RichText::new(format!(
-                            "已同步云端群组：{cloud_count} 个"
+                            "已同步云端讨论组：{cloud_count} 个"
                         ))
                         .size(TEXT_SM)
                         .color(p.muted),
                     );
                     ui.add_space(4.0);
-                    ui.weak("换电脑或重装软件后，使用同一账号用户名登录即可自动恢复所有云端群组与批注。");
+                    ui.weak("换电脑或重装软件后，使用同一账号用户名登录即可自动恢复所有云端讨论组与批注。");
                     if let Some(res) = &self.lan.auth_feedback {
                         ui.add_space(6.0);
                         match res {
@@ -2354,7 +2586,7 @@ impl PaperApp {
                             if syncing {
                                 "正在同步…"
                             } else {
-                                "同步云端群组"
+                                "同步云端讨论组"
                             },
                             !syncing,
                             None,
@@ -2462,6 +2694,9 @@ impl PaperApp {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if compact_button(ui, p, "使用其他服务器").clicked() {
+                                    if self.cloud_auth_draft.server_addr.trim() == "47.100.225.6:19876" {
+                                        self.cloud_auth_draft.server_addr.clear();
+                                    }
                                     self.cloud_auth_draft.editing_server_addr = true;
                                     self.cloud_auth_draft.show_server_addr = true;
                                 }
@@ -2538,14 +2773,21 @@ impl PaperApp {
                     }
                     ui.add_space(6.0);
                     ui.weak(if mode_reg {
-                        "注册后会自动绑定本机已创建的云端群组；账号用户名仅用于登录，群组里显示的用户名可在下方分别设置。"
+                        "注册后会自动绑定本机已创建的云端讨论组；账号用户名仅用于登录，讨论组里显示的用户名可在各讨论组内分别设置。"
                     } else {
-                        "登录后将自动恢复你在该服务器上创建和加入过的所有云端群组。"
+                        "登录后将自动恢复你在该服务器上创建和加入过的所有云端讨论组。"
                     });
                     ui.add_space(10.0);
                     let busy = self.lan.jobs.contains_key("auth");
+                    let effective_addr = if self.cloud_auth_draft.editing_server_addr {
+                        self.cloud_auth_draft.server_addr.trim().to_owned()
+                    } else if self.cloud_auth_draft.server_addr.trim().is_empty() {
+                        "47.100.225.6:19876".to_owned()
+                    } else {
+                        self.cloud_auth_draft.server_addr.trim().to_owned()
+                    };
                     let can_submit = !busy
-                        && !self.cloud_auth_draft.server_addr.trim().is_empty()
+                        && !effective_addr.is_empty()
                         && !self.cloud_auth_draft.username.trim().is_empty()
                         && !self.cloud_auth_draft.password.is_empty()
                         && (!mode_reg || !self.cloud_auth_draft.confirm_password.is_empty());
@@ -2554,12 +2796,12 @@ impl PaperApp {
                     } else if mode_reg {
                         "注册并登录"
                     } else {
-                        "登录并同步群组"
+                        "登录并同步讨论组"
                     };
                     if primary_button_state(ui, p, btn_text, can_submit, None, None).clicked()
                         || (enter_submit && can_submit)
                     {
-                        let addr = self.cloud_auth_draft.server_addr.clone();
+                        let addr = effective_addr;
                         let uname = self.cloud_auth_draft.username.clone();
                         let pw = self.cloud_auth_draft.password.clone();
                         let cpw = self.cloud_auth_draft.confirm_password.clone();
@@ -2577,7 +2819,7 @@ impl PaperApp {
             });
 
         ui.add_space(12.0);
-        // Card 2: Default Group Display Name & Color (群组默认用户名)
+        // Card 2: Default Discussion Display Name & Color (讨论组默认用户名)
         egui::Frame::NONE
             .fill(p.surface_input)
             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
@@ -2587,66 +2829,6 @@ impl PaperApp {
                 ui.set_width((w - 32.0).max(200.0));
                 self.identity_settings(ui, p, is_zh);
             });
-
-        // Card 3: Per-group custom nicknames
-        if !self.groups.is_empty() {
-            ui.add_space(12.0);
-            egui::Frame::NONE
-                .fill(p.surface_input)
-                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                .corner_radius(egui::CornerRadius::same(12))
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_width((w - 32.0).max(200.0));
-                    section_header(
-                        ui,
-                        p,
-                        if is_zh {
-                            "各群组独立用户名"
-                        } else {
-                            "PER-GROUP NICKNAMES"
-                        },
-                    );
-                    ui.add_space(4.0);
-                    ui.weak("可为每个群组单独设置群内显示的用户名（留空则沿用上方默认群组用户名）。");
-                    ui.add_space(8.0);
-                    let groups = self.groups.clone();
-                    for g in groups {
-                        let custom = self.group_nicknames.get(&g.id).cloned().unwrap_or_default();
-                        let shown = if custom.trim().is_empty() {
-                            format!("{}（默认）", self.identity.user_name)
-                        } else {
-                            custom.clone()
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&g.name)
-                                    .strong()
-                                    .size(TEXT_SM)
-                                    .color(p.ink),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if secondary_button(ui, p, "修改").clicked() {
-                                        self.show_settings_modal = false;
-                                        self.lan.dialog = Some(crate::app::lan::Dialog::GroupNickname {
-                                            group_id: g.id.clone(),
-                                            name: custom,
-                                        });
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(shown)
-                                            .size(TEXT_SM)
-                                            .color(p.muted),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
-        }
     }
 
     fn settings_wordcraft(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
@@ -2775,14 +2957,7 @@ impl PaperApp {
                 "Automatically update and deduplicate the end-of-document reference list"
             },
             |ui| {
-                if let Some(on) = segmented_pill(
-                    ui,
-                    p,
-                    if is_zh { "关闭" } else { "Off" },
-                    if is_zh { "开启" } else { "On" },
-                    self.wordcraft_include_bib,
-                ) {
-                    self.wordcraft_include_bib = on;
+                if crate::theme::toggle_switch(ui, p, &mut self.wordcraft_include_bib).changed() {
                     self.save_prefs();
                 }
             },
@@ -3101,9 +3276,9 @@ impl PaperApp {
             ui,
             p,
             if zh {
-                "账号头像与默认群组用户名"
+                "账号头像与默认讨论组用户名"
             } else {
-                "Avatar & default group nickname"
+                "Avatar & default discussion nickname"
             },
         );
         ui.add_space(8.0);
@@ -3151,9 +3326,9 @@ impl PaperApp {
                     reset_avatar = true;
                 }
                 ui.weak(if zh {
-                    "所有群组共用此头像"
+                    "所有讨论组共用此头像"
                 } else {
-                    "Shared across all groups"
+                    "Shared across all discussions"
                 });
             },
         );
@@ -3176,7 +3351,7 @@ impl PaperApp {
                 crate::theme::field_label(
                     ui,
                     p,
-                    if zh { "群组用户名" } else { "Group name" },
+                    if zh { "讨论组用户名" } else { "Discussion name" },
                     true,
                 );
                 ui.add(
@@ -3207,7 +3382,7 @@ impl PaperApp {
             match self.apply_identity(&edited.user_name, &edited.user_color) {
                 Ok(()) => {
                     self.identity_draft = None;
-                    self.set_notice(NoticeKind::Success, "默认群组用户名已保存。");
+                    self.set_notice(NoticeKind::Success, "默认讨论组用户名已保存。");
                 }
                 Err(e) => self.set_notice(NoticeKind::Error, e),
             }

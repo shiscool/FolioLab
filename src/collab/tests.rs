@@ -801,19 +801,22 @@ fn developer_binding_guest_review_and_invite_limits() {
     let dir=lab.root.join("verification");
     let server=start_test_cloud_server(&dir,None).unwrap();
     let register=|name:&str|auth_register(&server.addr,&AuthRegisterRequest{
-        username:name.into(),password:"examplePass123".into(),display_name:"shiscool".into(),
+        username:name.into(),password:"examplePass123".into(),display_name:"dev_admin_test".into(),
         user_color:"#1F6E5C".into(),existing_user_id:None,claim_proofs:vec![]
     }).unwrap().1;
-    let admin=register("shiscool");
+    let admin=register("dev_admin_test");
     let guest=register("guest01");
     let student=register("student01");
     let endpoint="/api/community/verification";
     let status=json!({"action":"status"});
     assert_eq!(verification_call(&server.addr,&admin.auth_token,endpoint,&status).unwrap()["admin"],false);
     drop(server);
-    // Simulate upgrading a database that already contained the developer account.
+    // Simulate binding the developer account via server-side configuration (FOLIOLAB_DEVELOPER_USERNAME / ID).
     let db=rusqlite::Connection::open(dir.join("accounts.sqlite3")).unwrap();
-    db.execute("DROP TABLE developer_binding",[]).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO developer_binding(singleton, user_id) SELECT 1, user_id FROM accounts WHERE username='dev_admin_test'",
+        [],
+    ).unwrap();
     drop(db);
     let srv=start_test_cloud_server(&dir,None).unwrap();
     let call=|who:&AuthResponse,path:&str,req|verification_call(&srv.addr,&who.auth_token,path,&req);
@@ -829,10 +832,17 @@ fn developer_binding_guest_review_and_invite_limits() {
     assert!(call(&admin,endpoint,approve).is_err());
     let code=call(&guest,create,invite.clone()).unwrap();
     assert_eq!(code["max_uses"],1);
-    call(&guest,endpoint,json!({"action":"revoke","code":code["code"]})).unwrap();
+    // Cannot generate a second active code while one is still active
     assert!(call(&guest,create,invite.clone()).is_err());
-    let cross=call(&admin,create,invite.clone()).unwrap();
-    call(&admin,create,invite).unwrap();
+    // Revoking an unused code frees the 1-code quota so the user can regenerate
+    call(&guest,endpoint,json!({"action":"revoke","code":code["code"]})).unwrap();
+    let replacement=call(&guest,create,invite.clone()).unwrap();
+    assert_eq!(replacement["max_uses"],1);
+    // D27: Bound developer with developer_mode=false and no verified university CANNOT issue a cross-school code
+    assert!(call(&admin,create,invite.clone()).is_err());
+    let dev_invite=json!({"lab_name":"","max_uses":9,"developer_mode":true});
+    let cross=call(&admin,create,dev_invite.clone()).unwrap();
+    call(&admin,create,dev_invite).unwrap();
     let redeem="/api/auth/endorse/redeem";
     assert!(call(&student,redeem,json!({"code":cross["code"]})).is_err());
     let profile=call(&student,redeem,json!({"code":cross["code"],"university":"北京大学"})).unwrap();
