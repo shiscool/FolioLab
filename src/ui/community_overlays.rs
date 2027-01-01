@@ -12,6 +12,7 @@ pub(super) enum PreviewTarget {
 
 #[derive(Clone)]
 struct CommunityPreview {
+    key: String,
     target: PreviewTarget,
     context: String,
     reply_to: Option<String>,
@@ -44,6 +45,28 @@ pub(super) fn has_community_overlay(ctx: &egui::Context) -> bool {
 }
 
 impl PaperApp {
+    fn preview_key(&self, target: &PreviewTarget, reply: &Option<String>) -> String {
+        let object = match target {
+            PreviewTarget::Pool(id) => serde_json::json!(["pool", id]),
+            PreviewTarget::Post(id) => serde_json::json!([
+                "post",
+                id,
+                self.community
+                    .posts
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.version)
+            ]),
+        };
+        serde_json::json!([
+            "preview",
+            self.cloud_server_addr,
+            self.identity.user_id,
+            object,
+            reply
+        ])
+        .to_string()
+    }
     pub(super) fn open_community_target(
         &mut self,
         ctx: &egui::Context,
@@ -77,15 +100,17 @@ impl PaperApp {
             }
         } else {
             let id = overlay_id(ctx, "community_preview");
+            let key = self.preview_key(&target, &reply_to);
+            let (draft, media) = self.community.read_comment(&key);
+            let preview = CommunityPreview {
+                target,
+                key,
+                context: context.into(),
+                reply_to,
+                draft,
+                media,
+            };
             ctx.data_mut(|data| {
-                let mut preview = data.get_temp::<CommunityPreview>(id)
-                    .filter(|preview| preview.target == target)
-                    .unwrap_or(CommunityPreview {
-                        target, context: String::new(), reply_to: None,
-                        draft: String::new(), media: Vec::new(),
-                    });
-                preview.context = context.to_owned();
-                preview.reply_to = reply_to;
                 data.insert_temp(id, preview);
             });
         }
@@ -101,13 +126,14 @@ impl PaperApp {
     fn draw_community_preview(&mut self, ctx: &egui::Context, p: &ThemePalette, allow_escape: bool) {
         let id = overlay_id(ctx, "community_preview");
         let Some(mut preview) = ctx.data(|data| data.get_temp::<CommunityPreview>(id)) else {
-            self.community.preview_media_pending.clear();
             return;
         };
-        if !self.community.preview_media_pending.is_empty() {
-            preview
-                .media
-                .append(&mut self.community.preview_media_pending);
+        if preview.key != self.preview_key(&preview.target, &preview.reply_to) {
+            ctx.data_mut(|d| d.remove::<CommunityPreview>(id));
+            return;
+        }
+        if let Some(added) = self.community.preview_media_pending.remove(&preview.key) {
+            preview.media.extend(added);
         }
         let mut open = !allow_escape || !dialog_escape(ctx);
         let pool = match &preview.target {
@@ -307,7 +333,7 @@ impl PaperApp {
                         .hint_text(hint)
                         .desired_rows(2)
                         .desired_width(width),
-                    "preview_reply",
+                    ("preview_reply",&preview.key),
                     &directory,
                     &mut preview.media,
                 );
@@ -315,7 +341,7 @@ impl PaperApp {
                     if compact_button(ui, p, "添加图片").clicked() {
                         self.community.start_file_pick(
                             &uid,
-                            crate::community::FilePickTarget::PreviewReplyMedia,
+                            crate::community::FilePickTarget::PreviewReplyMedia(preview.key.clone()),
                         );
                     }
                     let has_content = !preview.draft.trim().is_empty() || !preview.media.is_empty();
@@ -343,6 +369,7 @@ impl PaperApp {
                 }
             }
         });
+        self.community.write_comment(&preview.key,&preview.draft,&preview.media);
         ctx.data_mut(|data| {
             if open && !jump && !close_clicked {
                 data.insert_temp(id, preview.clone());

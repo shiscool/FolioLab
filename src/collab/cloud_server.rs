@@ -5,7 +5,7 @@ use super::community_proto::{
     match_edu_cn_university, AddPoolPaperRequest, AffiliationRequest, BlogComment, BlogPost,
     CreateBlogCommentRequest, CreateBlogPostRequest, CreatePoolRequest, EduSendCodeRequest,
     EduSendCodeResponse, EduVerifyRequest, EndorseCodeRecord, EndorseCreateRequest,
-    EndorseRedeemRequest, PublicPool, PublicPoolPaper, VerificationProfile,
+    EndorseRedeemRequest, PoolMemberInfo, PublicPool, PublicPoolPaper, VerificationProfile,
 };
 use super::files::{handle_download, handle_upload};
 use super::protocol::{
@@ -58,6 +58,8 @@ struct CloudInner {
     join_attempts: HashMap<std::net::IpAddr, (Instant, u16)>,
     auth_attempts: HashMap<std::net::IpAddr, (Instant, u16)>,
     create_attempts: HashMap<std::net::IpAddr, (Instant, u16)>,
+    /// Active users currently viewing the Public Library window: user_id -> (last_heartbeat, stealth)
+    community_presence: HashMap<String, (Instant, bool)>,
 }
 
 fn hash_password(password: &str, salt: &str) -> String {
@@ -263,6 +265,8 @@ impl CloudState {
         let accounts_db = init_accounts_db(&data_dir.join("accounts.sqlite3"))?;
         let _ = accounts_db.execute("ALTER TABLE endorse_codes ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''", []);
         let _ = accounts_db.execute("ALTER TABLE endorse_codes ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0", []);
+        let _ = accounts_db.execute("ALTER TABLE user_verification ADD COLUMN stealth INTEGER NOT NULL DEFAULT 0", []);
+        let _ = accounts_db.execute("ALTER TABLE public_pools ADD COLUMN announcement TEXT NOT NULL DEFAULT ''", []);
         let mut hubs = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(&data_dir) {
             for entry in entries.flatten() {
@@ -296,6 +300,7 @@ impl CloudState {
                 join_attempts: HashMap::new(),
                 auth_attempts: HashMap::new(),
                 create_attempts: HashMap::new(),
+                community_presence: HashMap::new(),
             })),
         })
     }
@@ -329,6 +334,7 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route("/api/auth/logout", post(handle_auth_logout))
         .route("/api/auth/delete-account", post(handle_auth_delete_account))
         .route("/api/community/verification", post(handle_verification))
+        .route("/api/community/presence", post(handle_community_presence))
         .route("/api/community/university-stats", post(handle_university_stats))
         .route("/api/community/profile", get(handle_community_profile))
         .route("/api/auth/edu/send-code", post(handle_edu_send_code))
@@ -1229,6 +1235,20 @@ async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
                     None => return Err(rusqlite::Error::QueryReturnedNoRows),
                 }
             }
+            "dev_bind" if admin && !field("university").is_empty() && field("university").len() <= 256 => {
+                let uni = field("university");
+                tx.execute(
+                    "INSERT INTO user_verification(user_id, endorsed, endorsed_university, endorsed_by, self_university, updated_at)
+                     VALUES(?1, 1, ?2, '开发者认证', ?2, ?3)
+                     ON CONFLICT(user_id) DO UPDATE SET
+                       endorsed = 1,
+                       endorsed_university = excluded.endorsed_university,
+                       endorsed_by = '开发者认证',
+                       self_university = CASE WHEN self_university = '' THEN excluded.self_university ELSE self_university END,
+                       updated_at = excluded.updated_at",
+                    params![uid, uni, now()],
+                )?;
+            }
             "clear" => {
                 tx.execute("UPDATE user_verification SET edu_email='',edu_verified=0,edu_university='',endorsed=0,endorsed_university='',endorsed_by='',endorsed_lab='' WHERE user_id=?1",[uid])?;
             }
@@ -1253,39 +1273,113 @@ async fn handle_verification(State(cloud):State<CloudState>, headers:HeaderMap,
     }
 }
 
+const COMMUNITY_PRESENCE_TTL: Duration = Duration::from_secs(65);
+
+async fn handle_community_presence(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let online = req["online"].as_bool().unwrap_or(true);
+    let stealth = req["stealth"].as_bool().unwrap_or(false);
+    let mut inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录").into_response();
+    };
+    let uid = acc.user_id.clone();
+    let ts = now();
+    let _ = inner.accounts_db.execute(
+        "INSERT INTO user_verification(user_id, stealth, updated_at)
+         VALUES(?1, ?2, ?3)
+         ON CONFLICT(user_id) DO UPDATE SET stealth = excluded.stealth, updated_at = excluded.updated_at",
+        params![uid, if stealth { 1 } else { 0 }, ts],
+    );
+    let now_inst = Instant::now();
+    inner
+        .community_presence
+        .retain(|_, (at, _)| now_inst.duration_since(*at) < COMMUNITY_PRESENCE_TTL);
+    if online {
+        inner.community_presence.insert(uid, (now_inst, stealth));
+    } else {
+        inner.community_presence.remove(&uid);
+    }
+    Json(serde_json::json!({ "ok": true, "online": online, "stealth": stealth })).into_response()
+}
+
 async fn handle_university_stats(
     State(cloud): State<CloudState>,
     Json(req): Json<serde_json::Value>,
 ) -> Response {
     let uni = req["university"].as_str().unwrap_or("").trim();
     if uni.is_empty() {
-        return Json(serde_json::json!({ "university": "", "online": 0, "total": 0 })).into_response();
+        return Json(serde_json::json!({ "university": "", "online": 0, "total": 0, "members": [] }))
+            .into_response();
     }
-    let inner = cloud.inner.lock().unwrap();
-    let db = &inner.accounts_db;
-    let total: i64 = db
-        .query_row(
-            "SELECT COUNT(DISTINCT user_id) FROM user_verification
-             WHERE (edu_verified != 0 AND edu_university = ?1)
-                OR (endorsed != 0 AND endorsed_university = ?1)",
-            [uni],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let online: i64 = db
-        .query_row(
-            "SELECT COUNT(DISTINCT uv.user_id) FROM user_verification uv
-             INNER JOIN sessions s ON s.user_id = uv.user_id
+    let mut inner = cloud.inner.lock().unwrap();
+    let now_inst = Instant::now();
+    inner
+        .community_presence
+        .retain(|_, (at, _)| now_inst.duration_since(*at) < COMMUNITY_PRESENCE_TTL);
+    let rows: Vec<(String, String, String, bool, bool)> = inner
+        .accounts_db
+        .prepare(
+            "SELECT uv.user_id, a.display_name, a.user_color,
+                    COALESCE(uv.stealth, 0) != 0,
+                    EXISTS(SELECT 1 FROM developer_binding db WHERE db.user_id = uv.user_id)
+             FROM user_verification uv
+             INNER JOIN accounts a ON a.user_id = uv.user_id
              WHERE (uv.edu_verified != 0 AND uv.edu_university = ?1)
                 OR (uv.endorsed != 0 AND uv.endorsed_university = ?1)",
-            [uni],
-            |r| r.get(0),
         )
-        .unwrap_or(0);
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([uni], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+
+    let total = rows.len();
+    let mut online_count = 0usize;
+    let mut visible_members = Vec::new();
+    for (uid, display_name, user_color, db_stealth, is_admin) in rows {
+        let presence = inner.community_presence.get(&uid).copied();
+        let is_online = presence.is_some();
+        if is_online {
+            online_count += 1;
+        }
+        let is_stealth = db_stealth || presence.is_some_and(|(_, st)| st);
+        if !is_stealth {
+            visible_members.push(PoolMemberInfo {
+                user_id: uid,
+                display_name,
+                user_color,
+                academic_role: String::new(),
+                is_owner: false,
+                is_admin,
+                online: is_online,
+            });
+        }
+    }
+    visible_members.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.is_admin.cmp(&a.is_admin))
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
     Json(serde_json::json!({
         "university": uni,
-        "online": online.max(0),
-        "total": total.max(0),
+        "online": online_count,
+        "total": total,
+        "members": visible_members,
     }))
     .into_response()
 }
@@ -1636,7 +1730,8 @@ async fn handle_list_pools(State(cloud): State<CloudState>, headers: HeaderMap) 
         .map(|(_, acc)| load_verification_profile(&inner.accounts_db, &acc.user_id));
     let mut stmt = match inner.accounts_db.prepare(
         "SELECT p.id, p.title, p.description, p.university, p.department, p.discipline,
-                p.visibility, p.owner_id, p.owner_name, p.owner_edu_verified, p.created_at,
+                p.visibility, p.owner_id, p.owner_name, p.owner_edu_verified,
+                COALESCE(p.announcement, ''), p.created_at,
                 (SELECT COUNT(*) FROM public_pool_papers pp WHERE pp.pool_id = p.id)
          FROM public_pools p ORDER BY p.created_at DESC",
     ) {
@@ -1658,8 +1753,9 @@ async fn handle_list_pools(State(cloud): State<CloudState>, headers: HeaderMap) 
                 owner_name: r.get(8)?,
                 owner_edu_verified: r.get::<_, i64>(9)? != 0,
                 bg_image_path: String::new(),
-                created_at: r.get(10)?,
-                paper_count: r.get::<_, i64>(11)?.max(0) as usize,
+                announcement: r.get(10)?,
+                created_at: r.get(11)?,
+                paper_count: r.get::<_, i64>(12)?.max(0) as usize,
             })
         })
         .ok()
@@ -1739,6 +1835,7 @@ async fn handle_create_pool(
         owner_name: acc.display_name,
         owner_edu_verified: prof.edu_verified,
         bg_image_path: String::new(),
+        announcement: String::new(),
         paper_count: 0,
         created_at: ts,
     })

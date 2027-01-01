@@ -163,11 +163,16 @@ pub(crate) fn set_cache(db: &Connection, group: &str, hash: &str, path: &str) ->
 pub(crate) fn enqueue(db: &Connection, group: &str, payload: SyncPayload) -> Result<WsMessage> {
     let request_id = Uuid::new_v4().to_string();
     let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT INTO group_outbox(request_id,group_id,payload) VALUES(?1,?2,?3)",
-        params![request_id, group, json],
-    )
-    .map_err(err)?;
+    if db
+        .execute(
+            "INSERT INTO group_outbox(request_id,group_id,payload) VALUES(?1,?2,?3)",
+            params![request_id, group, json],
+        )
+        .map_err(err)?
+        != 1
+    {
+        return Err("未能加入本地队列".into());
+    }
     Ok(WsMessage::Submit {
         request_id,
         payload,

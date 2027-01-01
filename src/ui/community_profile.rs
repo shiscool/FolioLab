@@ -16,7 +16,7 @@ use crate::community::{
     MessageCategory, ProfileTab,
 };
 
-fn github_avatar_url(raw: &str) -> Option<String> {
+pub(super) fn github_avatar_url(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
     if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
         return None;
@@ -87,6 +87,54 @@ impl PaperApp {
         self.draw_profile_content(ctx, ui, p, is_zh, None, viewing.as_deref(), false);
     }
 
+    /// Best-effort public profile snapshot for another user from local community data.
+    pub(super) fn profile_snapshot_for_target(
+        &self,
+        target_user_id: Option<&str>,
+        display_name: &str,
+    ) -> VerificationProfile {
+        let mut pr = VerificationProfile::default();
+        if let Some(post) = self.community.posts.iter().find(|x| {
+            target_user_id == Some(x.author_id.as_str()) || x.author_name == display_name
+        }) {
+            pr.edu_verified = post.author_edu_verified;
+            pr.endorsed = post.author_endorsed;
+            pr.academic_role = post.author_role.clone();
+            if post.author_edu_verified {
+                pr.edu_university = post.author_university.clone();
+            } else if post.author_endorsed {
+                pr.endorsed_university = post.author_university.clone();
+            } else {
+                pr.self_university = post.author_university.clone();
+            }
+            return pr;
+        }
+        if let Some(pool) = self.community.pools.iter().find(|x| {
+            target_user_id == Some(x.owner_id.as_str()) || x.owner_name == display_name
+        }) {
+            pr.edu_verified = pool.owner_edu_verified;
+            if pool.owner_edu_verified {
+                pr.edu_university = pool.university.clone();
+            } else {
+                pr.self_university = pool.university.clone();
+            }
+            pr.self_department = pool.department.clone();
+            return pr;
+        }
+        if let Some((_, university, role)) = self
+            .community
+            .known_community_users()
+            .into_iter()
+            .find(|(name, _, _)| name == display_name)
+        {
+            pr.academic_role = role;
+            if !university.is_empty() {
+                pr.self_university = university;
+            }
+        }
+        pr
+    }
+
     /// Reusable GitHub-style Academic Profile body (used both in main Community Profile tab
     /// and inside standalone Detached Other-User Profile OS Windows).
     #[allow(clippy::too_many_arguments)]
@@ -150,34 +198,10 @@ impl PaperApp {
             } else if is_self {
                 self.community.profile.clone()
             } else {
-                let mut pr = VerificationProfile::default();
-                if let Some(post) = self.community.posts.iter().find(|x| {
-                    match_uid.as_deref() == Some(x.author_id.as_str())
-                        || x.author_name == display_name
-                }) {
-                    pr.edu_verified = post.author_edu_verified;
-                    pr.endorsed = post.author_endorsed;
-                    pr.academic_role = post.author_role.clone();
-                    if post.author_edu_verified {
-                        pr.edu_university = post.author_university.clone();
-                    } else if post.author_endorsed {
-                        pr.endorsed_university = post.author_university.clone();
-                    } else {
-                        pr.self_university = post.author_university.clone();
-                    }
-                } else if let Some(pool) = self.community.pools.iter().find(|x| {
-                    match_uid.as_deref() == Some(x.owner_id.as_str())
-                        || x.owner_name == display_name
-                }) {
-                    pr.edu_verified = pool.owner_edu_verified;
-                    if pool.owner_edu_verified {
-                        pr.edu_university = pool.university.clone();
-                    } else {
-                        pr.self_university = pool.university.clone();
-                    }
-                    pr.self_department = pool.department.clone();
-                }
-                pr
+                self.profile_snapshot_for_target(
+                    target_user_id.or(match_uid.as_deref()),
+                    &display_name,
+                )
             };
 
         let acting_as_visitor = !is_self || self.community.profile_preview_mode || detached_window;
@@ -1106,7 +1130,10 @@ impl PaperApp {
                                     &mut self.community.profile_readme_draft,
                                     &mut self.community.readme_editor_state,
                                     &media_dir,
+                                    "community_media",
                                     true,
+                                    true,
+                                    &[],
                                     editor_h,
                                 );
                             });

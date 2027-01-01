@@ -226,7 +226,7 @@ impl PaperApp {
             self.set_history_enabled(enabled);
         }
         if let Some((key, link)) = jump {
-            self.follow_source(&key, link);
+            self.follow_source_detached(&key, link);
             return;
         }
         if let Some(all) = clear {

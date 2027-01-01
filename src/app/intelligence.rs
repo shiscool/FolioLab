@@ -69,6 +69,8 @@ pub(super) struct PendingSummary {
 #[derive(Default)]
 pub(super) struct Intelligence {
     pub client: Client,
+    pub scope_target: String,
+    pub scope: ai::SendScope,
     pub remember: bool,
     pub history: history::History,
     pub models: Vec<String>,
@@ -501,6 +503,9 @@ impl Intelligence {
             .take(10)
             .map(|m| ai::AiChatMessage::plain(&m.role, m.content.clone()))
             .collect();
+        if !std::mem::take(&mut self.scope.history) {
+            history.clear();
+        }
         history.reverse();
         self.chat_history
             .push(ai::AiChatMessage::plain("user", q.clone()));
@@ -1081,6 +1086,38 @@ impl PaperApp {
         Ok(())
     }
 
+    /// Import a local Markdown file as the paper's saved summary document.
+    pub(super) fn import_summary_markdown_file(
+        &mut self,
+        paper_id: i64,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let metadata = fs::metadata(path).map_err(|e| format!("无法读取 Markdown 文件：{e}"))?;
+        if metadata.len() > 4 * 1024 * 1024 {
+            return Err("Markdown 文件过大（上限 4 MB）。".into());
+        }
+        let raw = fs::read_to_string(path).map_err(|e| format!("无法读取 Markdown 文件：{e}"))?;
+        let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        if content.trim().is_empty() {
+            return Err("导入的 Markdown 文件为空。".into());
+        }
+        self.save_paper_summary(paper_id, content)?;
+        if self.ai.summary_viewer_paper_id == Some(paper_id) {
+            self.ai.summary_viewer_draft = content.to_owned();
+            self.ai.summary_viewer_trace = None;
+            self.ai.summary_viewer_edit_mode = false;
+        }
+        self.set_notice(
+            NoticeKind::Success,
+            if self.language == Language::Chinese {
+                "已从本地导入 Markdown 总结。"
+            } else {
+                "Imported local Markdown summary."
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn confirm_pending_summary(&mut self) -> Result<(), String> {
         let Some(pending) = self.ai.pending_summary.clone() else {
             return Ok(());
@@ -1186,47 +1223,6 @@ impl PaperApp {
             },
         );
         Ok(())
-    }
-
-    /// One-time migration: extract legacy `【AI 论文总结】` blocks previously appended into
-    /// `papers.notes` into standalone `summaries/paper-{id}.md` files while preserving user notes.
-    pub(super) fn migrate_legacy_ai_summaries(&mut self) {
-        let rows: Vec<(i64, String)> = {
-            let Ok(mut stmt) = self
-                .db
-                .prepare("SELECT id, notes FROM papers WHERE notes LIKE '%【AI 论文总结】%'
-                    AND NOT EXISTS (SELECT 1 FROM ai_note_sources src WHERE src.paper_id = papers.id)")
-            else {
-                return;
-            };
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .ok()
-                .map(|iter| iter.flatten().collect())
-                .unwrap_or_default()
-        };
-        if rows.is_empty() {
-            return;
-        }
-        let dir = self.data_dir.join("summaries");
-        let _ = fs::create_dir_all(&dir);
-        for (pid, notes) in rows {
-            let Some(pos) = notes.find("【AI 论文总结】") else {
-                continue;
-            };
-            let before = notes[..pos].trim_end();
-            let summary_body = notes[pos..].trim();
-            if summary_body.is_empty() {
-                continue;
-            }
-            let path = self.summary_path(pid);
-            if path.exists() || fs::write(&path, summary_body).is_err() {
-                continue;
-            }
-            let _ = self
-                .db
-                .execute("UPDATE papers SET notes=?1 WHERE id=?2", params![before, pid]);
-        }
-        self.refresh_summary_index();
     }
 
     fn summary_trace(&self, paper_id: i64, text: &str) -> Option<crate::evidence::Trace> {

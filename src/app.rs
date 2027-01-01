@@ -200,9 +200,26 @@ pub(crate) struct DragPapers {
     pub source_collection: Option<i64>,
 }
 
+#[derive(Default)]
+struct ImportReport {
+    added: usize,
+    skipped: usize,
+    errors: Vec<String>,
+    trash: Vec<(i64, String, String)>,
+    collection: Option<i64>,
+}
+
 struct DedupPlan {
     scope: String,
-    groups: Vec<Vec<i64>>,
+    groups: Vec<DedupGroup>,
+    details: HashMap<i64, String>,
+}
+struct DedupGroup {
+    ids: Vec<i64>,
+    keep: i64,
+    recycle: HashSet<i64>,
+    exact: Option<String>,
+    reason: String,
 }
 
 #[derive(Clone)]
@@ -242,6 +259,7 @@ pub(crate) struct PaperApp {
     reader_tabs_left: Vec<reading::Reading>,
     reader_tabs_right: Vec<reading::Reading>,
     detached: Vec<(egui::ViewportId, reading::Reading, reading::WindowTabs)>,
+    focus_viewport: Option<egui::ViewportId>,
     reader_catalog_dirty: bool,
     reader_catalog: Vec<crate::reader::ReaderLibraryEntry>,
     pending_moves: Vec<PendingMove>,
@@ -251,6 +269,7 @@ pub(crate) struct PaperApp {
     workspace: workspace::Workspace,
     sources: sources::Sources,
     open_rx: Option<Receiver<Result<Paper, String>>>,
+    open_detached_pending: bool,
     ai: intelligence::Intelligence,
     lan: lan::Lan,
     community: crate::community::CommunityState,
@@ -302,6 +321,7 @@ pub(crate) struct PaperApp {
     update_downloading: bool,
     update_dl_progress: (u64, Option<u64>),
     update_dl_error: Option<String>,
+    backup_community: bool,
     restore_confirmation: bool,
     annotations: Vec<Annotation>,
     annotation_page: i64,
@@ -361,7 +381,8 @@ pub(crate) struct PaperApp {
     wordcraft_include_bib: bool,
     wordcraft_open_after: bool,
     ms_word_mode: MsWordInsertMode,
-    import_rx: Option<Receiver<Result<String, String>>>,
+    import_rx: Option<Receiver<Result<ImportReport, String>>>,
+    import_report: Option<ImportReport>,
     word_status: citation::WordStatus,
     inserting: bool,
     insert_rx: Option<Receiver<Result<InsertResult, String>>>,
@@ -372,6 +393,8 @@ pub(crate) struct PaperApp {
     batch_enrich_scope: BatchEnrichScope,
     batch_enrich_skip_complete: bool,
     notes_preview_mode: bool,
+    notes_editor_state: crate::markdown_editor::MarkdownEditorState,
+    notes_editor_paper_id: Option<i64>,
     citation_history: Vec<CitationHistoryItem>,
     reader_prefs: crate::reader::ReaderPrefs,
     applied_theme_mode: Option<(bool, AccentPreset)>,
@@ -405,7 +428,6 @@ impl PaperApp {
         let db = Connection::open(data_dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
         database::initialize(&db)?;
         crate::updater::cleanup_stale_update_files();
-        Self::migrate_legacy_pdf_filenames(&db, &data_dir);
 
         let identity = database::identity(&db)?;
         let community = crate::community::CommunityState::open_store(&data_dir, &identity.user_id);
@@ -420,6 +442,7 @@ impl PaperApp {
             reader_catalog_dirty: true,
             reader_catalog: Vec::new(),
             detached: Vec::new(),
+            focus_viewport: None,
             pending_moves: Vec::new(),
             redo_moves: Vec::new(),
             search_open: false,
@@ -427,6 +450,7 @@ impl PaperApp {
             workspace: workspace::Workspace::default(),
             sources: sources::Sources::default(),
             open_rx: None,
+            open_detached_pending: false,
             ai: intelligence::Intelligence::load(&db),
             lan: lan::Lan::default(),
             community,
@@ -481,6 +505,7 @@ impl PaperApp {
             update_downloading: false,
             update_dl_progress: (0, None),
             update_dl_error: None,
+            backup_community: false,
             restore_confirmation: false,
             annotations: Vec::new(),
             annotation_page: 1,
@@ -549,6 +574,7 @@ impl PaperApp {
             wordcraft_open_after: true,
             ms_word_mode: MsWordInsertMode::MergedCitation,
             import_rx: None,
+            import_report: None,
             word_status: citation::WordStatus::default(),
             inserting: false,
             insert_rx: None,
@@ -559,12 +585,14 @@ impl PaperApp {
             batch_enrich_scope: BatchEnrichScope::All,
             batch_enrich_skip_complete: true,
             notes_preview_mode: true,
+            notes_editor_state: crate::markdown_editor::MarkdownEditorState::default(),
+            notes_editor_paper_id: None,
             citation_history: Vec::new(),
             reader_prefs: crate::reader::ReaderPrefs::default(),
         };
         app.load_prefs();
         app.load_citation_history();
-        app.migrate_legacy_ai_summaries();
+        app.refresh_summary_index();
         app.reload()?;
         app.select_for_edit(app.papers.first().cloned())?;
         if let Err(err) = app.start_workspace_restore() {

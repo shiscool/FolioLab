@@ -92,6 +92,7 @@ impl PaperApp {
             return Err("该文献尚未关联 PDF 附件。".into());
         }
         self.open_rx = None;
+        self.open_detached_pending = false;
         if valid_hash(&paper.file_hash) {
             return self.open_private_reader(paper);
         }
@@ -99,6 +100,33 @@ impl PaperApp {
         let mut paper = paper.clone();
         let (tx, rx) = mpsc::channel();
         self.open_rx = Some(rx);
+        self.set_notice(NoticeKind::Info, "正在识别 PDF 文件…");
+        std::thread::spawn(move || {
+            let result = pdf_tools::file_hash(Path::new(&paper.pdf_path)).map(|hash| {
+                paper.file_hash = hash;
+                paper
+            });
+            let _ = tx.send(result);
+        });
+        Ok(())
+    }
+
+    /// Open a personal-library paper in its own OS window. All UI entry points
+    /// use this path; `open_paper` remains for the in-window tab restoration
+    /// and legacy workspace snapshots.
+    pub(super) fn open_paper_detached(&mut self, paper: &Paper) -> Result<(), String> {
+        if paper.pdf_path.trim().is_empty() {
+            return Err("该文献尚未关联 PDF 附件。".into());
+        }
+        self.open_rx = None;
+        if valid_hash(&paper.file_hash) {
+            self.open_detached_pending = false;
+            return self.open_private_reader_detached(paper);
+        }
+        let mut paper = paper.clone();
+        let (tx, rx) = mpsc::channel();
+        self.open_rx = Some(rx);
+        self.open_detached_pending = true;
         self.set_notice(NoticeKind::Info, "正在识别 PDF 文件…");
         std::thread::spawn(move || {
             let result = pdf_tools::file_hash(Path::new(&paper.pdf_path)).map(|hash| {
@@ -121,6 +149,7 @@ impl PaperApp {
             Err(_) => Err("无法读取 PDF 文件".into()),
         };
         self.open_rx = None;
+        let detached = std::mem::take(&mut self.open_detached_pending);
         let result = result.and_then(|paper| {
             let changed = self
                 .db
@@ -132,7 +161,11 @@ impl PaperApp {
             if changed == 0 {
                 return Err("文献记录已改变，请重新选择。".into());
             }
-            self.open_private_reader(&paper)
+            if detached {
+                self.open_private_reader_detached(&paper)
+            } else {
+                self.open_private_reader(&paper)
+            }
         });
         if let Err(err) = result {
             self.set_notice(NoticeKind::Error, err);
@@ -295,12 +328,7 @@ impl PaperApp {
         None
     }
 
-    fn open_private_reader(&mut self, paper: &Paper) -> Result<(), String> {
-        if let Some(existing_idx) = self.find_open_tab_by_paper(paper.id, &paper.file_hash) {
-            self.switch_reader_tab(existing_idx);
-            self.notice.clear();
-            return Ok(());
-        }
+    fn build_private_reader(&mut self, paper: &Paper) -> Result<Reading, String> {
         let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
         let keep_left_tab = self
             .reader
@@ -333,6 +361,24 @@ impl PaperApp {
             redo_stack: Vec::new(),
         };
         reader.bookmarks(&self.db, &self.identity.user_id, None)?;
+        Ok(reader)
+    }
+
+    pub(super) fn push_detached_reader(&mut self, reading: Reading) -> egui::ViewportId {
+        let id = egui::ViewportId::from_hash_of(("detached_reader", uuid::Uuid::new_v4()));
+        self.detached
+            .push((id, reading, WindowTabs::default()));
+        self.focus_viewport = Some(id);
+        id
+    }
+
+    fn open_private_reader(&mut self, paper: &Paper) -> Result<(), String> {
+        if let Some(existing_idx) = self.find_open_tab_by_paper(paper.id, &paper.file_hash) {
+            self.switch_reader_tab(existing_idx);
+            self.notice.clear();
+            return Ok(());
+        }
+        let reader = self.build_private_reader(paper)?;
         let previous_group = self.current_group_tab();
         if let Some(prev) = self.reader.take() {
             self.reader_tabs_left.push(prev);
@@ -340,6 +386,25 @@ impl PaperApp {
         self.reader = Some(reader);
         self.reader_hidden = false;
         self.update_tab_presence(previous_group);
+        self.notice.clear();
+        Ok(())
+    }
+
+    pub(super) fn open_private_reader_detached(&mut self, paper: &Paper) -> Result<(), String> {
+        let existing = self.detached.iter().find_map(|(id, reader, _)| {
+            (reader.personal_id == Some(paper.id)
+                || (reader.personal_id.is_some()
+                    && !paper.file_hash.is_empty()
+                    && reader.view.paper_sha256.eq_ignore_ascii_case(&paper.file_hash)))
+                .then_some(*id)
+        });
+        if let Some(id) = existing {
+            self.focus_viewport = Some(id);
+            self.notice.clear();
+            return Ok(());
+        }
+        let reader = self.build_private_reader(paper)?;
+        self.push_detached_reader(reader);
         self.notice.clear();
         Ok(())
     }
@@ -474,6 +539,7 @@ impl PaperApp {
         let reading = self.community_reader(paper_id, title, hash, path)?;
         // Open in a dedicated standalone Reader window so the user stays seamlessly in the Community window too
         let vp_id = egui::ViewportId::from_hash_of(("community_pdf_reader", pdf_path, now()));
+        self.focus_viewport = Some(vp_id);
         self.detached.push((vp_id, reading, WindowTabs::default()));
         Ok(())
     }
@@ -483,27 +549,51 @@ impl PaperApp {
         self.mark_read(paper)
     }
 
-    pub(super) fn draw_detached(&mut self, ctx: &egui::Context, p: &ThemePalette, zh: bool) {
+    pub(super) fn draw_detached(&mut self, ctx: &egui::Context, _p: &ThemePalette, zh: bool) {
         if self.detached.is_empty() {
             return;
         }
         let main = self.reader.take();
         let hidden = self.reader_hidden;
+        let focus_id = self.focus_viewport.take();
+        let dark = self.dark_mode;
+        let accent = self.accent_preset;
         for (id, doc, mut tabs) in std::mem::take(&mut self.detached) {
             tabs.swap_with(self);
             let builder = egui::ViewportBuilder::default()
                 .with_title(&doc.view.paper_title)
+                .with_decorations(false)
+                .with_transparent(false)
                 .with_inner_size([1040., 800.])
                 .with_min_inner_size([720., 480.]);
             self.reader = Some(doc);
             self.reader_hidden = false;
             ctx.show_viewport_immediate(id, builder, |child, _| {
+                let theme_key = egui::Id::new(("detached_reader_theme", id));
+                let prev_theme = child
+                    .data(|d| d.get_temp::<(bool, crate::theme::AccentPreset)>(theme_key));
+                let cp = if prev_theme != Some((dark, accent)) {
+                    child.data_mut(|d| d.insert_temp(theme_key, (dark, accent)));
+                    crate::theme::apply_theme_with_accent(child, dark, accent)
+                } else {
+                    ThemePalette::for_mode_with_accent(dark, accent)
+                };
+                child
+                    .layer_painter(egui::LayerId::background())
+                    .rect_filled(child.screen_rect(), 0.0, cp.canvas);
+                crate::win_hooks::sync_window_and_flush_emojis(child);
+                crate::theme::handle_window_resize_edges(child);
+                if focus_id == Some(id) {
+                    child.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    child.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    child.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 if child.input(|i| i.viewport().close_requested()) {
                     self.reader = None;
                 } else {
                     self.poll_reader_open(child);
                     self.poll_source(child);
-                    self.reader_ui(child, p, zh);
+                    self.reader_ui(child, &cp, zh);
                 }
             });
             tabs.swap_with(self);
@@ -653,6 +743,7 @@ impl PaperApp {
                 block_reader_keys: self.show_settings_modal || self.ai.history.open,
                 ai_ready,
                 ai_busy,
+                ai_endpoint: &self.ai.client.config.base_url,
                 ai_model,
                 ai_reasoning_effort: &self.ai.client.config.reasoning_effort,
                 ai_models: &display_models,
@@ -689,11 +780,59 @@ impl PaperApp {
                     self.split_reader = None;
                 }
             }
-            let action = reader.view.show(ctx, p, is_zh, data, reference);
+            let view = &mut reader.view;
+            let target = view.group_id.as_ref().map(|g| {
+                serde_json::json!([
+                    self.cloud_server_addr,
+                    group_identity.user_id,
+                    g,
+                    view.room_id,
+                    view.paper_sha256
+                ])
+                .to_string()
+            });
+            if view.draft_target != target {
+                let saved = target.as_ref().and_then(|key| {
+                    self.db
+                        .query_row(
+                            "SELECT draft FROM reading_drafts WHERE target=?1",
+                            [key],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                });
+                (view.chat_draft, view.chat_ref_page, view.chat_ref_ann_id) = saved
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                view.draft_target = target;
+            }
+            let before = (
+                view.chat_draft.clone(),
+                view.chat_ref_page,
+                view.chat_ref_ann_id.clone(),
+            );
+            let action = view.show(ctx, p, is_zh, data, reference);
+            if let Some(target) = &view.draft_target {
+                let after = (&view.chat_draft, view.chat_ref_page, &view.chat_ref_ann_id);
+                if after != (&before.0, before.1, &before.2) {
+                    let result = if after.0.is_empty() && after.1.is_none() && after.2.is_none() {
+                        self.db
+                            .execute("DELETE FROM reading_drafts WHERE target=?1", [target])
+                    } else {
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO reading_drafts VALUES(?1,?2)",
+                            params![target, serde_json::json!(after).to_string()],
+                        )
+                    };
+                    if let Err(err) = result {
+                        self.notice = format!("讨论草稿保存失败：{err}");
+                    }
+                }
+            }
             (action, reader_sha, reader_paper_key)
         };
         if let Some(link) = action.source_link.take() {
-            self.follow_source(&reader_paper_key, link);
+            self.follow_source_detached(&reader_paper_key, link);
         }
         if action.show_ai_history || action.clear_ai_chat {
             self.show_history(&reader_paper_key, action.clear_ai_chat);
@@ -776,25 +915,19 @@ impl PaperApp {
                 reader.view.right_tab = crate::reader::ReaderRightTab::AskAi;
             }
             if self.ai.job.is_none() {
+                let scope = self
+                    .reader
+                    .as_mut()
+                    .map(|r| std::mem::take(&mut r.view.ai_scope))
+                    .unwrap_or_default();
                 let ctx_text = if let Some(reader) = self.reader.as_ref() {
-                    let mut ctx_parts = vec![format!(
-                        "当前正在阅读第 {} 页\n论文标题：{}",
-                        reader.view.current_page + 1,
-                        reader.view.paper_title
-                    )];
-                    if let Some(paper) =
-                        reader.personal_id.and_then(|id| self.reader_paper(id).ok())
+                    self.ai.scope.history = scope.history;
+                    let mut ctx_parts = Vec::new();
+                    if let Some(paper) = reader
+                        .personal_id
+                        .filter(|_| scope.notes)
+                        .and_then(|id| self.reader_paper(id).ok())
                     {
-                        if !paper.authors.trim().is_empty() {
-                            ctx_parts.push(format!("作者：{}", paper.authors));
-                        }
-                        if !paper.journal.trim().is_empty() || !paper.year.trim().is_empty() {
-                            ctx_parts
-                                .push(format!("期刊/年份：{} ({})", paper.journal, paper.year));
-                        }
-                        if !paper.abstract_text.trim().is_empty() {
-                            ctx_parts.push(format!("摘要：{}", paper.abstract_text));
-                        }
                         if !paper.notes.trim().is_empty() {
                             ctx_parts.push(format!("个人笔记：{}", paper.notes));
                         }
@@ -802,7 +935,7 @@ impl PaperApp {
                     let ann_lines: Vec<String> = reader
                         .annotations
                         .iter()
-                        .filter(|a| a.deleted_at.is_none())
+                        .filter(|a| scope.annotations && a.deleted_at.is_none())
                         .take(12)
                         .map(|a| {
                             format!(
@@ -820,7 +953,11 @@ impl PaperApp {
                 } else {
                     String::new()
                 };
-                let pdf_path = self.reader.as_ref().map(|r| r.view.pdf_path.clone());
+                let pdf_path = self
+                    .reader
+                    .as_ref()
+                    .filter(|_| scope.pdf)
+                    .map(|r| r.view.pdf_path.clone());
                 self.ask_with_history(reader_paper_key, ctx_text, pdf_path, question);
             } else {
                 self.set_notice(NoticeKind::Error, "已有 AI 任务正在进行。");
@@ -844,7 +981,7 @@ impl PaperApp {
         }
     }
 
-    fn update_reading_page(&mut self, id: i64, page: usize) -> Result<(), String> {
+    pub(super) fn update_reading_page(&mut self, id: i64, page: usize) -> Result<(), String> {
         self.db
             .execute(
                 "UPDATE papers SET current_page=?1 WHERE id=?2",

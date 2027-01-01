@@ -491,11 +491,6 @@ impl ReaderState {
                         {
                             action.to_library = true;
                         }
-                        if secondary_button(ui, p, if is_zh { "独立窗口" } else { "Pop out" })
-                            .clicked()
-                        {
-                            action.detach = true;
-                        }
                     }
                     ui.menu_button(if is_zh { "分屏" } else { "Split" }, |ui| {
                         ui.set_max_width(350.);
@@ -688,9 +683,7 @@ impl ReaderState {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ctx.viewport_id() == egui::ViewportId::ROOT {
-                            crate::theme::window_controls(ui, ctx, p);
-                        }
+                        crate::theme::window_controls(ui, ctx, p);
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(2.0);

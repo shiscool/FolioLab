@@ -59,11 +59,19 @@ fn expect_highlight(app: &mut PaperApp, ctx: &egui::Context, page: usize, expect
     let color = crate::reader::hex_to_color32("#69D7C0", 82);
     loop {
         let output = frame(app, ctx, vec![]);
-        if let Some(reader) = app
+        let active = app
             .reader
             .as_ref()
             .filter(|_| app.sources.pending.is_none() && !app.reader_hidden)
-        {
+            .or_else(|| {
+                (app.sources.pending.is_none()).then(|| {
+                    app.detached
+                        .iter()
+                        .map(|(_, reader, _)| reader)
+                        .find(|reader| reader.view.source.is_some())
+                })?
+            });
+        if let Some(reader) = active {
             if let Some(mark) = &reader.view.source {
                 assert_eq!(mark.page, page - 1);
                 assert_eq!(mark.excerpt, expected);
@@ -138,7 +146,7 @@ fn click_late_source_from_library_opens_correct_document_and_restores_reference_
     frame(&mut app, &ctx, vec![]);
     click_label(&mut app, &ctx, "[p.22]");
     expect_highlight(&mut app, &ctx, 22, "TailMarker SPAD Calibration");
-    assert_eq!(app.reader.as_ref().unwrap().personal_id, Some(1));
+    assert_eq!(app.detached.last().unwrap().1.personal_id, Some(1));
     assert_eq!(app.selected.as_ref().unwrap().notes, "Keep my draft");
     assert_eq!(app.selected.as_ref().unwrap().current_page, 22);
     frame(
@@ -146,7 +154,6 @@ fn click_late_source_from_library_opens_correct_document_and_restores_reference_
         &ctx,
         vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
     );
-    assert!(app.reader.as_ref().unwrap().view.source.is_none());
     app.checkpoint_form().unwrap();
     drop(app);
 
@@ -168,10 +175,10 @@ fn click_late_source_from_library_opens_correct_document_and_restores_reference_
     assert!(app.ai.history.rows[0].trace.is_some());
     click_label(&mut app, &ctx, "[p.22]");
     expect_highlight(&mut app, &ctx, 22, "TailMarker SPAD Calibration");
-    assert_eq!(app.reader.as_ref().unwrap().personal_id, Some(1));
+    assert_eq!(app.detached.last().unwrap().1.personal_id, Some(1));
     assert_eq!(app.selected.as_ref().unwrap().id, 2);
     assert!(!app.ai.history.open);
-    assert_eq!(app.reader_tab_count(), 1);
+    assert_eq!(app.detached.len(), 1);
 }
 
 #[test]
@@ -757,6 +764,8 @@ fn note_inline_link_preserves_selection_and_ignores_typed_page_numbers() {
         "page label did not open"
     );
     expect_highlight(&mut app, &ctx, 22, "TailMarker SPAD Calibration");
+    assert!(app.reader.is_none(), "notes links must not replace the library");
+    assert_eq!(app.detached.len(), 1);
 }
 
 #[test]
@@ -921,6 +930,149 @@ fn markdown_preview_discard_save_reopen_and_edit_keep_only_verified_sources() {
 }
 
 #[test]
+fn saved_summary_modal_imports_local_markdown_file() {
+    let dir = TestProfile::create();
+    let mut app = dir.open();
+    app.language = Language::Chinese;
+    let paper = add(&mut app, "search-long.pdf", 1);
+    app.select_for_edit(Some(paper.clone())).unwrap();
+    answer_from(&mut app, "TailMarker SPAD Calibration", 22);
+    app.summarize(paper);
+    drain_chat(&mut app);
+    app.confirm_pending_summary().unwrap();
+    app.open_summary_viewer(1);
+    let ctx = egui::Context::default();
+    let shown = wait_frame(&mut app, &ctx, |output| {
+        let labels = labels(output);
+        labels.iter().any(|label| label.trim() == "导入")
+            && labels.iter().any(|label| label.trim() == "删除总结")
+    });
+    let modal_labels = labels(&shown);
+    assert!(modal_labels.iter().any(|label| label.trim() == "导入"));
+    assert!(!modal_labels.iter().any(|label| label.trim() == "插入"));
+    assert!(!modal_labels
+        .iter()
+        .any(|label| label.contains("复制 Markdown")));
+    let source = dir.0.join("imported-summary.md");
+    fs::write(&source, "\u{feff}# 导入的总结\n\n来自本地 Markdown。").unwrap();
+    app.import_summary_markdown_file(1, &source).unwrap();
+    let imported = "# 导入的总结\n\n来自本地 Markdown。";
+    assert_eq!(app.ai.summary_viewer_draft, imported);
+    assert_eq!(app.read_paper_summary(1).unwrap(), imported);
+    assert!(app.selected.as_ref().unwrap().notes.is_empty());
+    drop(app);
+    let reopened = dir.open();
+    assert_eq!(reopened.read_paper_summary(1).unwrap(), imported);
+}
+
+#[test]
+fn multi_select_context_menu_batches_actions_and_disables_single_only_items() {
+    let dir = TestProfile::create();
+    let mut app = dir.open();
+    app.language = Language::Chinese;
+    app.show_details_panel = false;
+    app.show_settings_modal = false;
+    let first = add(&mut app, "two-pages.pdf", 1);
+    let _second = add(&mut app, "search-long.pdf", 2);
+    app.selected_ids = HashSet::from([1, 2]);
+    app.selection_group = app.selected_collection;
+    let ctx = egui::Context::default();
+    let _ = frame(&mut app, &ctx, vec![]);
+    let output = frame(&mut app, &ctx, vec![]);
+    let title_pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == first.title => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("first paper title is visible");
+    let secondary = |pressed| {
+        vec![
+            egui::Event::PointerMoved(title_pos),
+            egui::Event::PointerButton {
+                pos: title_pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let _ = frame(&mut app, &ctx, secondary(true));
+    let _ = frame(&mut app, &ctx, secondary(false));
+    let menu = frame(&mut app, &ctx, vec![]);
+    let menu_labels = labels(&menu);
+    assert!(
+        menu_labels
+            .iter()
+            .any(|label| label.trim() == "上传 2 篇到公开文库…"),
+        "{menu_labels:?}"
+    );
+    assert!(
+        menu_labels
+            .iter()
+            .all(|label| !label.contains("分享到群组")),
+        "{menu_labels:?}"
+    );
+    let item_pos = |label: &str| {
+        menu.shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().trim() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing context item {label}"))
+    };
+    let open_pos = item_pos("打开 PDF");
+    let _ = frame(&mut app, &ctx, vec![egui::Event::PointerMoved(open_pos)]);
+    let _ = frame(&mut app, &ctx, pointer(open_pos, true));
+    let _ = frame(&mut app, &ctx, pointer(open_pos, false));
+    assert!(
+        app.reader.is_none(),
+        "open PDF must stay disabled while multiple papers are selected"
+    );
+    let _ = frame(
+        &mut app,
+        &ctx,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    app.selected_ids = HashSet::from([1, 2]);
+    app.selection_group = app.selected_collection;
+    let _ = frame(&mut app, &ctx, secondary(true));
+    let _ = frame(&mut app, &ctx, secondary(false));
+    let menu = frame(&mut app, &ctx, vec![]);
+    let trash_pos = menu
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().trim() == "移入回收站" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("move to trash context item");
+    let _ = frame(&mut app, &ctx, vec![egui::Event::PointerMoved(trash_pos)]);
+    let _ = frame(&mut app, &ctx, pointer(trash_pos, true));
+    let _ = frame(&mut app, &ctx, pointer(trash_pos, false));
+    assert!(app.papers.is_empty(), "both selected papers must be trashed");
+    assert!(app.selected_ids.is_empty());
+    assert_eq!(
+        app.db
+            .query_row(
+                "SELECT COUNT(*) FROM papers WHERE deleted_at IS NOT NULL",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn community_citations_and_private_bookmarks_never_redirect_to_a_personal_copy() {
     use crate::database::bookmarks::{Bookmark, Change};
     let dir = TestProfile::create();
@@ -1039,4 +1191,80 @@ fn explicitly_appended_plain_summary_is_not_migrated_away_on_restart() {
     assert!(!app.summary_path(1).exists());
     app.sources.notes.refresh(&app.db, &p).unwrap();
     assert!(app.sources.notes.visible.is_empty());
+}
+
+#[test]
+fn personal_notes_use_the_shared_notion_editor_without_undo_summary() {
+    let dir = TestProfile::create();
+    let mut app = dir.open();
+    app.language = Language::Chinese;
+    app.app_mode = AppMode::Details;
+    app.show_details_panel = true;
+    let paper = add(&mut app, "two-pages.pdf", 1);
+    app.select_for_edit(Some(paper)).unwrap();
+    app.selected.as_mut().unwrap().notes = "笔记内容".into();
+    app.ai.last_summary_undo = Some((1, None));
+    app.notes_preview_mode = false;
+    let ctx = egui::Context::default();
+    let shown = wait_frame(&mut app, &ctx, |output| {
+        labels(output)
+            .iter()
+            .any(|label| label.contains("区块菜单"))
+    });
+    let shown_labels = labels(&shown);
+    assert!(shown_labels.iter().any(|label| label.contains("笔记内容")));
+    assert!(shown_labels.iter().any(|label| label.contains("区块菜单")));
+    assert!(!shown_labels.iter().any(|label| label.contains("撤销总结")));
+    assert!(!shown_labels.iter().any(|label| label.contains("插附件")));
+}
+
+#[test]
+fn slash_key_opens_the_block_menu_and_inserts_a_heading_in_notes() {
+    let dir = TestProfile::create();
+    let mut app = dir.open();
+    app.language = Language::Chinese;
+    app.app_mode = AppMode::Details;
+    app.show_details_panel = true;
+    let paper = add(&mut app, "two-pages.pdf", 1);
+    app.select_for_edit(Some(paper)).unwrap();
+    app.selected.as_mut().unwrap().notes.clear();
+    app.notes_preview_mode = false;
+    let ctx = egui::Context::default();
+    let output = frame(&mut app, &ctx, vec![]);
+    let hint_pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text().contains("输入 / 打开区块菜单") =>
+            {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("notes editor hint");
+    let _ = frame(&mut app, &ctx, vec![egui::Event::PointerMoved(hint_pos)]);
+    let _ = frame(&mut app, &ctx, pointer(hint_pos, true));
+    let _ = frame(&mut app, &ctx, pointer(hint_pos, false));
+    let _ = frame(&mut app, &ctx, vec![egui::Event::Text("/".into())]);
+    let menu = wait_frame(&mut app, &ctx, |output| {
+        labels(output)
+            .iter()
+            .any(|label| label.trim() == "一级标题")
+    });
+    let menu_labels = labels(&menu);
+    assert!(menu_labels.iter().any(|label| label.trim() == "一级标题"));
+    assert!(menu_labels.iter().any(|label| label.trim() == "无序列表"));
+    let _ = frame(
+        &mut app,
+        &ctx,
+        vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+    );
+    let _ = frame(
+        &mut app,
+        &ctx,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    let _ = frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.selected.as_ref().unwrap().notes, "# ");
 }

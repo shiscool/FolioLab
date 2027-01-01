@@ -39,16 +39,7 @@ impl PaperApp {
                                 (
                                     format!("paper:{}", paper.id),
                                     paper.title.clone(),
-                                    format!(
-                                        "标题：{}\n作者：{}\n期刊/会议：{}\n年份：{}\nDOI：{}\n摘要：{}\n笔记：{}",
-                                        paper.title,
-                                        paper.authors,
-                                        paper.journal,
-                                        paper.year,
-                                        paper.doi,
-                                        paper.abstract_text,
-                                        paper.notes
-                                    ),
+                                    paper.notes.clone(),
                                     (!paper.pdf_path.trim().is_empty())
                                         .then(|| PathBuf::from(&paper.pdf_path)),
                                 )
@@ -142,12 +133,10 @@ impl PaperApp {
         let mut append_summary = false;
         let mut confirm_summary = false;
         let mut discard_summary = false;
-        let mut undo_summary = false;
         let mut summary = None;
         let is_dirty = self.selected_is_dirty();
         let has_batch_running = self.batch_enrich.is_some();
         let pending_summary_clone = self.ai.pending_summary.clone();
-        let last_summary_undo_id = self.ai.last_summary_undo.as_ref().map(|(pid, _)| *pid);
         let collection_labels: Vec<_> = self
             .collection_tree(None)
             .into_iter()
@@ -435,9 +424,9 @@ impl PaperApp {
                     Some("请检查论文内容或正在运行的任务"),
                 )
                 .on_hover_text(if is_zh {
-                    "读取整篇 PDF 正文，生成独立 Markdown 总结文档（预览后可确认保存或撤销）"
+                    "读取整篇 PDF 正文，生成一份独立 Markdown 总结文档（长论文会分段读取并定位原文；预览后可确认保存、插入笔记或撤销）"
                 } else {
-                    "Read full PDF text and generate a standalone Markdown summary with confirm/undo"
+                    "Read the full PDF and produce one standalone Markdown summary (long papers are read in parts to locate sources; preview, save, insert into notes or undo)"
                 })
                 .clicked()
                 {
@@ -455,16 +444,8 @@ impl PaperApp {
                         open_summary_id = Some(paper.id);
                     }
                 }
-                if last_summary_undo_id == Some(paper.id)
-                    && pending_summary_clone.as_ref().map(|item| item.paper_id) != Some(paper.id)
-                {
-                    if compact_button(ui, &p, if is_zh { "撤销总结" } else { "Undo MD" })
-                        .clicked()
-                    {
-                        undo_summary = true;
-                    }
-                }
                 if !paper.notes.trim().is_empty() {
+                    if let Err(e)=crate::markdown_editor::export_button(ui,&p,&self.data_dir,&paper.notes,false){note_error=Some(e);}
                     if compact_button(
                         ui,
                         &p,
@@ -577,59 +558,72 @@ impl PaperApp {
                     ui.add_space(4.0);
                 }
             }
-            // Fixed-max-height scrollable Personal Notes (Markdown preview or edit)
-            egui::Frame::NONE
-                .fill(p.surface_input)
-                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width((input_w - 12.0).max(160.0));
-                    egui::ScrollArea::vertical()
-                        .id_salt(("notes_scroll", paper.id))
-                        .max_height(150.0)
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            let editor =
-                                if self.notes_preview_mode && !paper.notes.trim().is_empty() {
-                                    crate::theme::render_markdown_notes(ui, &p, &paper.notes);
-                                    None
-                                } else {
-                                    Some(
-                                        egui::TextEdit::multiline(&mut paper.notes)
-                                            .frame(false)
-                                            .desired_width(ui.available_width())
-                                            .desired_rows(4)
-                                            .hint_text(if is_zh {
-                                                "记录想法、摘录和后续问题…"
-                                            } else {
-                                                "Ideas, quotes, and follow-up questions…"
-                                            })
-                                            .show(ui),
-                                    )
-                                };
-                            match self.sources.notes.refresh(&self.db, paper) {
-                                Ok(()) => {
-                                    let notes = &self.sources.notes;
-                                    let inline = editor.as_ref().and_then(|output| {
-                                        crate::evidence::ui::inline_notes(
-                                            ui,
-                                            &p,
-                                            is_zh,
-                                            output,
-                                            &notes.inline,
-                                        )
-                                    });
-                                    let below =
-                                        crate::evidence::ui::notes(ui, &p, is_zh, &notes.visible);
-                                    if let Some(link) = inline.or(below) {
-                                        jump = Some((format!("paper:{}", paper.id), link));
-                                    }
-                                }
-                                Err(e) => note_error = Some(e),
-                            }
-                        });
-                });
+            // Personal Notes share the same Notion-style Markdown editor as
+            // public-library posts and the profile README.
+            let note_refresh = self.sources.notes.refresh(&self.db, paper);
+            let inline_marks = self.sources.notes.inline.clone();
+            let notes_have_content = !paper.notes.trim().is_empty();
+            if self.notes_preview_mode && notes_have_content {
+                egui::Frame::NONE
+                    .fill(p.canvas)
+                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((input_w - 12.0).max(160.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt(("notes_scroll", paper.id))
+                            .max_height(180.0)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                let ctx = ui.ctx().clone();
+                                crate::theme::render_markdown_rich(
+                                    &ctx,
+                                    ui,
+                                    &p,
+                                    &paper.notes,
+                                    Some(&mut self.community.media_cache),
+                                );
+                            });
+                    });
+            } else {
+                if self.notes_editor_paper_id != Some(paper.id) {
+                    self.notes_editor_state.reset(&paper.notes);
+                    self.notes_editor_paper_id = Some(paper.id);
+                }
+                let media_dir = self.data_dir.join("papers/note_media");
+                let ctx = ui.ctx().clone();
+                let edited = crate::markdown_editor::show_markdown_editor(
+                    &ctx,
+                    ui,
+                    &p,
+                    &format!("personal_notes_{}", paper.id),
+                    &mut paper.notes,
+                    &mut self.notes_editor_state,
+                    &media_dir,
+                    "papers/note_media",
+                    true,
+                    is_zh,
+                    &inline_marks,
+                    170.0,
+                );
+                if let Some(link) = edited.source_link {
+                    jump = Some((format!("paper:{}", paper.id), link));
+                }
+            }
+            match note_refresh {
+                Ok(()) => {
+                    let notes = &self.sources.notes;
+                    if let Some(link) =
+                        crate::evidence::ui::notes(ui, &p, is_zh, &notes.visible)
+                    {
+                        jump = Some((format!("paper:{}", paper.id), link));
+                    }
+                }
+                Err(e) => note_error = Some(e),
+            }
             ui.label(
                 egui::RichText::new(tr(self.language, "abstract"))
                     .size(TEXT_SM)
@@ -765,7 +759,7 @@ impl PaperApp {
                 });
         }
         if let Some((key, link)) = jump {
-            self.follow_source(&key, link);
+            self.follow_source_detached(&key, link);
         }
         if let Some(e) = note_error {
             self.set_notice(NoticeKind::Error, e);
@@ -785,11 +779,6 @@ impl PaperApp {
         }
         if discard_summary {
             self.discard_pending_summary();
-        }
-        if undo_summary {
-            if let Err(err) = self.undo_last_summary() {
-                self.set_notice(NoticeKind::Error, err);
-            }
         }
         if let Some(pid) = open_summary_id {
             self.open_summary_viewer(pid);

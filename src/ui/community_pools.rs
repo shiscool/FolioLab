@@ -1,18 +1,454 @@
 //! Public library pools, contributed papers and discussion.
 use super::*;
-use crate::collab::community_proto::{PublicPool, PublicPoolPaper};
+use crate::collab::community_proto::{PoolMemberInfo, PublicPool, PublicPoolPaper};
 use crate::community::{
     attachment_input_with_ctrl_enter, attachment_previews, clean_pool_journal, compute_crop_uv,
     format_authors_first_and_corr, format_short_time, paint_pool_emblem,
     paint_university_background, pool_card_wallpaper, pool_image_wallpaper, remaining_time_label,
-    BlogSubTab, CommunitySettingsTab, CommunityTab, FilePickTarget, LightboxTarget, PoolFilter,
-    PoolSort,
+    BlogSubTab, CommunitySettingsTab, CommunityTab, FilePickTarget, LightboxTarget, MessageCategory,
+    PoolFilter, PoolSort,
 };
 use crate::theme::{
     aligned_dropdown, apply_context_menu_style, compact_button_state, ctx_menu_danger,
-    ctx_menu_item, ctx_submenu, dialog_escape, field_label_fixed, form_enter, modal_window,
-    row_centered, status_pill,
+    ctx_menu_item, ctx_menu_sep, ctx_submenu, dialog_escape, field_label_fixed, form_enter,
+    modal_window, row_centered, status_pill,
 };
+
+enum MemberAction {
+    Message(String),
+    Mention(String),
+    Poke(String),
+    ToggleFollow(String, String),
+    ViewProfile(String, String),
+    EditProfile,
+    CopyName(String),
+}
+
+fn member_context_menu(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    is_zh: bool,
+    member: &PoolMemberInfo,
+    is_self: bool,
+    following: bool,
+    action: &mut Option<MemberAction>,
+) {
+    apply_context_menu_style(ui, p);
+    let name = member.display_name.clone();
+    if !is_self {
+        if ctx_menu_item(
+            ui,
+            p,
+            if is_zh { "发消息" } else { "Message" },
+            None,
+            true,
+        )
+        .clicked()
+        {
+            *action = Some(MemberAction::Message(name.clone()));
+            ui.close_menu();
+        }
+        if ctx_menu_item(ui, p, if is_zh { "@TA" } else { "@Mention" }, None, true).clicked() {
+            *action = Some(MemberAction::Mention(name.clone()));
+            ui.close_menu();
+        }
+        if ctx_menu_item(ui, p, if is_zh { "戳一戳" } else { "Poke" }, None, true).clicked() {
+            *action = Some(MemberAction::Poke(name.clone()));
+            ui.close_menu();
+        }
+        if ctx_menu_item(
+            ui,
+            p,
+            if following {
+                if is_zh { "取消关注" } else { "Unfollow" }
+            } else if is_zh {
+                "关注"
+            } else {
+                "Follow"
+            },
+            None,
+            true,
+        )
+        .clicked()
+        {
+            *action = Some(MemberAction::ToggleFollow(
+                member.user_id.clone(),
+                name.clone(),
+            ));
+            ui.close_menu();
+        }
+        ctx_menu_sep(ui, p);
+    }
+    if ctx_menu_item(
+        ui,
+        p,
+        if is_zh { "查看资料" } else { "View profile" },
+        None,
+        true,
+    )
+    .clicked()
+    {
+        *action = Some(MemberAction::ViewProfile(
+            member.user_id.clone(),
+            name.clone(),
+        ));
+        ui.close_menu();
+    }
+    if is_self
+        && ctx_menu_item(
+            ui,
+            p,
+            if is_zh { "编辑资料与主页" } else { "Edit profile" },
+            None,
+            true,
+        )
+        .clicked()
+    {
+        *action = Some(MemberAction::EditProfile);
+        ui.close_menu();
+    }
+    if ctx_menu_item(
+        ui,
+        p,
+        if is_zh { "复制用户名" } else { "Copy username" },
+        None,
+        true,
+    )
+    .clicked()
+    {
+        *action = Some(MemberAction::CopyName(name));
+        ui.close_menu();
+    }
+}
+
+fn card_divider(ui: &mut egui::Ui, p: &ThemePalette) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 9.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        egui::Stroke::new(1.0_f32, p.hairline_soft),
+    );
+}
+
+fn card_info_row(ui: &mut egui::Ui, p: &ThemePalette, label: &str, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add_sized(
+            [58.0, 18.0],
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(11.5)
+                    .color(p.muted_soft),
+            )
+            .selectable(false),
+        );
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width().max(40.0));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(value)
+                        .size(TEXT_SM)
+                        .color(p.body),
+                )
+                .wrap()
+                .selectable(false),
+            );
+        });
+    });
+}
+
+fn card_action_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    primary: bool,
+    width: f32,
+) -> egui::Response {
+    let (fill, text, stroke) = if primary {
+        (p.primary, p.on_primary, egui::Stroke::NONE)
+    } else {
+        (
+            p.surface_input,
+            p.ink,
+            egui::Stroke::new(1.0_f32, p.hairline),
+        )
+    };
+    ui.add_sized(
+        [width, 30.0],
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(TEXT_SM)
+                .color(text),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(7)),
+    )
+}
+
+fn show_member_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    is_zh: bool,
+    member: &PoolMemberInfo,
+    is_self: bool,
+    avatar: Option<egui::TextureId>,
+    profile: &crate::collab::community_proto::VerificationProfile,
+) -> Option<MemberAction> {
+    let card_p = p.opaque();
+    let mut action = None;
+    egui::Frame::NONE
+        .fill(card_p.canvas)
+        .stroke(egui::Stroke::new(1.0_f32, card_p.hairline))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 26,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(52),
+        })
+        .show(ui, |ui| {
+            ui.set_width(296.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            row_centered(ui, 56.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let (av, _) = ui.allocate_exact_size(
+                    egui::vec2(50.0, 50.0),
+                    egui::Sense::hover(),
+                );
+                let color = if member.user_color.is_empty() {
+                    card_p.accent_teal
+                } else {
+                    parse_hex_color(&member.user_color)
+                };
+                if let Some(texture) = avatar {
+                    ui.painter().add(
+                        egui::epaint::RectShape::filled(
+                            av,
+                            egui::CornerRadius::same(25),
+                            egui::Color32::WHITE,
+                        )
+                        .with_texture(
+                            texture,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                        ),
+                    );
+                } else {
+                    ui.painter().circle_filled(av.center(), 25.0, color);
+                    let initial = member
+                        .display_name
+                        .chars()
+                        .next()
+                        .unwrap_or('U')
+                        .to_uppercase()
+                        .to_string();
+                    ui.painter().text(
+                        av.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initial,
+                        egui::FontId::proportional(19.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if member.online {
+                    let dot = egui::pos2(av.right() - 3.0, av.bottom() - 3.0);
+                    ui.painter().circle_filled(dot, 6.5, card_p.canvas);
+                    ui.painter().circle_filled(dot, 4.2, card_p.success);
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            egui::RichText::new(&member.display_name)
+                                .size(16.0)
+                                .strong()
+                                .color(card_p.ink),
+                        );
+                        if member.is_owner {
+                            status_pill(
+                                ui,
+                                if is_zh { "创建者" } else { "Owner" },
+                                card_p.warning,
+                                card_p.warning_tint,
+                                card_p.warning_tint,
+                            );
+                        } else if member.is_admin {
+                            status_pill(
+                                ui,
+                                if is_zh { "管理员" } else { "Admin" },
+                                card_p.accent_teal,
+                                card_p.accent_teal_tint,
+                                card_p.accent_teal_tint,
+                            );
+                        }
+                        if !member.academic_role.is_empty() {
+                            crate::theme::paint_role_badge(ui, &card_p, &member.academic_role);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (dot, _) = ui.allocate_exact_size(
+                            egui::vec2(7.0, 7.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            3.0,
+                            if member.online {
+                                card_p.success
+                            } else {
+                                card_p.muted_soft
+                            },
+                        );
+                        ui.label(
+                            egui::RichText::new(if member.online {
+                                if is_zh { "在线" } else { "Online" }
+                            } else if is_zh {
+                                "离线"
+                            } else {
+                                "Offline"
+                            })
+                            .size(TEXT_XS)
+                            .color(if member.online {
+                                card_p.success
+                            } else {
+                                card_p.muted
+                            }),
+                        );
+                    });
+                });
+            });
+
+            card_divider(ui, &card_p);
+            let primary_role = if !profile.academic_role.trim().is_empty() {
+                profile.academic_role.trim().to_owned()
+            } else {
+                member.academic_role.trim().to_owned()
+            };
+            let mut any_info = false;
+            let info_fields: [(&str, String); 7] = [
+                (if is_zh { "身份" } else { "Role" }, primary_role),
+                (
+                    if is_zh { "学校" } else { "School" },
+                    profile.display_university().trim().to_owned(),
+                ),
+                (
+                    if is_zh { "院系" } else { "Dept." },
+                    profile.self_department.trim().to_owned(),
+                ),
+                (
+                    if is_zh { "实验室" } else { "Lab" },
+                    profile.lab_name.trim().to_owned(),
+                ),
+                (
+                    if is_zh { "所在地" } else { "Location" },
+                    profile.location.trim().to_owned(),
+                ),
+                (
+                    if is_zh { "签名" } else { "Bio" },
+                    profile.bio.trim().to_owned(),
+                ),
+                (
+                    if is_zh { "方向" } else { "Interests" },
+                    profile
+                        .research_interests
+                        .split([',', '，', ';', '；', '、', '|'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                ),
+            ];
+            for (label, value) in info_fields {
+                if !value.is_empty() {
+                    any_info = true;
+                    card_info_row(ui, &card_p, label, &value);
+                }
+            }
+            if !any_info {
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "暂无更多公开资料"
+                    } else {
+                        "No extra public details"
+                    })
+                    .size(TEXT_XS)
+                    .color(card_p.muted),
+                );
+            }
+
+            card_divider(ui, &card_p);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let btn_w = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                if is_self {
+                    if card_action_button(
+                        ui,
+                        &card_p,
+                        if is_zh { "编辑资料" } else { "Edit" },
+                        true,
+                        btn_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(MemberAction::EditProfile);
+                    }
+                    if card_action_button(
+                        ui,
+                        &card_p,
+                        if is_zh { "查看主页" } else { "Profile" },
+                        false,
+                        btn_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(MemberAction::ViewProfile(
+                            member.user_id.clone(),
+                            member.display_name.clone(),
+                        ));
+                    }
+                } else {
+                    if card_action_button(
+                        ui,
+                        &card_p,
+                        if is_zh { "发消息" } else { "Message" },
+                        true,
+                        btn_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(MemberAction::Message(member.display_name.clone()));
+                    }
+                    if card_action_button(
+                        ui,
+                        &card_p,
+                        if is_zh { "查看资料" } else { "Profile" },
+                        false,
+                        btn_w,
+                    )
+                    .clicked()
+                    {
+                        action = Some(MemberAction::ViewProfile(
+                            member.user_id.clone(),
+                            member.display_name.clone(),
+                        ));
+                    }
+                }
+            });
+        });
+    action
+}
 
 fn shorten(text: &str, limit: usize) -> String {
     if text.chars().nth(limit).is_some() {
@@ -291,7 +727,7 @@ fn left_text(ui: &mut egui::Ui, w: f32, text: impl Into<egui::WidgetText>) -> eg
     ui.allocate_ui_with_layout(
         egui::vec2(w.max(1.), 22.),
         egui::Layout::left_to_right(egui::Align::Center),
-        |ui| ui.add(egui::Label::new(text).truncate()),
+        |ui| ui.add(egui::Label::new(text).truncate().selectable(false)),
     )
     .inner
 }
@@ -355,20 +791,25 @@ impl PaperApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_create = !self.community.is_guest_readonly();
-                if primary_button_state(
-                    ui,
-                    p,
-                    if is_zh {
-                        "+ 新建文库"
+                let btn = ui
+                    .add_enabled_ui(can_create, |ui| {
+                        icon_button(
+                            ui,
+                            Icon::Plus,
+                            if can_create { p.on_primary } else { p.muted_soft },
+                            p.primary_hover,
+                            Some(if can_create { p.primary } else { p.surface_input }),
+                            28.0,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(if is_zh { "新建文库" } else { "New library" })
+                    .on_disabled_hover_text(if is_zh {
+                        "游客仅可浏览，请先申请认证"
                     } else {
-                        "+ New library"
-                    },
-                    can_create,
-                    Some("游客仅可浏览，请先申请认证"),
-                    None,
-                )
-                .clicked()
-                {
+                        "Guests can only browse; verify to create"
+                    });
+                if btn.clicked() {
                     self.community.show_create_pool ^= true;
                 }
             });
@@ -474,6 +915,8 @@ impl PaperApp {
         c.dragging_pool_paper_ids.clear();
         c.new_pool_folder_open = false;
         c.new_pool_folder_name.clear();
+        c.new_pool_folder_note.clear();
+        c.editing_folder_id = None;
         c.editing_paper_id = None;
         c.show_pool_emoji = false;
     }
@@ -658,21 +1101,35 @@ impl PaperApp {
                                     sresp.on_hover_text("官方认证高校文库");
                                 }
                             });
-                            // Bottom row: stats on left + 「本校 / 访客」 pill cleanly in bottom-right corner!
-                            let scope = if pool.visibility == "campus_verified" {"校内"} else {"公开"};
-                            let uni_label = if !is_uni || pool.title.contains(pool.university.trim()) {
-                                String::new()
+                            // Bottom row: member counts (online/total) on left + 「本校 / 访客」 pill cleanly in bottom-right corner
+                            let (online_cnt, total_cnt) = self.community.pool_member_counts(
+                                ui.ctx(),
+                                &pool,
+                                &self.identity.user_id,
+                                &self.identity.user_name,
+                                &self.identity.user_color,
+                            );
+                            let campus_prefix = if pool.visibility == "campus_verified" {
+                                "校内 · "
                             } else {
-                                pool.university.clone()
+                                ""
                             };
-                            let detail = [format!("{scope} · {} 篇",pool.paper_count),uni_label,pool.discipline.clone(),pool.tags.clone()]
-                                .into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(" · ");
+                            let member_text = format!("{campus_prefix}{online_cnt}/{total_cnt} 成员");
                             row_centered(ui, 20., |ui| {
                                 let badge_w = if is_uni { 42.0 } else { 0.0 };
+                                let (dot_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(7.0, 7.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    dot_r.center(),
+                                    3.0,
+                                    if online_cnt > 0 { p.success } else { p.muted_soft },
+                                );
                                 left_text(
                                     ui,
-                                    (ui.available_width() - badge_w).max(36.0),
-                                    egui::RichText::new(&detail).small().color(p.body),
+                                    (ui.available_width() - badge_w - 10.0).max(36.0),
+                                    egui::RichText::new(&member_text).small().color(p.body),
                                 );
                                 if is_uni {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -813,8 +1270,6 @@ impl PaperApp {
                 .collect();
             ui.push_id(&folder.id, |ui| {
                 let active = self.community.selected_pool_folder_id.as_ref() == Some(&folder.id);
-                let key = ui.id().with("expanded");
-                let mut expanded = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
                 let row = ui
                     .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
                         egui::Frame::NONE
@@ -827,29 +1282,34 @@ impl PaperApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 row_centered(ui, 26., |ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.;
-                                    let indent = 16.0 + (depth as f32 * 14.).min(ui.available_width() * 0.25);
+                                    ui.spacing_mut().item_spacing.x = 5.;
+                                    let indent = 14.0
+                                        + (depth as f32 * 14.).min(ui.available_width() * 0.25);
                                     ui.add_space(indent);
-                                    if !children.is_empty()
-                                        && ui
-                                            .small_button(if expanded { "▾" } else { "▸" })
-                                            .clicked()
-                                    {
-                                        expanded = !expanded;
-                                    }
                                     let (rect, _) = ui.allocate_exact_size(
                                         egui::vec2(16., 16.),
                                         egui::Sense::hover(),
                                     );
-                                    paint_icon(ui.painter(), rect, Icon::Folder, [p.primary,p.accent_teal,p.warning,p.muted][depth%4]);
+                                    paint_icon(
+                                        ui.painter(),
+                                        rect,
+                                        Icon::Folder,
+                                        [p.primary, p.accent_teal, p.warning, p.muted][depth % 4],
+                                    );
                                     let blogs =
                                         self.community.blog_count_for_folder(&pool.id, &folder.id);
+                                    let hover_tip = if folder.note.trim().is_empty() {
+                                        folder.name.clone()
+                                    } else {
+                                        format!("{}\n备注：{}", folder.name, folder.note.trim())
+                                    };
                                     left_text(
                                         ui,
-                                        ui.available_width() - if blogs > 0 { 68. } else { 0. },
-                                        &folder.name,
+                                        ui.available_width() - if blogs > 0 { 68. } else { 4. },
+                                        egui::RichText::new(&folder.name)
+                                            .color(if active { p.primary_active } else { p.ink }),
                                     )
-                                    .on_hover_text(&folder.name);
+                                    .on_hover_text(hover_tip);
                                     if blogs > 0 {
                                         status_pill(
                                             ui,
@@ -864,22 +1324,24 @@ impl PaperApp {
                     })
                     .response;
                 if row.clicked() {
-                    expanded = !active || !expanded;
                     self.community.selected_pool_folder_id = Some(folder.id.clone());
                 }
-                ui.data_mut(|d| d.insert_temp(key, expanded));
-                if expanded {
-                    stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
-                }
+                stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
                 let can_contribute = self.community.can_contribute_to_pool(pool);
                 if can_contribute {
                     self.pool_drop_target(ui, p, &row, Some(folder.id.clone()));
                     row.context_menu(|ui| {
                         apply_context_menu_style(ui, p);
-                        if action(ui,p,"新建子目录") {
-                            self.community.selected_pool_folder_id=Some(folder.id.clone());
-                            self.community.new_pool_folder_open=true;
-                            ui.data_mut(|d| d.insert_temp(key,true));
+                        if action(ui, p, "编辑名称 / 备注") {
+                            self.community.editing_folder_id = Some(folder.id.clone());
+                            self.community.edit_folder_name = folder.name.clone();
+                            self.community.edit_folder_note = folder.note.clone();
+                        }
+                        if action(ui, p, "新建子目录") {
+                            self.community.selected_pool_folder_id = Some(folder.id.clone());
+                            self.community.new_pool_folder_open = true;
+                            self.community.new_pool_folder_name.clear();
+                            self.community.new_pool_folder_note.clear();
                         }
                         if remove_action(ui, p, "删除子目录") {
                             let mut rm_ids = std::collections::HashSet::new();
@@ -887,7 +1349,10 @@ impl PaperApp {
                             loop {
                                 let before = rm_ids.len();
                                 for f in &folders {
-                                    if f.parent_id.as_deref().is_some_and(|pid| rm_ids.contains(pid)) {
+                                    if f.parent_id
+                                        .as_deref()
+                                        .is_some_and(|pid| rm_ids.contains(pid))
+                                    {
                                         rm_ids.insert(f.id.clone());
                                     }
                                 }
@@ -899,10 +1364,19 @@ impl PaperApp {
                                 .community
                                 .pool_papers
                                 .iter()
-                                .filter(|x| x.pool_id == pool.id && x.folder_id.as_deref().is_some_and(|fid| rm_ids.contains(fid)))
+                                .filter(|x| {
+                                    x.pool_id == pool.id
+                                        && x.folder_id
+                                            .as_deref()
+                                            .is_some_and(|fid| rm_ids.contains(fid))
+                                })
                                 .count();
-                            self.community.pending_delete_pool_folder =
-                                Some((pool.id.clone(), folder.id.clone(), folder.name.clone(), paper_count));
+                            self.community.pending_delete_pool_folder = Some((
+                                pool.id.clone(),
+                                folder.id.clone(),
+                                folder.name.clone(),
+                                paper_count,
+                            ));
                             self.community.delete_folder_remove_papers = false;
                             self.community.delete_folder_target_id = None;
                         }
@@ -989,12 +1463,12 @@ impl PaperApp {
                 .upload_pdf_paths_to_pool(&pool.id, pdfs, &uid, &uname);
         }
         let folder = self.community.selected_pool_folder_id.clone();
-        let folder_name = self
+        let cur_folder = self
             .community
             .pool_folders
             .iter()
             .find(|f| Some(&f.id) == folder.as_ref())
-            .map(|f| f.name.clone());
+            .cloned();
         let paper_q = self.community.global_search.trim().to_lowercase();
         let mut papers: Vec<_> = self
             .community
@@ -1029,7 +1503,8 @@ impl PaperApp {
             .retain(|id| visible.contains(id));
         let selected = papers
             .iter()
-            .find(|x| Some(&x.id) == self.community.selected_pool_paper_id.as_ref());
+            .find(|x| Some(&x.id) == self.community.selected_pool_paper_id.as_ref())
+            .cloned();
         if selected.is_none() {
             self.community.selected_pool_paper_id = None;
         }
@@ -1064,135 +1539,669 @@ impl PaperApp {
         let select_all = !ctx.wants_keyboard_input()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
         let mut show_vote = false;
-        row_centered(ui, 32., |ui| {
-            ui.spacing_mut().item_spacing.x = 4.;
-            let ids = &mut self.community.selected_pool_paper_ids;
-            let all = !papers.is_empty() && ids.len() == papers.len();
-            let checkbox = clean_checkbox(ui, p, all, !all && !ids.is_empty());
-            let label = ui.add(egui::Label::new(if is_zh { "全选" } else { "Select all" }).sense(egui::Sense::click()));
-            if select_all || checkbox.clicked() || label.clicked() {
-                if all && !select_all {
-                    ids.clear();
-                } else {
-                    ids.extend(papers.iter().map(|x| x.id.clone()));
+        let is_guest = self.community.is_guest_readonly();
+        let can_contribute = self.community.can_contribute_to_pool(pool);
+        let denied_reason =
+            (!can_contribute).then(|| self.community.pool_contribute_denied_reason(pool));
+        let can_edit_normal_bg = self.community.can_edit_pool_background(pool, &uid);
+
+        let full_w = ui.available_width();
+        let full_h = ui.available_height().max(1.);
+        let show_right_panel = self.community.pools_right_panel_open && full_w >= 460.0;
+        let right_panel_w = if show_right_panel {
+            self.community
+                .pools_right_width
+                .clamp(180.0, (full_w * 0.36).clamp(190.0, 290.0))
+        } else {
+            0.0
+        };
+        let middle_w = if show_right_panel {
+            (full_w - right_panel_w - 14.0).max(240.0)
+        } else {
+            full_w
+        };
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Middle column: toolbar + subfolder header + subfolders & papers
+            ui.allocate_ui(egui::vec2(middle_w, full_h), |ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_width(middle_w);
+                    ui.set_height(full_h);
+
+                    // Compact icon-first toolbar (all text buttons converted to icons)
+                    row_centered(ui, 32., |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.;
+                        let ids = &mut self.community.selected_pool_paper_ids;
+                        let all = !papers.is_empty() && ids.len() == papers.len();
+                        let checkbox = clean_checkbox(ui, p, all, !all && !ids.is_empty())
+                            .on_hover_text(if is_zh {
+                                "全选 (Ctrl+A)"
+                            } else {
+                                "Select all (Ctrl+A)"
+                            });
+                        if select_all || checkbox.clicked() {
+                            if all && !select_all {
+                                ids.clear();
+                            } else {
+                                ids.extend(papers.iter().map(|x| x.id.clone()));
+                            }
+                        }
+                        if !ids.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("{}", ids.len()))
+                                    .size(TEXT_SM)
+                                    .color(p.primary),
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(if is_zh {
+                                    "取消选择"
+                                } else {
+                                    "Clear selection"
+                                })
+                                .clicked()
+                            {
+                                ids.clear();
+                            }
+                        }
+                        let saved = self.community.is_bookmarked("pool", &pool.id);
+                        if icon_button(
+                            ui,
+                            Icon::Star,
+                            if saved { p.warning } else { p.muted },
+                            p.surface_card,
+                            saved.then_some(p.warning_tint),
+                            28.0,
+                        )
+                        .on_hover_text(if saved {
+                            if is_zh { "取消收藏" } else { "Remove bookmark" }
+                        } else if is_zh {
+                            "收藏文库"
+                        } else {
+                            "Bookmark library"
+                        })
+                        .clicked()
+                        {
+                            self.bookmark_pool(pool);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            // Toggle QQ-style Announcement & Members right sidebar
+                            if icon_button(
+                                ui,
+                                Icon::PanelRight {
+                                    open: self.community.pools_right_panel_open,
+                                },
+                                if self.community.pools_right_panel_open {
+                                    p.primary
+                                } else {
+                                    p.muted
+                                },
+                                p.surface_card,
+                                self.community
+                                    .pools_right_panel_open
+                                    .then_some(p.primary_tint),
+                                28.0,
+                            )
+                            .on_hover_text(if is_zh {
+                                "展开 / 收起公告与成员"
+                            } else {
+                                "Toggle announcement & members"
+                            })
+                            .clicked()
+                            {
+                                self.community.pools_right_panel_open =
+                                    !self.community.pools_right_panel_open;
+                                self.community.save_layout_prefs();
+                            }
+
+                            // Upload PDF (primary icon button)
+                            let upload_btn = ui
+                                .add_enabled_ui(can_contribute, |ui| {
+                                    icon_button(
+                                        ui,
+                                        Icon::Upload,
+                                        if can_contribute {
+                                            p.on_primary
+                                        } else {
+                                            p.muted_soft
+                                        },
+                                        p.primary_hover,
+                                        Some(if can_contribute {
+                                            p.primary
+                                        } else {
+                                            p.surface_input
+                                        }),
+                                        28.0,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(if is_zh {
+                                    "上传 PDF"
+                                } else {
+                                    "Upload PDF"
+                                });
+                            let upload_btn = if let Some(msg) = denied_reason.as_deref() {
+                                upload_btn.on_disabled_hover_text(msg)
+                            } else {
+                                upload_btn
+                            };
+                            if upload_btn.clicked() {
+                                self.community.upload_pdfs_to_pool(&pool.id, &uid, &uname);
+                            }
+
+                            // Write Blog icon button
+                            let blog_enabled = !is_guest && selected.is_some();
+                            let blog_btn = ui
+                                .add_enabled_ui(blog_enabled, |ui| {
+                                    icon_button(
+                                        ui,
+                                        Icon::Edit,
+                                        if blog_enabled { p.ink } else { p.muted_soft },
+                                        p.surface_card,
+                                        None,
+                                        28.0,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(if is_zh {
+                                    "写博客讨论选中文献"
+                                } else {
+                                    "Write blog about selected paper"
+                                })
+                                .on_disabled_hover_text(if is_guest {
+                                    if is_zh {
+                                        "游客仅可浏览，请先申请认证"
+                                    } else {
+                                        "Guests can only browse; verify to post"
+                                    }
+                                } else if is_zh {
+                                    "请先选中一篇文献"
+                                } else {
+                                    "Select a paper first"
+                                });
+                            if blog_btn.clicked() {
+                                if let Some(paper) = selected.as_ref() {
+                                    self.pool_blog(paper);
+                                }
+                            }
+
+                            // New Subfolder icon button
+                            let folder_btn = ui
+                                .add_enabled_ui(can_contribute, |ui| {
+                                    icon_button(
+                                        ui,
+                                        Icon::FolderPlus,
+                                        if can_contribute { p.ink } else { p.muted_soft },
+                                        p.surface_card,
+                                        None,
+                                        28.0,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(if is_zh {
+                                    "新建子目录"
+                                } else {
+                                    "New folder"
+                                });
+                            let folder_btn = if let Some(msg) = denied_reason.as_deref() {
+                                folder_btn.on_disabled_hover_text(msg)
+                            } else {
+                                folder_btn
+                            };
+                            if folder_btn.clicked() {
+                                self.community.new_pool_folder_open = true;
+                                self.community.new_pool_folder_name.clear();
+                                self.community.new_pool_folder_note.clear();
+                            }
+
+                            // School Theme / Pool Background icon button
+                            if !uni.is_empty() {
+                                if icon_button(
+                                    ui,
+                                    Icon::Image,
+                                    if active_vote { p.primary } else { p.muted },
+                                    p.surface_card,
+                                    active_vote.then_some(p.primary_tint),
+                                    28.0,
+                                )
+                                .on_hover_text(if active_vote {
+                                    if is_zh {
+                                        "学校背景（投票进行中）"
+                                    } else {
+                                        "School Theme (Voting Active)"
+                                    }
+                                } else if is_zh {
+                                    "学校背景与校徽"
+                                } else {
+                                    "School Theme & Emblem"
+                                })
+                                .clicked()
+                                {
+                                    show_vote = true;
+                                }
+                            } else if can_edit_normal_bg
+                                && icon_button(
+                                    ui,
+                                    Icon::Image,
+                                    p.muted,
+                                    p.surface_card,
+                                    None,
+                                    28.0,
+                                )
+                                .on_hover_text(if is_zh {
+                                    "自定义文库外观"
+                                } else {
+                                    "Customize library appearance"
+                                })
+                                .clicked()
+                            {
+                                let src = self
+                                    .community
+                                    .pool_bg_source_for(&pool.id)
+                                    .unwrap_or_else(|| pool.bg_image_path.clone());
+                                let c = &mut self.community;
+                                c.pool_bg_modal_pool_id = Some(pool.id.clone());
+                                c.pool_bg_image_draft = src;
+                                c.pool_bg_zoom = 1.0;
+                                c.pool_bg_focus_x = 0.5;
+                                c.pool_bg_focus_y = 0.5;
+                            }
+                        });
+                    });
+
+                    // Subfolder breadcrumb bar (Image #4: return icon button + larger folder title + remark + edit icon)
+                    if let Some(cf) = &cur_folder {
+                        ui.add_space(2.0);
+                        row_centered(ui, 30., |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            if icon_button(
+                                ui,
+                                Icon::ArrowLeft,
+                                p.ink,
+                                p.surface_card,
+                                None,
+                                28.0,
+                            )
+                            .on_hover_text(if is_zh {
+                                "返回上一级 (Backspace)"
+                            } else {
+                                "Back (Backspace)"
+                            })
+                            .clicked()
+                                || (!ctx.wants_keyboard_input()
+                                    && ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+                                    }))
+                            {
+                                self.community.selected_pool_folder_id = cf.parent_id.clone();
+                                self.community.selected_pool_paper_id = None;
+                                self.community.selected_pool_paper_ids.clear();
+                            }
+                            ui.label(
+                                egui::RichText::new(&cf.name)
+                                    .size(TEXT_LG)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            if !cf.note.trim().is_empty() {
+                                let edit_reserve = if can_contribute { 34.0 } else { 8.0 };
+                                left_text(
+                                    ui,
+                                    (ui.available_width() - edit_reserve).max(40.0),
+                                    egui::RichText::new(cf.note.trim())
+                                        .size(TEXT_SM)
+                                        .color(p.muted),
+                                )
+                                .on_hover_text(cf.note.trim());
+                            }
+                            if can_contribute {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            Icon::Edit,
+                                            p.muted,
+                                            p.surface_card,
+                                            None,
+                                            24.0,
+                                        )
+                                        .on_hover_text(if is_zh {
+                                            "编辑子目录名称与备注"
+                                        } else {
+                                            "Edit folder name & note"
+                                        })
+                                        .clicked()
+                                        {
+                                            self.community.editing_folder_id =
+                                                Some(cf.id.clone());
+                                            self.community.edit_folder_name = cf.name.clone();
+                                            self.community.edit_folder_note = cf.note.clone();
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    let list_h = ui.available_height().max(1.0);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), list_h), |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_height(list_h);
+                            let bg = ui.interact(
+                                ui.available_rect_before_wrap(),
+                                ui.id().with("papers_bg"),
+                                egui::Sense::click(),
+                            );
+                            bg.context_menu(|ui| {
+                                apply_context_menu_style(ui, p);
+                                if can_contribute {
+                                    if action(ui, p, "上传 PDF") {
+                                        self.community
+                                            .upload_pdfs_to_pool(&pool.id, &uid, &uname);
+                                    }
+                                    if action(ui, p, "新建子目录") {
+                                        self.community.new_pool_folder_open = true;
+                                        self.community.new_pool_folder_name.clear();
+                                        self.community.new_pool_folder_note.clear();
+                                    }
+                                }
+                                if action(ui, p, "刷新") {
+                                    self.community.reload_local(&uid);
+                                }
+                            });
+                            egui::ScrollArea::vertical()
+                                .id_salt(("pool_detail", &pool.id, &folder))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        if !pool.description.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&pool.description)
+                                                        .color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(4.0);
+                                        }
+                                        let children = self
+                                            .community
+                                            .pool_folders
+                                            .iter()
+                                            .filter(|f| f.parent_id == folder)
+                                            .cloned()
+                                            .collect::<Vec<_>>();
+                                        let empty = children.is_empty() && papers.is_empty();
+                                        for child in children {
+                                            let mut subtree = std::collections::HashSet::new();
+                                            subtree.insert(child.id.clone());
+                                            loop {
+                                                let before = subtree.len();
+                                                for f in &self.community.pool_folders {
+                                                    if f.parent_id.as_deref().is_some_and(|pid| {
+                                                        subtree.contains(pid)
+                                                    }) {
+                                                        subtree.insert(f.id.clone());
+                                                    }
+                                                }
+                                                if subtree.len() == before {
+                                                    break;
+                                                }
+                                            }
+                                            let count = self
+                                                .community
+                                                .pool_papers
+                                                .iter()
+                                                .filter(|x| {
+                                                    x.pool_id == pool.id
+                                                        && x.folder_id
+                                                            .as_deref()
+                                                            .is_some_and(|fid| subtree.contains(fid))
+                                                })
+                                                .count();
+                                            let mut open_edit_folder = false;
+                                            let row = clickable_card(
+                                                ui,
+                                                p,
+                                                false,
+                                                egui::Sense::click(),
+                                                |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    row_centered(ui, 28., |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.;
+                                                        let (rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(16., 16.),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        paint_icon(
+                                                            ui.painter(),
+                                                            rect,
+                                                            Icon::Folder,
+                                                            p.primary,
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&child.name)
+                                                                    .size(TEXT_BASE)
+                                                                    .strong()
+                                                                    .color(p.ink),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                        // Display subfolder remark directly in the blank space (Image #5)
+                                                        let right_reserve =
+                                                            if can_contribute { 86.0 } else { 56.0 };
+                                                        let note_w =
+                                                            (ui.available_width() - right_reserve)
+                                                                .max(0.0);
+                                                        if !child.note.trim().is_empty()
+                                                            && note_w >= 24.0
+                                                        {
+                                                            left_text(
+                                                                ui,
+                                                                note_w,
+                                                                egui::RichText::new(
+                                                                    child.note.trim(),
+                                                                )
+                                                                .size(TEXT_SM)
+                                                                .color(p.muted),
+                                                            )
+                                                            .on_hover_text(child.note.trim());
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    4.0;
+                                                                if can_contribute
+                                                                    && icon_button(
+                                                                        ui,
+                                                                        Icon::Edit,
+                                                                        p.muted_soft,
+                                                                        p.surface_input,
+                                                                        None,
+                                                                        22.0,
+                                                                    )
+                                                                    .on_hover_text(if is_zh {
+                                                                        "编辑名称与备注"
+                                                                    } else {
+                                                                        "Edit name & note"
+                                                                    })
+                                                                    .clicked()
+                                                                {
+                                                                    open_edit_folder = true;
+                                                                }
+                                                                if count > 0 {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                format!("{count} 篇"),
+                                                                            )
+                                                                            .size(TEXT_XS)
+                                                                            .color(p.muted_soft),
+                                                                        )
+                                                                        .selectable(false),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                            if can_contribute {
+                                                self.pool_drop_target(
+                                                    ui,
+                                                    p,
+                                                    &row,
+                                                    Some(child.id.clone()),
+                                                );
+                                                let all_f = self.community.pool_folders.clone();
+                                                row.context_menu(|ui| {
+                                                    apply_context_menu_style(ui, p);
+                                                    if action(ui, p, "编辑名称 / 备注") {
+                                                        open_edit_folder = true;
+                                                    }
+                                                    if action(ui, p, "新建子目录") {
+                                                        self.community.selected_pool_folder_id =
+                                                            Some(child.id.clone());
+                                                        self.community.new_pool_folder_open = true;
+                                                        self.community
+                                                            .new_pool_folder_name
+                                                            .clear();
+                                                        self.community
+                                                            .new_pool_folder_note
+                                                            .clear();
+                                                    }
+                                                    if remove_action(ui, p, "删除子目录") {
+                                                        let mut rm_ids =
+                                                            std::collections::HashSet::new();
+                                                        rm_ids.insert(child.id.clone());
+                                                        loop {
+                                                            let before = rm_ids.len();
+                                                            for f in &all_f {
+                                                                if f.parent_id
+                                                                    .as_deref()
+                                                                    .is_some_and(|pid| {
+                                                                        rm_ids.contains(pid)
+                                                                    })
+                                                                {
+                                                                    rm_ids.insert(f.id.clone());
+                                                                }
+                                                            }
+                                                            if rm_ids.len() == before {
+                                                                break;
+                                                            }
+                                                        }
+                                                        let paper_count = self
+                                                            .community
+                                                            .pool_papers
+                                                            .iter()
+                                                            .filter(|x| {
+                                                                x.pool_id == pool.id
+                                                                    && x.folder_id
+                                                                        .as_deref()
+                                                                        .is_some_and(|fid| {
+                                                                            rm_ids.contains(fid)
+                                                                        })
+                                                            })
+                                                            .count();
+                                                        self.community.pending_delete_pool_folder =
+                                                            Some((
+                                                                pool.id.clone(),
+                                                                child.id.clone(),
+                                                                child.name.clone(),
+                                                                paper_count,
+                                                            ));
+                                                        self.community.delete_folder_remove_papers =
+                                                            false;
+                                                        self.community.delete_folder_target_id =
+                                                            None;
+                                                    }
+                                                });
+                                            }
+                                            if open_edit_folder {
+                                                self.community.editing_folder_id =
+                                                    Some(child.id.clone());
+                                                self.community.edit_folder_name =
+                                                    child.name.clone();
+                                                self.community.edit_folder_note =
+                                                    child.note.clone();
+                                            } else if row.clicked() {
+                                                self.community.selected_pool_folder_id =
+                                                    Some(child.id);
+                                                self.community.selected_pool_paper_ids.clear();
+                                                self.community.selected_pool_paper_id = None;
+                                                self.community
+                                                    .expanded_pool_ids
+                                                    .insert(pool.id.clone());
+                                            }
+                                            ui.add_space(4.);
+                                        }
+                                        if empty {
+                                            ui.weak(if can_contribute {
+                                                if is_zh {
+                                                    "暂无文献，可拖入 PDF 文件上传"
+                                                } else {
+                                                    "No papers yet. Drop PDF files to upload."
+                                                }
+                                            } else if is_zh {
+                                                "暂无文献"
+                                            } else {
+                                                "No papers yet"
+                                            });
+                                        }
+                                        for paper in papers {
+                                            ui.push_id(&paper.id, |ui| {
+                                                self.pool_paper_card(ctx, ui, p, pool, &paper)
+                                            });
+                                        }
+                                    });
+                                });
+                        });
+                    });
+                });
+            });
+
+            // QQ-style Right Sidebar: Top = 公告, Bottom = 成员 (Image #3)
+            if show_right_panel {
+                let mut left_proxy = middle_w;
+                let max_mid = (full_w - 180.0 - 14.0).max(240.0);
+                let min_mid = (full_w - (full_w * 0.36).clamp(190.0, 290.0) - 14.0).max(240.0);
+                let sp = crate::theme::vertical_splitter(
+                    ui,
+                    "pools_right_vsplit",
+                    p,
+                    &mut left_proxy,
+                    min_mid,
+                    max_mid,
+                    full_h,
+                );
+                if sp.dragged() {
+                    self.community.pools_right_width =
+                        (full_w - left_proxy - 14.0).clamp(180.0, 290.0);
                 }
-            }
-            if !ids.is_empty() {
-                ui.label(if is_zh { format!("已选 {} 篇", ids.len()) } else { format!("{} selected", ids.len()) });
-                if ui.small_button("×").on_hover_text(if is_zh { "取消选择" } else { "Clear selection" }).clicked() {
-                    ids.clear();
+                if sp.drag_stopped() {
+                    self.community.save_layout_prefs();
                 }
-            }
-            let saved = self.community.is_bookmarked("pool", &pool.id);
-            if compact_button(ui, p, if saved { "★" } else { "☆" })
-                .on_hover_text(if saved {
-                    if is_zh { "取消收藏" } else { "Remove bookmark" }
-                } else {
-                    if is_zh { "收藏文库" } else { "Bookmark library" }
-                })
-                .clicked()
-            {
-                self.bookmark_pool(pool);
-            }
-            let is_guest = self.community.is_guest_readonly();
-            let can_contribute = self.community.can_contribute_to_pool(pool);
-            let denied_reason = (!can_contribute)
-                .then(|| self.community.pool_contribute_denied_reason(pool));
-            let can_edit_normal_bg = self.community.can_edit_pool_background(pool, &uid);
-            if !uni.is_empty() {
-                let (online, total) = self.community.poll_university_member_stats(ctx, uni);
-                ui.scope(|ui| {
-                    status_pill(
-                        ui,
-                        &if is_zh { format!("{online}/{total} 成员") } else { format!("{online}/{total} members") },
-                        if online > 0 { p.success } else { p.muted },
-                        if online > 0 { p.success_tint } else { p.surface_input },
-                        p.hairline_soft,
-                    );
-                })
-                .response
-                .on_hover_text(if is_zh {
-                    format!("{uni}：当前在线 {online} 人 / 已认证共 {total} 人")
-                } else {
-                    format!("{uni}: {online} online / {total} verified members")
+                let panel_w = ui.available_width().max(160.0);
+                ui.allocate_ui(egui::vec2(panel_w, full_h), |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(panel_w);
+                        ui.set_height(full_h);
+                        self.pool_right_info_sidebar(ctx, ui, p, pool, is_zh, full_h);
+                    });
                 });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button_state(
-                    ui,
-                    p,
-                    if is_zh { "上传 PDF" } else { "Upload PDF" },
-                    can_contribute,
-                    denied_reason.as_deref(),
-                    None,
-                )
-                .clicked()
-                {
-                    self.community.upload_pdfs_to_pool(&pool.id, &uid, &uname);
-                }
-                if compact_button_state(ui, p, if is_zh { "写博客" } else { "Write Blog" }, !is_guest && selected.is_some())
-                    .on_disabled_hover_text(if is_guest {
-                        if is_zh { "游客仅可浏览，请先申请认证" } else { "Guests can only browse; verify to post" }
-                    } else {
-                        if is_zh { "请先选中一篇文献" } else { "Select a paper first" }
-                    })
-                    .clicked()
-                {
-                    if let Some(paper) = selected {
-                        self.pool_blog(paper);
-                    }
-                }
-                let folder_btn = compact_button_state(ui, p, if is_zh { "新建子目录" } else { "New Folder" }, can_contribute);
-                let folder_btn = if let Some(msg) = denied_reason.as_deref() {
-                    folder_btn.on_disabled_hover_text(msg)
-                } else {
-                    folder_btn
-                };
-                if folder_btn.clicked() {
-                    self.community.new_pool_folder_open = true;
-                }
-                if !uni.is_empty() {
-                    show_vote = compact_button(
-                        ui,
-                        p,
-                        if active_vote {
-                            if is_zh { "背景投票中" } else { "Theme Voting" }
-                        } else {
-                            if is_zh { "学校背景" } else { "School Theme" }
-                        },
-                    )
-                    .clicked();
-                } else if can_edit_normal_bg && compact_button(ui, p, if is_zh { "文库背景" } else { "Background" }).clicked() {
-                    let src = self
-                        .community
-                        .pool_bg_source_for(&pool.id)
-                        .unwrap_or_else(|| pool.bg_image_path.clone());
-                    let c = &mut self.community;
-                    c.pool_bg_modal_pool_id = Some(pool.id.clone());
-                    c.pool_bg_image_draft = src;
-                    c.pool_bg_zoom = 1.0;
-                    c.pool_bg_focus_x = 0.5;
-                    c.pool_bg_focus_y = 0.5;
-                }
-            });
         });
-        if let Some(name) = &folder_name {
-            row_centered(ui, 26., |ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
-                if compact_button(ui, p, "返回").on_hover_text(name).clicked()
-                    || (!ctx.wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE,egui::Key::Backspace))) {
-                    self.community.selected_pool_folder_id = self.community.pool_folders.iter().find(|f|Some(&f.id)==folder.as_ref()).and_then(|f|f.parent_id.clone());
-                    self.community.selected_pool_paper_id = None;
-                    self.community.selected_pool_paper_ids.clear();
-                }
-                left_text(
-                    ui,
-                    (ui.available_width() - 8.).max(60.),
-                    egui::RichText::new(name).small().color(p.muted),
-                )
-                .on_hover_text(name);
-            });
-        }
+
         if show_vote {
             let c = &mut self.community;
             if c.theme_vote_uni != uni {
@@ -1204,98 +2213,644 @@ impl PaperApp {
             }
             c.show_theme_vote_modal = true;
         }
-        let avail_h = ui.available_height();
-        let right_w = ui.available_width();
-        let paper_h = avail_h.max(1.);
-        ui.allocate_ui(egui::vec2(right_w, paper_h), |ui| {
+    }
+
+    /// QQ-group-style Right Info Sidebar for Public Libraries (Image #3):
+    /// Top section: 公告 (Announcement) with `>` viewer/editor trigger
+    /// Bottom section: 成员 (Members) with online/total counter, search icon, and live member list
+    /// (stealth users are omitted from the list while online/total counts stay unchanged).
+    fn pool_right_info_sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        pool: &PublicPool,
+        is_zh: bool,
+        total_h: f32,
+    ) {
+        let uid = self.identity.user_id.clone();
+        let uname = self.identity.user_name.clone();
+        let ucolor = self.identity.user_color.clone();
+        let can_edit_ann = self.community.can_edit_pool_announcement(pool, &uid);
+        let ann_h = (total_h * 0.28).clamp(108.0, 180.0);
+
+        // Top section: Announcement (公告)
+        let mut open_ann = false;
+        ui.allocate_ui(egui::vec2(ui.available_width(), ann_h), |ui| {
             ui.vertical(|ui| {
-                ui.set_height(paper_h);
-                let bg = ui.interact(
-                    ui.available_rect_before_wrap(),
-                    ui.id().with("papers_bg"),
-                    egui::Sense::click(),
-                );
-                bg.context_menu(|ui| {
+                ui.set_min_width(ui.available_width());
+                row_centered(ui, 26.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(if is_zh { "公告" } else { "Announcement" })
+                            .size(TEXT_BASE)
+                            .strong()
+                            .color(p.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !pool.announcement.trim().is_empty()
+                            && icon_button(
+                                ui,
+                                Icon::Copy,
+                                p.muted,
+                                p.surface_card,
+                                None,
+                                22.0,
+                            )
+                            .on_hover_text(if is_zh { "复制公告" } else { "Copy announcement" })
+                            .clicked()
+                        {
+                            ctx.copy_text(pool.announcement.trim().to_owned());
+                            self.community
+                                .set_feedback(true, if is_zh { "已复制公告" } else { "Announcement copied" });
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::ChevronRight,
+                            p.muted,
+                            p.surface_card,
+                            None,
+                            22.0,
+                        )
+                        .on_hover_text(if can_edit_ann {
+                            if is_zh { "查看 / 编辑公告" } else { "View / Edit announcement" }
+                        } else if is_zh {
+                            "查看完整公告"
+                        } else {
+                            "View full announcement"
+                        })
+                        .clicked()
+                        {
+                            open_ann = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let body_h = (ann_h - 34.0).max(48.0);
+                let ann_resp = ui
+                    .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                        ui.set_min_height(body_h);
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("pool_ann_preview", &pool.id))
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    if pool.announcement.trim().is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(if can_edit_ann {
+                                                    if is_zh {
+                                                        "暂无公告，点击编辑发布…"
+                                                    } else {
+                                                        "No announcement yet. Click to add…"
+                                                    }
+                                                } else if is_zh {
+                                                    "暂无公告"
+                                                } else {
+                                                    "No announcement"
+                                                })
+                                                .size(TEXT_SM)
+                                                .color(p.muted_soft),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(pool.announcement.trim())
+                                                    .size(TEXT_SM)
+                                                    .color(p.body),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                });
+                            });
+                    })
+                    .response;
+                ann_resp.context_menu(|ui| {
                     apply_context_menu_style(ui, p);
-                    if self.community.can_contribute_to_pool(pool) {
-                        if action(ui, p, "上传 PDF") {
-                            self.community.upload_pdfs_to_pool(&pool.id, &uid, &uname);
-                        }
-                        if action(ui, p, "新建子目录") {
-                            self.community.new_pool_folder_open = true;
-                        }
+                    if !pool.announcement.trim().is_empty()
+                        && action(
+                            ui,
+                            p,
+                            if is_zh { "复制公告" } else { "Copy announcement" },
+                        )
+                    {
+                        ctx.copy_text(pool.announcement.trim().to_owned());
+                        self.community
+                            .set_feedback(true, if is_zh { "已复制公告" } else { "Announcement copied" });
                     }
-                    if action(ui, p, "刷新") {
-                        self.community.reload_local(&uid);
+                    if action(
+                        ui,
+                        p,
+                        if can_edit_ann {
+                            if is_zh { "编辑公告" } else { "Edit announcement" }
+                        } else if is_zh {
+                            "查看完整公告"
+                        } else {
+                            "View full announcement"
+                        },
+                    ) {
+                        open_ann = true;
                     }
                 });
-                egui::ScrollArea::vertical()
-                    .id_salt(("pool_detail", &pool.id, &folder))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            if !pool.description.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&pool.description).color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            let children=self.community.pool_folders.iter().filter(|f|f.parent_id==folder).cloned().collect::<Vec<_>>();
-                            let empty=children.is_empty() && papers.is_empty();
-                            let can_contribute = self.community.can_contribute_to_pool(pool);
-                            for child in children {
-                                let count = self
-                                    .community
-                                    .pool_papers
-                                    .iter()
-                                    .filter(|x| x.pool_id == pool.id && x.folder_id.as_deref() == Some(child.id.as_str()))
-                                    .count();
-                                let row = clickable_card(ui, p, false, egui::Sense::click(), |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    row_centered(ui, 26., |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.;
-                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
-                                        paint_icon(ui.painter(), rect, Icon::Folder, p.primary);
-                                        left_text(
-                                            ui,
-                                            (ui.available_width() - 64.).max(60.),
-                                            egui::RichText::new(&child.name).strong().color(p.ink),
-                                        )
-                                        .on_hover_text(&child.name);
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.weak(format!("{count} 篇"));
-                                        });
-                                    });
-                                });
-                                if can_contribute {
-                                    self.pool_drop_target(ui, p, &row, Some(child.id.clone()));
-                                }
-                                if row.clicked() {
-                                    self.community.selected_pool_folder_id = Some(child.id);
-                                    self.community.selected_pool_paper_ids.clear();
-                                    self.community.selected_pool_paper_id = None;
-                                    self.community.expanded_pool_ids.insert(pool.id.clone());
-                                }
-                                ui.add_space(4.);
-                            }
-                            if empty {
-                                ui.weak(if can_contribute {
-                                    if is_zh { "暂无文献，可拖入 PDF 文件上传" } else { "No papers yet. Drop PDF files to upload." }
-                                } else {
-                                    if is_zh { "暂无文献" } else { "No papers yet" }
-                                });
-                            }
-                            for paper in papers {
-                                ui.push_id(&paper.id, |ui| {
-                                    self.pool_paper_card(ctx, ui, p, pool, &paper)
-                                });
-                            }
-                        });
-                    });
+                if ann_resp.clicked() {
+                    open_ann = true;
+                }
             });
         });
+
+        if open_ann {
+            self.community.show_pool_announcement_modal = true;
+            self.community.pool_announcement_pool_id = Some(pool.id.clone());
+            self.community.pool_announcement_draft = pool.announcement.clone();
+        }
+
+        // Clean horizontal divider matching QQ group right panel
+        let (sep_r, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::hover());
+        ui.painter().hline(
+            sep_r.x_range(),
+            sep_r.center().y,
+            egui::Stroke::new(1.0_f32, p.hairline_soft),
+        );
+
+        // Bottom section: Members (成员)
+        let members_snap = self
+            .community
+            .poll_pool_members(ctx, pool, &uid, &uname, &ucolor);
+        row_centered(ui, 26.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(
+                egui::RichText::new(if is_zh { "成员" } else { "Members" })
+                    .size(TEXT_BASE)
+                    .strong()
+                    .color(p.ink),
+            );
+            let (dot_r, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            ui.painter().circle_filled(
+                dot_r.center(),
+                3.0,
+                if members_snap.online > 0 {
+                    p.success
+                } else {
+                    p.muted_soft
+                },
+            );
+            ui.label(
+                egui::RichText::new(format!("{}/{}", members_snap.online, members_snap.total))
+                    .size(TEXT_SM)
+                    .color(if members_snap.online > 0 {
+                        p.success
+                    } else {
+                        p.muted
+                    }),
+            )
+            .on_hover_text(if is_zh {
+                format!(
+                    "在线 {} 人 / 共 {} 人\n隐身成员不显示在列表中，但计入总人数与在线人数\n仅打开公开文库窗口时计为在线",
+                    members_snap.online, members_snap.total
+                )
+            } else {
+                format!(
+                    "{} online / {} total members",
+                    members_snap.online, members_snap.total
+                )
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    Icon::Search,
+                    if self.community.pool_member_search_open {
+                        p.primary
+                    } else {
+                        p.muted
+                    },
+                    p.surface_card,
+                    self.community
+                        .pool_member_search_open
+                        .then_some(p.primary_tint),
+                    22.0,
+                )
+                .on_hover_text(if is_zh { "搜索成员" } else { "Search members" })
+                .clicked()
+                {
+                    self.community.pool_member_search_open =
+                        !self.community.pool_member_search_open;
+                    if !self.community.pool_member_search_open {
+                        self.community.pool_member_search.clear();
+                    }
+                }
+            });
+        });
+
+        if self.community.pool_member_search_open {
+            ui.add_space(4.0);
+            row_centered(ui, 26.0, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.community.pool_member_search)
+                        .desired_width(ui.available_width()),
+                );
+            });
+        }
+        ui.add_space(4.0);
+
+        let mq = self.community.pool_member_search.trim().to_lowercase();
+        let filtered: Vec<_> = members_snap
+            .members
+            .iter()
+            .filter(|m| mq.is_empty() || m.display_name.to_lowercase().contains(&mq))
+            .cloned()
+            .collect();
+
+        self.ensure_avatar_texture(ctx);
+        let my_avatar_id = self.avatar_texture.as_ref().map(|t| t.id());
+        let mut hovered_member: Option<(PoolMemberInfo, egui::Rect)> = None;
+        let mut member_action: Option<MemberAction> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt(("pool_members_list", &pool.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if filtered.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(if !mq.is_empty() {
+                                if is_zh { "未找到匹配成员" } else { "No matching members" }
+                            } else if members_snap.total > 0 {
+                                if is_zh {
+                                    "当前成员已开启隐身"
+                                } else {
+                                    "Members are hidden"
+                                }
+                            } else if is_zh {
+                                "暂无成员"
+                            } else {
+                                "No members"
+                            })
+                            .size(TEXT_XS)
+                            .color(p.muted_soft),
+                        );
+                    }
+                    for m in &filtered {
+                        let row = ui
+                            .scope_builder(
+                                egui::UiBuilder::new().sense(egui::Sense::click()),
+                                |ui| {
+                                    let row_r = egui::Frame::NONE
+                                        .corner_radius(RADIUS_MD)
+                                        .inner_margin(egui::Margin::symmetric(4, 2))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            row_centered(ui, 26.0, |ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
+                                                let (av, _) = ui.allocate_exact_size(
+                                                    egui::vec2(22.0, 22.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                if m.user_id == uid {
+                                                    if let Some(tex_id) = my_avatar_id {
+                                                        ui.painter().image(
+                                                            tex_id,
+                                                            av,
+                                                            egui::Rect::from_min_max(
+                                                                egui::pos2(0.0, 0.0),
+                                                                egui::pos2(1.0, 1.0),
+                                                            ),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    } else {
+                                                        let col = if m.user_color.is_empty() {
+                                                            p.primary
+                                                        } else {
+                                                            parse_hex_color(&m.user_color)
+                                                        };
+                                                        ui.painter()
+                                                            .circle_filled(av.center(), 10.5, col);
+                                                        let ch = m
+                                                            .display_name
+                                                            .chars()
+                                                            .next()
+                                                            .unwrap_or('U')
+                                                            .to_uppercase()
+                                                            .to_string();
+                                                        ui.painter().text(
+                                                            av.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            ch,
+                                                            egui::FontId::proportional(10.5),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    }
+                                                } else {
+                                                    let col = if m.user_color.is_empty() {
+                                                        p.accent_teal
+                                                    } else {
+                                                        parse_hex_color(&m.user_color)
+                                                    };
+                                                    ui.painter()
+                                                        .circle_filled(av.center(), 10.5, col);
+                                                    let ch = m
+                                                        .display_name
+                                                        .chars()
+                                                        .next()
+                                                        .unwrap_or('U')
+                                                        .to_uppercase()
+                                                        .to_string();
+                                                    ui.painter().text(
+                                                        av.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        ch,
+                                                        egui::FontId::proportional(10.5),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                }
+                                                // Green online status dot at bottom-right of avatar
+                                                if m.online {
+                                                    let dot_c = egui::pos2(
+                                                        av.right() - 2.5,
+                                                        av.bottom() - 2.5,
+                                                    );
+                                                    ui.painter()
+                                                        .circle_filled(dot_c, 4.2, p.canvas);
+                                                    ui.painter()
+                                                        .circle_filled(dot_c, 3.0, p.success);
+                                                }
+                                                let badge_reserve = if m.is_owner || m.is_admin {
+                                                    46.0
+                                                } else if !m.academic_role.is_empty() {
+                                                    24.0
+                                                } else {
+                                                    4.0
+                                                };
+                                                left_text(
+                                                    ui,
+                                                    (ui.available_width() - badge_reserve)
+                                                        .max(40.0),
+                                                    egui::RichText::new(&m.display_name)
+                                                        .size(TEXT_SM)
+                                                        .color(if m.online {
+                                                            p.ink
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                )
+                                                .on_hover_text(&m.display_name);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if m.is_owner {
+                                                            status_pill(
+                                                                ui,
+                                                                if is_zh { "创建者" } else { "Owner" },
+                                                                p.warning,
+                                                                p.warning_tint,
+                                                                p.warning_tint,
+                                                            );
+                                                        } else if m.is_admin {
+                                                            status_pill(
+                                                                ui,
+                                                                if is_zh { "管理员" } else { "Admin" },
+                                                                p.accent_teal,
+                                                                p.accent_teal_tint,
+                                                                p.accent_teal_tint,
+                                                            );
+                                                        } else if !m.academic_role.is_empty() {
+                                                            crate::theme::paint_role_badge(
+                                                                ui,
+                                                                p,
+                                                                &m.academic_role,
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        })
+                                        .response;
+                                    if row_r.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_r.rect,
+                                            RADIUS_MD,
+                                            p.surface_card.gamma_multiply(0.55),
+                                        );
+                                    }
+                                },
+                            )
+                            .response;
+                        if row.hovered() || row.contains_pointer() {
+                            hovered_member = Some((m.clone(), row.rect));
+                        }
+                        row.context_menu(|ui| {
+                            let is_self = m.user_id == uid;
+                            let following = !is_self
+                                && self.community.is_following(&uid, &m.user_id);
+                            member_context_menu(
+                                ui,
+                                p,
+                                is_zh,
+                                m,
+                                is_self,
+                                following,
+                                &mut member_action,
+                            );
+                        });
+                    }
+                });
+            });
+
+        let card_key = egui::Id::new(("pool_member_hover_card", &pool.id));
+        let timer_key = egui::Id::new(("pool_member_hover_timer", &pool.id));
+        type CardState = (String, egui::Rect, egui::Rect, egui::Pos2);
+        type HoverTimer = (String, f64);
+        let prev_card = ctx.data(|d| d.get_temp::<CardState>(card_key));
+        let pointer = ctx.pointer_latest_pos();
+        let suppress_card = member_action.is_some();
+        let now = ctx.input(|i| i.time);
+        const HOVER_DELAY_SECS: f64 = 0.55;
+        let pointer_on_prev = prev_card.as_ref().is_some_and(|(_, row_rect, card_rect, _)| {
+            pointer.is_some_and(|p| {
+                let row = row_rect.expand(2.0);
+                let card = card_rect.expand(2.0);
+                if row.contains(p) || card.contains(p) {
+                    return true;
+                }
+                if p.y >= row_rect.top() - 4.0 && p.y <= row_rect.bottom() + 4.0 {
+                    if card_rect.right() <= row_rect.left() + 2.0
+                        && p.x >= card_rect.right() - 4.0
+                        && p.x <= row_rect.left() + 4.0
+                    {
+                        return true;
+                    }
+                    if card_rect.left() >= row_rect.right() - 2.0
+                        && p.x >= row_rect.right() - 4.0
+                        && p.x <= card_rect.left() + 4.0
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+        });
+        let mut active_card: Option<(PoolMemberInfo, egui::Rect, Option<egui::Pos2>)> = None;
+        if !suppress_card {
+            if let Some((member, row_rect)) = hovered_member {
+                let already_showing = prev_card.as_ref().is_some_and(|(prev_uid, _, _, _)| {
+                    *prev_uid == member.user_id && pointer_on_prev
+                });
+                if already_showing {
+                    let pos = prev_card.as_ref().map(|(_, _, _, pos)| *pos);
+                    active_card = Some((member, row_rect, pos));
+                } else {
+                    let timer = ctx.data(|d| d.get_temp::<HoverTimer>(timer_key));
+                    let started = match timer {
+                        Some((uid_prev, started)) if uid_prev == member.user_id => started,
+                        _ => {
+                            ctx.data_mut(|d| {
+                                d.insert_temp(timer_key, (member.user_id.clone(), now))
+                            });
+                            now
+                        }
+                    };
+                    let elapsed = (now - started).max(0.0);
+                    if elapsed >= HOVER_DELAY_SECS {
+                        active_card = Some((member, row_rect, None));
+                    } else {
+                        let wait_ms = ((HOVER_DELAY_SECS - elapsed) * 1000.0).ceil() as u64;
+                        ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms.max(16)));
+                    }
+                }
+            } else if let Some((prev_uid, row_rect, _card_rect, pos)) = prev_card.clone() {
+                if pointer_on_prev {
+                    if let Some(member) = filtered.iter().find(|m| m.user_id == prev_uid) {
+                        active_card = Some((member.clone(), row_rect, Some(pos)));
+                    }
+                } else {
+                    ctx.data_mut(|d| d.remove::<HoverTimer>(timer_key));
+                }
+            } else {
+                ctx.data_mut(|d| d.remove::<HoverTimer>(timer_key));
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<HoverTimer>(timer_key));
+        }
+
+        if let Some((member, row_rect, prev_pos)) = active_card {
+            let screen = ctx.screen_rect();
+            let pos = prev_pos.unwrap_or_else(|| {
+                let card_w = 330.0;
+                let mut x = row_rect.right() + 8.0;
+                if x + card_w > screen.right() - 8.0 {
+                    x = (row_rect.left() - card_w - 8.0).max(screen.left() + 8.0);
+                }
+                let y = row_rect.top().clamp(screen.top() + 8.0, (screen.bottom() - 280.0).max(screen.top() + 8.0));
+                egui::pos2(x, y)
+            });
+            let is_self = member.user_id == uid;
+            let profile = if is_self {
+                self.community.profile.clone()
+            } else {
+                self.profile_snapshot_for_target(Some(&member.user_id), &member.display_name)
+            };
+            let avatar_texture = if is_self {
+                my_avatar_id
+            } else {
+                super::community_profile::github_avatar_url(&profile.github_url).and_then(
+                    |url| {
+                        self.community
+                            .media_cache
+                            .texture_and_size(ctx, &url)
+                            .map(|(texture, _)| texture)
+                    },
+                )
+            };
+            let mut card_action = None;
+            let area_resp = egui::Area::new(egui::Id::new(("pool_member_card_area", &pool.id)))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos)
+                .constrain(true)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    card_action = show_member_card(
+                        ui,
+                        p,
+                        is_zh,
+                        &member,
+                        is_self,
+                        avatar_texture,
+                        &profile,
+                    );
+                });
+            let card_rect = area_resp.response.rect;
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    card_key,
+                    (member.user_id.clone(), row_rect, card_rect, pos),
+                )
+            });
+            if let Some(action) = card_action {
+                member_action = Some(action);
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<CardState>(card_key));
+        }
+
+        if let Some(action) = member_action {
+            ctx.data_mut(|d| d.remove::<CardState>(card_key));
+            match action {
+                MemberAction::Message(name) => {
+                    self.community.tab = CommunityTab::Messages;
+                    self.community.msg_category = MessageCategory::DirectMessages;
+                    self.community.pin_dm_peer(&name);
+                }
+                MemberAction::Mention(name) => {
+                    ctx.copy_text(format!("@{name} "));
+                    self.community
+                        .set_feedback(true, format!("已复制 @{name}"));
+                }
+                MemberAction::Poke(name) => {
+                    let from = self.identity.user_name.clone();
+                    self.community.poke_user(&name, &from, &uid);
+                }
+                MemberAction::ToggleFollow(target_id, target_name) => {
+                    self.community
+                        .toggle_follow(&uid, &target_id, &target_name);
+                }
+                MemberAction::ViewProfile(target_uid, target_name) => {
+                    self.community.open_user_profile_window(
+                        Some(target_uid),
+                        &target_name,
+                        &uid,
+                        &uname,
+                    );
+                }
+                MemberAction::EditProfile => {
+                    self.community.nickname_draft = self.identity.user_name.clone();
+                    self.community.sync_profile_drafts_from_loaded();
+                    self.community
+                        .readme_editor_state
+                        .reset(&self.community.profile_readme_draft);
+                    self.community.viewing_user_name = None;
+                    self.community.profile_preview_mode = false;
+                    self.community.profile_tab = crate::community::ProfileTab::Edit;
+                    self.community.tab = CommunityTab::Profile;
+                }
+                MemberAction::CopyName(name) => {
+                    ctx.copy_text(name.clone());
+                    self.community
+                        .set_feedback(true, format!("已复制用户名：{name}"));
+                }
+            }
+        }
     }
 
     /// Direct detachable, draggable, resizable independent OS viewport for Public Library Comments.
@@ -1449,7 +3004,7 @@ impl PaperApp {
 
             // Unified frameless titlebar
             egui::TopBottomPanel::top("pool_comments_vp_topbar")
-                .exact_height(38.0)
+                .exact_height(40.0)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
@@ -1464,7 +3019,7 @@ impl PaperApp {
                         bar_rect.bottom(),
                         egui::Stroke::new(1.0_f32, eff_p.hairline_soft),
                     );
-                    row_centered(ui, 26.0, |ui| {
+                    row_centered(ui, 28.0, |ui| {
                         let (ic_r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                         paint_icon(ui.painter(), ic_r, Icon::MessageSquare, eff_p.primary);
                         ui.add(
@@ -1493,7 +3048,12 @@ impl PaperApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(egui::Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(6, 8)),
+                        .inner_margin(egui::Margin {
+                            left: 6,
+                            right: 6,
+                            top: 8,
+                            bottom: 10,
+                        }),
                 )
                 .show(child, |ui| {
                     let rail_rect = ui.max_rect().expand2(egui::vec2(6.0, 8.0));
@@ -1502,7 +3062,7 @@ impl PaperApp {
                         rail_rect.y_range(),
                         egui::Stroke::new(1.0_f32, eff_p.hairline_soft),
                     );
-                    let rail_scroll_h = (ui.available_height() - 38.0).max(60.0);
+                    let rail_scroll_h = (ui.available_height() - 40.0).max(60.0);
                     egui::ScrollArea::vertical()
                         .id_salt("pool_comments_rail_scroll")
                         .max_height(rail_scroll_h)
@@ -1576,39 +3136,41 @@ impl PaperApp {
                         });
                     // Bottom-left Pin (Always-on-Top) toggle button
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        ui.add_space(2.0);
-                        let pinned = self.community.pools_comments_always_on_top;
-                        if icon_button(
-                            ui,
-                            Icon::Pin,
-                            if pinned { eff_p.primary } else { eff_p.muted },
-                            if pinned { eff_p.primary_tint } else { eff_p.surface_card },
-                            if pinned { Some(eff_p.primary_tint) } else { None },
-                            28.0,
-                        )
-                        .on_hover_text(if is_zh {
-                            if pinned {
-                                "取消置顶"
-                            } else {
-                                "窗口置顶（切换文库不隐藏）"
-                            }
-                        } else if pinned {
-                            "Unpin window"
-                        } else {
-                            "Always on top"
-                        })
-                        .clicked()
-                        {
-                            self.community.pools_comments_always_on_top = !pinned;
-                            self.set_pref(
-                                "comments_always_on_top",
-                                if self.community.pools_comments_always_on_top {
-                                    "1"
+                        ui.add_space(1.0);
+                        row_centered(ui, 34.0, |ui| {
+                            let pinned = self.community.pools_comments_always_on_top;
+                            if icon_button(
+                                ui,
+                                Icon::Pin,
+                                if pinned { eff_p.primary } else { eff_p.muted },
+                                if pinned { eff_p.primary_tint } else { eff_p.surface_card },
+                                if pinned { Some(eff_p.primary_tint) } else { None },
+                                26.0,
+                            )
+                            .on_hover_text(if is_zh {
+                                if pinned {
+                                    "取消置顶"
                                 } else {
-                                    "0"
-                                },
-                            );
-                        }
+                                    "窗口置顶（切换文库不隐藏）"
+                                }
+                            } else if pinned {
+                                "Unpin window"
+                            } else {
+                                "Always on top"
+                            })
+                            .clicked()
+                            {
+                                self.community.pools_comments_always_on_top = !pinned;
+                                self.set_pref(
+                                    "comments_always_on_top",
+                                    if self.community.pools_comments_always_on_top {
+                                        "1"
+                                    } else {
+                                        "0"
+                                    },
+                                );
+                            }
+                        });
                     });
                 });
             if let Some(target_id) = switch_to {
@@ -1637,7 +3199,12 @@ impl PaperApp {
                         .inner_margin(egui::Margin::symmetric(12, 10)),
                 )
                 .show(child, |ui| {
-                    let body_h = (ui.available_height() - 62.0).max(120.0);
+                    let preview_extra = if self.community.pool_comment_media.is_empty() {
+                        0.0
+                    } else {
+                        68.0
+                    };
+                    let body_h = (ui.available_height() - 42.0 - preview_extra).max(120.0);
                     self.pool_discussion_floating(child, ui, &eff_p, &pool, is_zh, body_h);
                 });
             // Render clicked images / avatars directly inside the comments viewport so Esc works immediately
@@ -1761,6 +3328,7 @@ impl PaperApp {
         pool: &PublicPool,
         paper: &PublicPoolPaper,
     ) {
+        let is_zh = self.language == Language::Chinese;
         let selected = self.community.selected_pool_paper_id.as_ref() == Some(&paper.id);
         let read = false;
         let resp = clickable_card(ui, p, selected, egui::Sense::click_and_drag(), |ui| {
@@ -2085,12 +3653,6 @@ impl PaperApp {
                 .community
                 .pref_default_import_collection_id
                 .filter(|cid| self.collections.iter().any(|c| c.id == *cid));
-            let default_name = default_cid
-                .and_then(|cid| self.collections.iter().find(|c| c.id == cid).map(|c| c.name.as_str()))
-                .unwrap_or("全部文献");
-            if action(ui, p, &format!("收入默认合集（{}）{suffix}", shorten(default_name, 10))) {
-                self.import_pool_papers(&target_papers, default_cid);
-            }
             ctx_submenu(
                 ui,
                 p,
@@ -2146,38 +3708,50 @@ impl PaperApp {
                     }
                 }
             }
-            ctx_submenu(
-                ui,
-                p,
-                ("pool_bind", &paper.id),
-                &format!("关联到讨论组{suffix}"),
-                |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(280.)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                if self.groups.is_empty() {
-                                    ui.weak("暂无讨论组");
-                                }
-                                for group in &self.groups {
-                                    if action(ui, p, &group.name) {
-                                        for x in &target_papers {
-                                            self.community.bind_paper_to_discussion(
-                                                &group.id,
-                                                &x.title,
-                                                &x.doi,
-                                                &x.sha256,
-                                                Some(&pool.id),
-                                                Some(&x.id),
-                                                &uid,
-                                            );
+            if self.groups.is_empty() {
+                ctx_menu_item(
+                    ui,
+                    p,
+                    &format!("关联到讨论组{suffix}"),
+                    None,
+                    false,
+                )
+                .on_hover_text(if is_zh {
+                    "暂无讨论组，请先创建或加入讨论组"
+                } else {
+                    "No discussion groups yet"
+                });
+            } else {
+                ctx_submenu(
+                    ui,
+                    p,
+                    ("pool_bind", &paper.id),
+                    &format!("关联到讨论组{suffix}"),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(280.)
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    for group in &self.groups {
+                                        if action(ui, p, &group.name) {
+                                            for x in &target_papers {
+                                                self.community.bind_paper_to_discussion(
+                                                    &group.id,
+                                                    &x.title,
+                                                    &x.doi,
+                                                    &x.sha256,
+                                                    Some(&pool.id),
+                                                    Some(&x.id),
+                                                    &uid,
+                                                );
+                                            }
                                         }
                                     }
-                                }
+                                });
                             });
-                        });
-                },
-            );
+                    },
+                );
+            }
             if action(ui, p, "写博客讨论此文献") {
                 self.pool_blog(paper);
             }
@@ -2205,28 +3779,54 @@ impl PaperApp {
                     c.edit_paper_journal = paper.journal.clone();
                     c.edit_paper_doi = paper.doi.clone();
                 }
-                ctx_submenu(
-                    ui,
-                    p,
-                    ("pool_move", &paper.id),
-                    &format!("移动到子目录{suffix}"),
-                    |ui| {
-                        if action(ui, p, "根目录") {
-                            self.community.move_pool_papers(&ids, None, &uid);
-                        }
-                        egui::ScrollArea::vertical()
-                            .max_height(280.)
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    for f in self.community.pool_folders.clone() {
-                                        if action(ui, p, &f.name) {
-                                            self.community.move_pool_papers(&ids, Some(f.id), &uid);
+                let current_folder = self.community.selected_pool_folder_id.clone();
+                let mut move_options: Vec<(Option<String>, String)> = Vec::new();
+                if current_folder.is_some() {
+                    move_options.push((None, "根目录".to_owned()));
+                }
+                for folder in self.community.pool_folders.clone() {
+                    if Some(&folder.id) != current_folder.as_ref() {
+                        move_options.push((Some(folder.id), folder.name));
+                    }
+                }
+                if move_options.is_empty() {
+                    ctx_menu_item(
+                        ui,
+                        p,
+                        &format!("移动到子目录{suffix}"),
+                        None,
+                        false,
+                    )
+                    .on_hover_text(if is_zh {
+                        "没有其他可移动的目录"
+                    } else {
+                        "No other folders"
+                    });
+                } else {
+                    ctx_submenu(
+                        ui,
+                        p,
+                        ("pool_move", &paper.id),
+                        &format!("移动到子目录{suffix}"),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(280.)
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        for (folder_id, name) in move_options {
+                                            if action(ui, p, &name) {
+                                                self.community.move_pool_papers(
+                                                    &ids,
+                                                    folder_id.clone(),
+                                                    &uid,
+                                                );
+                                            }
                                         }
-                                    }
+                                    });
                                 });
-                            });
-                    },
-                );
+                        },
+                    );
+                }
             }
             if action(ui, p, &format!("复制引用 (GB/T 7714){suffix}")) {
                 ctx.copy_text(
@@ -2236,6 +3836,8 @@ impl PaperApp {
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
+                self.community
+                    .set_feedback(true, if is_zh { "已复制引用" } else { "Citation copied" });
             }
             if action(ui, p, &format!("复制 BibTeX{suffix}")) {
                 ctx.copy_text(
@@ -2245,6 +3847,8 @@ impl PaperApp {
                         .collect::<Vec<_>>()
                         .join("\n\n"),
                 );
+                self.community
+                    .set_feedback(true, if is_zh { "已复制 BibTeX" } else { "BibTeX copied" });
             }
             if can_contribute
                 && (pool.owner_id == uid
@@ -2681,6 +4285,7 @@ impl PaperApp {
 
     fn pool_dialogs(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         let uid = &self.identity.user_id;
+        let zh = self.language == Language::Chinese;
         let c = &mut self.community;
         let window = |title: &'static str| modal_window(ctx, p, title).default_width(360.);
         if let Some(bg_pool_id) = c.pool_bg_modal_pool_id.clone() {
@@ -2902,20 +4507,150 @@ impl PaperApp {
         if c.new_pool_folder_open {
             let mut open = !dialog_escape(ctx);
             window("新建子目录").open(&mut open).show(ctx, |ui| {
-                let enter = field(ui, p, "名称", true, &mut c.new_pool_folder_name);
+                let mut enter = field(ui, p, "名称", true, &mut c.new_pool_folder_name);
+                enter |= field(ui, p, "备注", false, &mut c.new_pool_folder_note);
                 row_centered(ui, 30., |ui| {
                     if primary_button(ui, p, "创建").clicked() || enter {
-                        c.create_pool_folder(&pool_id, c.selected_pool_folder_id.clone(), &c.new_pool_folder_name.clone(), uid);
+                        let name = c.new_pool_folder_name.clone();
+                        let note = c.new_pool_folder_note.clone();
+                        c.create_pool_folder_with_note(
+                            &pool_id,
+                            c.selected_pool_folder_id.clone(),
+                            &name,
+                            &note,
+                            uid,
+                        );
                     }
                     if secondary_button(ui, p, "取消").clicked() {
                         c.new_pool_folder_open = false;
                         c.new_pool_folder_name.clear();
+                        c.new_pool_folder_note.clear();
                     }
                 });
             });
             if !open {
                 c.new_pool_folder_open = false;
                 c.new_pool_folder_name.clear();
+                c.new_pool_folder_note.clear();
+            }
+        }
+        if let Some(edit_fid) = c.editing_folder_id.clone() {
+            let mut open = !dialog_escape(ctx);
+            window("编辑子目录").open(&mut open).show(ctx, |ui| {
+                let mut enter = field(ui, p, "名称", true, &mut c.edit_folder_name);
+                enter |= field(ui, p, "备注", false, &mut c.edit_folder_note);
+                row_centered(ui, 30., |ui| {
+                    if primary_button(ui, p, "保存").clicked() || enter {
+                        let name = c.edit_folder_name.clone();
+                        let note = c.edit_folder_note.clone();
+                        c.update_pool_folder(&edit_fid, &name, &note, uid);
+                    }
+                    if secondary_button(ui, p, "取消").clicked() {
+                        c.editing_folder_id = None;
+                        c.edit_folder_name.clear();
+                        c.edit_folder_note.clear();
+                    }
+                });
+            });
+            if !open {
+                c.editing_folder_id = None;
+                c.edit_folder_name.clear();
+                c.edit_folder_note.clear();
+            }
+        }
+        if c.show_pool_announcement_modal {
+            let target_pool = c
+                .pool_announcement_pool_id
+                .as_ref()
+                .and_then(|pid| c.pools.iter().find(|pl| &pl.id == pid))
+                .cloned();
+            let mut open = target_pool.is_some() && !dialog_escape(ctx);
+            if let Some(pl) = target_pool {
+                let can_edit = c.can_edit_pool_announcement(&pl, uid);
+                modal_window(ctx, p, "文库公告")
+                    .open(&mut open)
+                    .default_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(380.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(&pl.title)
+                                    .size(TEXT_BASE)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.add_space(6.0);
+                            if can_edit {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut c.pool_announcement_draft)
+                                        .margin(egui::Margin::symmetric(10, 6))
+                                        .desired_rows(6)
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(10.0);
+                                row_centered(ui, 30.0, |ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if primary_button(ui, p, "保存公告").clicked() {
+                                                let draft = c.pool_announcement_draft.clone();
+                                                c.update_pool_announcement(&pl.id, &draft, uid);
+                                            }
+                                            if secondary_button(ui, p, "取消").clicked() {
+                                                c.show_pool_announcement_modal = false;
+                                            }
+                                        },
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("pool_ann_modal_scroll", &pl.id))
+                                    .max_height(260.0)
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        if pl.announcement.trim().is_empty() {
+                                                            "暂无公告"
+                                                        } else {
+                                                            pl.announcement.trim()
+                                                        },
+                                                    )
+                                                    .size(TEXT_SM)
+                                                    .color(p.body),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        });
+                                    });
+                                if !pl.announcement.trim().is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if secondary_button(
+                                            ui,
+                                            p,
+                                            if zh { "复制公告" } else { "Copy announcement" },
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx.copy_text(pl.announcement.trim().to_owned());
+                                            c.set_feedback(
+                                                true,
+                                                if zh { "已复制公告" } else { "Announcement copied" },
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    });
+            }
+            if !open {
+                c.show_pool_announcement_modal = false;
+                c.pool_announcement_pool_id = None;
             }
         }
         if let Some((del_pool_id, del_folder_id, del_folder_name, paper_count)) =

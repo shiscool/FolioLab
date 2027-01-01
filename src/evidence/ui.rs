@@ -61,12 +61,12 @@ fn coverage(ui: &mut egui::Ui, p: &ThemePalette, zh: bool, t: &Trace) {
     if t.batches > 0 {
         detail.push_str(&if zh {
             format!(
-                "\n分 {} 批筛选，其中 {} 批未得到有效段号，改用均匀抽样。",
+                "\n全文分 {} 个部分筛选，其中 {} 个部分未得到有效段号，改用均匀抽样。",
                 t.batches, t.fallback_batches
             )
         } else {
             format!(
-                "\n{} selection batches, {} sampled because no valid IDs were returned.",
+                "\n{} text parts scanned, {} sampled because no valid IDs were returned.",
                 t.batches, t.fallback_batches
             )
         });
@@ -97,9 +97,9 @@ fn coverage(ui: &mut egui::Ui, p: &ThemePalette, zh: bool, t: &Trace) {
                 "Unverified references cannot be opened"
             }
         } else if zh {
-            "部分批次采用抽样段落"
+            "部分片段采用抽样段落"
         } else {
-            "Some batches used sampled passages"
+            "Some parts used sampled passages"
         };
         ui.label(egui::RichText::new(note).size(11.5).color(p.warning));
     }

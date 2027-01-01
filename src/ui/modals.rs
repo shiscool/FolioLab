@@ -185,23 +185,86 @@ fn theme_choice_card(
 
 impl PaperApp {
     pub(super) fn modals(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
-        if let Some(plan) = &self.dedup_plan {
-            let count: usize = plan.groups.iter().map(|g| g.len() - 1).sum();
+        if let Some(mut report) = self.import_report.take() {
+            let mut close = false;
+            let mut restore = None;
+            let modal = egui::Modal::new(egui::Id::new("import_report")).show(ctx, |ui| {
+                ui.set_width(460.);
+                ui.heading(if is_zh {
+                    "导入结果"
+                } else {
+                    "Import results"
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(350.)
+                    .show(ui, |ui| {
+                        for err in &report.errors {
+                            ui.colored_label(p.error, err);
+                        }
+                        for (id, hash, name) in &report.trash {
+                            ui.label(name);
+                            if ui
+                                .button(if is_zh {
+                                    "从回收站恢复原文献及批注"
+                                } else {
+                                    "Restore paper and annotations from Trash"
+                                })
+                                .clicked()
+                            {
+                                restore = Some((*id, hash.clone()));
+                            }
+                        }
+                    });
+                close = ui.button(if is_zh { "关闭" } else { "Close" }).clicked();
+            });
+            if let Some((id, hash)) = restore {
+                match self.restore_import_hit(id, &hash, report.collection) {
+                    Ok(()) => report.trash.retain(|i| i.0 != id),
+                    Err(e) => report.errors.push(e),
+                }
+            }
+            if !close
+                && !modal.should_close()
+                && (!report.errors.is_empty() || !report.trash.is_empty())
+            {
+                self.import_report = Some(report);
+            }
+            return;
+        }
+        if let Some(plan) = &mut self.dedup_plan {
+            let count: usize = plan.groups.iter().map(|g| g.recycle.len()).sum();
             let mut confirm = false;
             let mut cancel = false;
             let modal = egui::Modal::new(egui::Id::new("scope_dedup")).show(ctx, |ui| {
-                ui.set_width(360.);
+                ui.set_width(480.);
                 ui.heading(if is_zh {"文献去重"} else {"Remove duplicates"});
                 ui.label(&plan.scope);
                 ui.separator();
                 ui.label(if is_zh {
                     format!("{} 组重复文献，{} 篇将移入回收站",plan.groups.len(),count)
                 } else {format!("{} groups · {} papers to recycle",plan.groups.len(),count)});
-                ui.label(if is_zh {"每组保留信息最完整的文献，完整度相同时保留最新一篇。所有合集归属将合并到保留的文献。"} else {"Keep the most complete paper in each group, preferring newer entries on ties. Merge all collection links."});
+                ui.label(if is_zh {"只合并合集归属。笔记、标签、批注和引文留在原记录，可从回收站逐条恢复。"}else{"Only collections merge. Restore individual records with their own notes, tags, annotations and citations from Trash."});
+                egui::ScrollArea::vertical().max_height(360.).show(ui,|ui|{
+                    for group in &mut plan.groups{
+                        ui.separator();ui.strong(&group.reason);
+                        for &id in &group.ids{
+                            ui.horizontal(|ui|{
+                                if ui.radio_value(&mut group.keep,id,if is_zh{"保留"}else{"Keep"}).changed(){group.recycle.remove(&id);}
+                                if id!=group.keep {
+                                    let mut checked=group.recycle.contains(&id);
+                                    if ui.checkbox(&mut checked,if is_zh{"回收"}else{"Recycle"}).changed(){
+                                        if checked{group.recycle.insert(id);}else{group.recycle.remove(&id);}
+                                    }
+                                }
+                            });
+                            ui.label(&plan.details[&id]);
+                        }
+                    }
+                });
                 ui.add_space(10.);
                 ui.horizontal(|ui| {
                     cancel = ui.button(if is_zh {"取消"} else {"Cancel"}).clicked();
-                    confirm = ui.button(if is_zh {"确认去重"} else {"Remove duplicates"}).clicked();
+                    confirm = ui.add_enabled(count>0,egui::Button::new(if is_zh {"确认去重"} else {"Remove duplicates"})).clicked();
                 });
             });
             if confirm {
@@ -237,19 +300,35 @@ impl PaperApp {
             let modal_w = (screen.width() - 96.0).clamp(740.0, 940.0);
             let modal_h = (screen.height() - 84.0).clamp(500.0, 660.0);
             let rail_w = 216.0;
-            let modal_pos = egui::pos2(
+            let pos_key = egui::Id::new("settings_modal_pos");
+            let default_pos = egui::pos2(
                 screen.center().x - modal_w * 0.5,
                 screen.center().y - modal_h * 0.5,
+            );
+            let clamp_pos = |pos: egui::Pos2| {
+                egui::pos2(
+                    pos.x.clamp(screen.left() - modal_w + 100.0, screen.right() - 100.0),
+                    pos.y.clamp(screen.top(), screen.bottom() - 90.0),
+                )
+            };
+            let modal_pos = clamp_pos(
+                ctx.data(|d| d.get_temp::<egui::Pos2>(pos_key))
+                    .unwrap_or(default_pos),
             );
 
             egui::Area::new(egui::Id::new("settings_modal_card"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(modal_pos)
                 .show(ctx, |ui| {
-                    let (card_rect, _) = ui.allocate_exact_size(
+                    let (card_rect, card_resp) = ui.allocate_exact_size(
                         egui::vec2(modal_w, modal_h),
-                        egui::Sense::click(),
+                        egui::Sense::click_and_drag(),
                     );
+                    if card_resp.dragged() {
+                        let next = clamp_pos(card_rect.min + card_resp.drag_delta());
+                        ui.ctx().data_mut(|d| d.insert_temp(pos_key, next));
+                        ui.ctx().request_repaint();
+                    }
                     let rounding = egui::CornerRadius::same(16);
 
                     // Outer elevation shadow + unified rounded card surfaces
@@ -709,18 +788,35 @@ impl PaperApp {
                         });
                 }
                 let card_w = (screen.width() - 64.0).clamp(480.0, 580.0);
+                let pos_key = egui::Id::new("update_modal_card_pos");
+                let default_pos = egui::pos2(
+                    screen.center().x - card_w * 0.5,
+                    (screen.center().y - 220.0).max(screen.top() + 12.0),
+                );
+                let clamp_pos = |pos: egui::Pos2| {
+                    egui::pos2(
+                        pos.x.clamp(screen.left() - card_w + 80.0, screen.right() - 80.0),
+                        pos.y.clamp(screen.top(), screen.bottom() - 80.0),
+                    )
+                };
+                let card_pos = clamp_pos(
+                    ctx.data(|d| d.get_temp::<egui::Pos2>(pos_key))
+                        .unwrap_or(default_pos),
+                );
                 egui::Area::new(egui::Id::new("update_modal_card"))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .fixed_pos(card_pos)
                     .show(ctx, |ui| {
+                        let scope = ui.scope_builder(
+                            egui::UiBuilder::new().sense(egui::Sense::click_and_drag()),
+                            |ui| {
                         let shadow = egui::epaint::Shadow {
                             offset: [0, 14],
                             blur: 36,
                             spread: 2,
                             color: egui::Color32::from_black_alpha(78),
                         };
-                        let [r, g, b, _] = p.canvas.to_srgba_unmultiplied();
-                        let solid_bg = egui::Color32::from_rgba_unmultiplied(r, g, b, 250);
+                        let solid_bg = p.opaque().canvas;
                         egui::Frame::NONE
                             .fill(solid_bg)
                             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
@@ -943,6 +1039,12 @@ impl PaperApp {
                                     });
                                 }
                             });
+                            });
+                        if scope.response.dragged() {
+                            let next = clamp_pos(card_pos + scope.response.drag_delta());
+                            ui.ctx().data_mut(|d| d.insert_temp(pos_key, next));
+                            ui.ctx().request_repaint();
+                        }
                     });
                 if close_update {
                     self.show_update_modal = false;
@@ -966,6 +1068,7 @@ impl PaperApp {
                     ui.separator();
                     ui.add_space(10.0);
                     ui.label(tr(self.language, "restore_warning"));
+                    ui.label(if is_zh {"如备份含社区数据，恢复也会替换本机社区数据。"}else{"Included community data will replace local community data."});
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1177,7 +1280,7 @@ impl PaperApp {
                 let mut do_delete = false;
                 let mut do_undo = false;
                 let mut do_open_external = false;
-                let mut do_copy = false;
+                let mut do_import = false;
                 let mut do_ai_generate = false;
                 let target_paper = self
                     .papers
@@ -1201,118 +1304,84 @@ impl PaperApp {
                     },
                 )
                 .resizable(true)
-                .default_width(640.0)
-                .default_height(500.0)
+                .default_width(720.0)
+                .default_height(560.0)
+                .min_width(540.0)
+                .min_height(420.0)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new(&paper_title)
-                            .size(14.0)
-                            .strong()
-                            .color(p.ink),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if !is_pending {
-                            if secondary_button(
-                                ui,
-                                &p,
-                                if self.ai.summary_viewer_edit_mode {
-                                    if is_zh { "预览排版" } else { "Preview" }
-                                } else if is_zh {
-                                    "编辑源码"
-                                } else {
-                                    "Edit Markdown"
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.ai.summary_viewer_edit_mode =
-                                    !self.ai.summary_viewer_edit_mode;
-                            }
-                            if self.ai.summary_viewer_edit_mode
-                                && primary_button(
-                                    ui,
-                                    &p,
-                                    if is_zh { "保存修改" } else { "Save" },
-                                )
-                                .clicked()
-                            {
-                                do_save_edit = true;
-                            }
-                            if self.ai.job.is_none() && target_paper.is_some() {
-                                if secondary_button(
-                                    ui,
-                                    &p,
-                                    if is_zh {
-                                        "AI 生成总结"
-                                    } else {
-                                        "AI Summarize"
+                    ui.set_width(ui.available_width());
+                    egui::Frame::NONE
+                        .fill(p.surface_card)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((ui.available_width() - 92.0).max(180.0));
+                                    ui.label(
+                                        egui::RichText::new(if is_zh {
+                                            "AI 文献总结"
+                                        } else {
+                                            "AI PAPER SUMMARY"
+                                        })
+                                        .size(TEXT_XS)
+                                        .strong()
+                                        .color(p.primary),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&paper_title)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(p.ink),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if is_pending {
+                                            crate::theme::status_pill(
+                                                ui,
+                                                if is_zh { "待确认" } else { "Draft" },
+                                                p.warning,
+                                                p.warning_tint,
+                                                p.warning,
+                                            );
+                                        } else {
+                                            crate::theme::status_pill(
+                                                ui,
+                                                if is_zh { "已保存" } else { "Saved" },
+                                                p.success,
+                                                p.success_tint,
+                                                p.success,
+                                            );
+                                        }
                                     },
-                                )
-                                .clicked()
-                                {
-                                    do_ai_generate = true;
-                                }
-                            }
-                        }
-                        if secondary_button(
-                            ui,
-                            &p,
-                            if is_zh { "复制 Markdown" } else { "Copy" },
-                        )
-                        .clicked()
-                        {
-                            do_copy = true;
-                        }
-                        if !is_pending && md_path.exists() {
-                            if secondary_button(
-                                ui,
-                                &p,
-                                if is_zh { "外部打开 .md" } else { "Open .md" },
-                            )
-                            .clicked()
-                            {
-                                do_open_external = true;
-                            }
-                        }
-                        if can_undo_md {
-                            if secondary_button(
-                                ui,
-                                &p,
-                                if is_zh { "撤销上次改动" } else { "Undo" },
-                            )
-                            .clicked()
-                            {
-                                do_undo = true;
-                            }
-                        }
-                        if !is_pending
-                            && danger_button(
-                                ui,
-                                &p,
-                                if is_zh { "删除总结" } else { "Delete" },
-                            )
-                            .clicked()
-                        {
-                            do_delete = true;
-                        }
-                    });
-                    ui.add_space(8.0);
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
                     egui::Frame::NONE
                         .fill(p.surface_input)
                         .stroke(egui::Stroke::new(1.0_f32, p.hairline))
                         .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                         .inner_margin(egui::Margin::symmetric(14, 12))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             egui::ScrollArea::vertical()
                                 .id_salt(("summary_viewer_scroll", paper_id))
-                                .max_height(380.0)
+                                .max_height(310.0)
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                 )
                                 .show(ui, |ui| {
-                                    ui.set_min_width(580.0);
+                                    ui.set_min_width(ui.available_width());
                                     if self.ai.summary_viewer_edit_mode && !is_pending {
                                         if ui
                                             .add(
@@ -1350,9 +1419,10 @@ impl PaperApp {
                                     }
                                 });
                         });
+                    ui.add_space(10.0);
                     if is_pending {
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                             if primary_button(
                                 ui,
                                 &p,
@@ -1370,9 +1440,9 @@ impl PaperApp {
                                 ui,
                                 &p,
                                 if is_zh {
-                                    "追加到笔记"
+                                    "插入笔记"
                                 } else {
-                                    "Add to notes"
+                                    "Insert into notes"
                                 },
                             )
                             .clicked()
@@ -1385,18 +1455,124 @@ impl PaperApp {
                                 do_discard = true;
                             }
                         });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            if primary_button(
+                                ui,
+                                &p,
+                                if is_zh { "导入" } else { "Import" },
+                            )
+                            .on_hover_text(if is_zh {
+                                "从本地导入 Markdown (.md) 文件并替换当前总结"
+                            } else {
+                                "Import a local Markdown (.md) file to replace this summary"
+                            })
+                            .clicked()
+                            {
+                                do_import = true;
+                            }
+                            if secondary_button(
+                                ui,
+                                &p,
+                                if self.ai.summary_viewer_edit_mode {
+                                    if is_zh { "预览排版" } else { "Preview" }
+                                } else if is_zh {
+                                    "编辑源码"
+                                } else {
+                                    "Edit Markdown"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.ai.summary_viewer_edit_mode =
+                                    !self.ai.summary_viewer_edit_mode;
+                            }
+                            if self.ai.summary_viewer_edit_mode
+                                && secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "保存修改" } else { "Save" },
+                                )
+                                .clicked()
+                            {
+                                do_save_edit = true;
+                            }
+                            if self.ai.job.is_none() && target_paper.is_some() {
+                                if secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh {
+                                        "AI 生成总结"
+                                    } else {
+                                        "AI Summarize"
+                                    },
+                                )
+                                .on_hover_text(if is_zh {
+                                    "长论文会自动分段读取并筛选原文，最终只生成一份总结"
+                                } else {
+                                    "Long papers are read in parts for source selection; only one summary is produced"
+                                })
+                                .clicked()
+                                {
+                                    do_ai_generate = true;
+                                }
+                            }
+                            if md_path.exists() {
+                                if secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "外部打开 .md" } else { "Open .md" },
+                                )
+                                .clicked()
+                                {
+                                    do_open_external = true;
+                                }
+                            }
+                            if can_undo_md {
+                                if secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "撤销上次改动" } else { "Undo" },
+                                )
+                                .clicked()
+                                {
+                                    do_undo = true;
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if danger_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "删除总结" } else { "Delete" },
+                                )
+                                .clicked()
+                                {
+                                    do_delete = true;
+                                }
+                            });
+                        });
                     }
                 });
-                if do_copy {
-                    ctx.copy_text(self.ai.summary_viewer_draft.clone());
-                    self.set_notice(
-                        NoticeKind::Success,
-                        if is_zh {
-                            "已复制 Markdown 总结到剪贴板。"
+                if do_import {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title(if is_zh {
+                            "导入本地 Markdown"
                         } else {
-                            "Copied Markdown summary."
-                        },
-                    );
+                            "Import local Markdown"
+                        })
+                        .add_filter("Markdown", &["md", "markdown"])
+                        .pick_file()
+                    {
+                        if let Err(err) = self.import_summary_markdown_file(paper_id, &path) {
+                            self.set_notice(NoticeKind::Error, err);
+                        }
+                    }
                 }
                 if do_open_external {
                     if let Err(err) = open::that(&md_path) {
@@ -1412,7 +1588,7 @@ impl PaperApp {
                 }
                 if let Some(link) = summary_link {
                     self.ai.summary_viewer_paper_id = None;
-                    self.follow_source(&format!("paper:{paper_id}"), link);
+                    self.follow_source_detached(&format!("paper:{paper_id}"), link);
                 }
                 if do_append {
                     match self.append_pending_summary() {
@@ -3159,15 +3335,23 @@ impl PaperApp {
             },
         );
         ui.add_space(8.0);
+        ui.checkbox(
+            &mut self.backup_community,
+            if is_zh {
+                "备份时包含社区数据库、媒体和 PDF（含私人内容）"
+            } else {
+                "Include community database, media and PDFs (private data)"
+            },
+        );
         setting_card(
             ui,
             p,
             w,
             if is_zh { "备份与恢复文库" } else { "Backup & Restore" },
             if is_zh {
-                "完整打包 SQLite 数据库与全部 PDF 附件"
+                "本地文库、托管群组、PDF 和独立总结。恢复会替换备份包含的数据。"
             } else {
-                "Back up or restore database and all PDF attachments"
+                "Library, hosted groups, PDFs and summaries. Restore replaces included data."
             },
             |ui| {
                 if secondary_button(ui, p, tr(self.language, "restore")).clicked() {

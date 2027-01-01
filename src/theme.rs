@@ -147,6 +147,55 @@ pub(crate) struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// Return a fully opaque copy of this palette (removing wallpaper alpha) for
+    /// floating menus that must remain legible over busy or translucent panels.
+    pub(crate) fn opaque(&self) -> Self {
+        fn solid(color: egui::Color32) -> egui::Color32 {
+            let alpha = color.a();
+            if alpha == 0 {
+                return egui::Color32::TRANSPARENT;
+            }
+            if alpha == 255 {
+                return color;
+            }
+            // ThemePalette wallpaper colors are stored premultiplied in gamma
+            // space (`Channel * alpha / 255`); recover the original solid color
+            // directly in the same space instead of re-linearizing through
+            // `to_srgba_unmultiplied()`, which would darken cream into gray.
+            let un = |value: u8| -> u8 {
+                ((value as u16 * 255 + alpha as u16 / 2) / alpha as u16).min(255) as u8
+            };
+            egui::Color32::from_rgb(un(color.r()), un(color.g()), un(color.b()))
+        }
+        Self {
+            canvas: solid(self.canvas),
+            sidebar: solid(self.sidebar),
+            surface_card: solid(self.surface_card),
+            surface_input: solid(self.surface_input),
+            hairline: solid(self.hairline),
+            hairline_soft: solid(self.hairline_soft),
+            ink: solid(self.ink),
+            body: solid(self.body),
+            muted: solid(self.muted),
+            muted_soft: solid(self.muted_soft),
+            primary: solid(self.primary),
+            primary_hover: solid(self.primary_hover),
+            primary_active: solid(self.primary_active),
+            primary_tint: solid(self.primary_tint),
+            on_primary: solid(self.on_primary),
+            disabled_bg: solid(self.disabled_bg),
+            disabled_fg: solid(self.disabled_fg),
+            accent_teal: solid(self.accent_teal),
+            accent_teal_tint: solid(self.accent_teal_tint),
+            success: solid(self.success),
+            success_tint: solid(self.success_tint),
+            warning: solid(self.warning),
+            warning_tint: solid(self.warning_tint),
+            error: solid(self.error),
+            error_tint: solid(self.error_tint),
+        }
+    }
+
     /// FolioLab editorial paper light mode & warm-charcoal dark mode with selectable brand accent.
     pub fn for_mode(dark: bool) -> Self {
         Self::for_mode_with_accent(dark, AccentPreset::InkTeal)
@@ -620,9 +669,9 @@ fn parse_html_img_tag(tag: &str) -> Option<LineImage> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct LineImage {
-    alt: String,
-    src: String,
+pub(crate) struct LineImage {
+    pub alt: String,
+    pub src: String,
 }
 
 /// Extract both Markdown `![alt](src)` and HTML `<img src="...">` images in source order.
@@ -682,7 +731,7 @@ pub(crate) fn extract_line_images(line: &str) -> Vec<LineImage> {
     out
 }
 
-fn strip_images_from_line(line: &str) -> String {
+pub(crate) fn strip_images_from_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut pos = 0usize;
     while pos < line.len() {
@@ -920,7 +969,7 @@ fn append_inline_html(
     }
 }
 
-fn render_image_refs(
+pub(crate) fn render_image_refs(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -1091,7 +1140,7 @@ fn html_heading_size(line: &str) -> Option<f32> {
     }
 }
 
-fn render_centered_markdown_line(
+pub(crate) fn render_centered_markdown_line(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -1206,274 +1255,9 @@ pub(crate) fn render_markdown_rich(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     markdown: &str,
-    mut media_cache: Option<&mut crate::community::MediaCache>,
+    media_cache: Option<&mut crate::community::MediaCache>,
 ) {
-    let cleaned = strip_html_comments(markdown);
-    let lines: Vec<&str> = cleaned.lines().collect();
-    let mut in_code_block = false;
-    let mut code_buf = String::new();
-    let mut i = 0usize;
-
-    while i < lines.len() {
-        let raw_line = lines[i];
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            if in_code_block {
-                egui::Frame::NONE
-                    .fill(p.surface_card)
-                    .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                    .corner_radius(egui::CornerRadius::same(RADIUS_SM))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(code_buf.trim_end())
-                                    .monospace()
-                                    .size(TEXT_SM)
-                                    .color(p.ink),
-                            )
-                            .wrap(),
-                        );
-                    });
-                ui.add_space(4.0);
-                code_buf.clear();
-                in_code_block = false;
-            } else {
-                in_code_block = true;
-            }
-            i += 1;
-            continue;
-        }
-        if in_code_block {
-            code_buf.push_str(raw_line);
-            code_buf.push('\n');
-            i += 1;
-            continue;
-        }
-        let line = trimmed;
-        if line.is_empty() {
-            ui.add_space(5.0);
-            i += 1;
-            continue;
-        }
-        if line == "---" || line == "***" || line == "___" {
-            ui.separator();
-            i += 1;
-            continue;
-        }
-
-        // Merge consecutive `>` lines into one GitHub-style quote container.
-        if blockquote_content(line).is_some() {
-            let mut quote_lines: Vec<&str> = Vec::new();
-            while i < lines.len() {
-                let current = lines[i].trim();
-                if let Some(content) = blockquote_content(current) {
-                    quote_lines.push(content);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            render_quote_block(ui, p, &quote_lines);
-            continue;
-        }
-
-        // Centered HTML blocks used by GitHub Profile READMEs.
-        if let Some(kind) = center_block_kind(line) {
-            let (open_tag, close_tag) = center_block_tags(kind);
-            let lower = line.to_ascii_lowercase();
-            let mut depth = count_ci(&lower, open_tag) as i32 - count_ci(&lower, close_tag) as i32;
-            if depth <= 0 {
-                render_centered_markdown_line(ctx, ui, p, line, &mut media_cache);
-                i += 1;
-                continue;
-            }
-            let mut inner: Vec<&str> = Vec::new();
-            let mut j = i + 1;
-            let mut found = false;
-            while j < lines.len() {
-                let t = lines[j];
-                let lower_t = t.trim().to_ascii_lowercase();
-                inner.push(t);
-                depth += count_ci(&lower_t, open_tag) as i32 - count_ci(&lower_t, close_tag) as i32;
-                if depth <= 0 {
-                    found = true;
-                    break;
-                }
-                j += 1;
-            }
-            if found {
-                for inner_line in inner {
-                    let t = inner_line.trim();
-                    if t.is_empty() {
-                        ui.add_space(3.0);
-                        continue;
-                    }
-                    let images = extract_line_images(t);
-                    let visible = strip_html_tags(&strip_images_from_line(t));
-                    if visible.trim().is_empty() && images.is_empty() {
-                        continue;
-                    }
-                    render_centered_markdown_line(ctx, ui, p, t, &mut media_cache);
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-
-        let images = extract_line_images(line);
-        if !images.is_empty() {
-            let text_raw = strip_images_from_line(line);
-            if !strip_html_tags(&text_raw).trim().is_empty() {
-                let mut job = egui::text::LayoutJob::default();
-                append_inline_html(&mut job, text_raw.trim(), 12.5, p, InlineStyleFlags::for_ctx(ctx));
-                ui.add(egui::Label::new(job).wrap());
-            }
-            render_image_refs(ctx, ui, p, &mut media_cache, &images, false);
-            i += 1;
-            continue;
-        }
-
-        // Drop pure HTML wrapper / comment lines that have no visible text.
-        let visible = strip_html_tags(line);
-        if visible.trim().is_empty() {
-            i += 1;
-            continue;
-        }
-
-        if let Some(h) = line.strip_prefix("#### ") {
-            ui.add_space(3.0);
-            let mut job = egui::text::LayoutJob::default();
-            append_inline_html(
-                &mut job,
-                h.trim(),
-                13.0,
-                p,
-                InlineStyleFlags { bold: 1, ..Default::default() },
-            );
-            ui.add(egui::Label::new(job).wrap());
-            ui.add_space(1.0);
-        } else if let Some(h) = line.strip_prefix("### ") {
-            ui.add_space(4.0);
-            let mut job = egui::text::LayoutJob::default();
-            append_inline_html(
-                &mut job,
-                h.trim(),
-                14.0,
-                p,
-                InlineStyleFlags { bold: 1, ..Default::default() },
-            );
-            ui.add(egui::Label::new(job).wrap());
-            ui.add_space(2.0);
-        } else if let Some(h) = line.strip_prefix("## ") {
-            ui.add_space(4.0);
-            let mut job = egui::text::LayoutJob::default();
-            append_inline_html(
-                &mut job,
-                h.trim(),
-                15.5,
-                p,
-                InlineStyleFlags { bold: 1, ..Default::default() },
-            );
-            ui.add(egui::Label::new(job).wrap());
-            ui.add_space(2.0);
-        } else if let Some(h) = line.strip_prefix("# ") {
-            ui.add_space(4.0);
-            let mut job = egui::text::LayoutJob::default();
-            append_inline_html(
-                &mut job,
-                h.trim(),
-                17.5,
-                p,
-                InlineStyleFlags { bold: 1, ..Default::default() },
-            );
-            ui.add(egui::Label::new(job).wrap());
-            ui.add_space(3.0);
-        } else if let Some(item) = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .or_else(|| line.strip_prefix("• "))
-        {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(egui::RichText::new("•").size(13.0).color(p.primary));
-                let mut job = egui::text::LayoutJob::default();
-                append_inline_html(&mut job, item.trim(), 12.5, p, InlineStyleFlags::for_ctx(ctx));
-                ui.add(egui::Label::new(job).wrap());
-            });
-            ui.add_space(2.0);
-        } else if let Some((num, rest)) = line.split_once(". ").filter(|(n, _)| {
-            !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit())
-        }) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(format!("{num}."))
-                        .size(12.5)
-                        .strong()
-                        .color(p.primary),
-                );
-                let mut job = egui::text::LayoutJob::default();
-                append_inline_html(&mut job, rest.trim(), 12.5, p, InlineStyleFlags::for_ctx(ctx));
-                ui.add(egui::Label::new(job).wrap());
-            });
-            ui.add_space(2.0);
-        } else if let Some((link_label, link_url)) = line
-            .strip_prefix('[')
-            .and_then(|r| r.split_once("]("))
-            .and_then(|(lbl, rest)| rest.strip_suffix(')').map(|u| (lbl.trim(), u.trim())))
-            .filter(|(lbl, u)| !lbl.is_empty() && !u.is_empty())
-        {
-            if link_url.starts_with("http://") || link_url.starts_with("https://") {
-                ui.hyperlink_to(
-                    egui::RichText::new(link_label).size(12.5).color(p.primary),
-                    link_url,
-                );
-            } else {
-                let clean_path = link_url
-                    .strip_prefix("file:///")
-                    .or_else(|| link_url.strip_prefix("file://"))
-                    .unwrap_or(link_url);
-                let display_label = clean_attachment_display_name(link_label);
-                let resp = compact_button(ui, p, &display_label).on_hover_text("单击打开 · 右键下载或复制");
-                if resp.clicked() {
-                    let _ = open::that(clean_path);
-                }
-                resp.context_menu(|ui| {
-                    apply_context_menu_style(ui, p);
-                    if ctx_menu_item(ui, p, "打开文件", None, true).clicked() {
-                        let _ = open::that(clean_path);
-                        ui.close_menu();
-                    }
-                    let raw_fname = std::path::Path::new(clean_path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(link_label);
-                    let fname = clean_attachment_display_name(raw_fname);
-                    if ctx_menu_item(ui, p, "下载（另存为）", None, true).clicked() {
-                        if let Some(dest) = rfd::FileDialog::new()
-                            .set_file_name(&fname)
-                            .save_file()
-                        {
-                            let _ = std::fs::copy(clean_path, &dest);
-                        }
-                        ui.close_menu();
-                    }
-                    if ctx_menu_item(ui, p, "复制文件名", None, true).clicked() {
-                        ui.ctx().copy_text(fname);
-                        ui.close_menu();
-                    }
-                });
-            }
-            ui.add_space(2.0);
-        } else {
-            let mut job = egui::text::LayoutJob::default();
-            append_inline_html(&mut job, line, 12.5, p, InlineStyleFlags::for_ctx(ctx));
-            ui.add(egui::Label::new(job).wrap());
-        }
-        i += 1;
-    }
+    crate::markdown::render_markdown_rich(ctx, ui, p, markdown, media_cache);
 }
 
 pub(crate) fn primary_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
@@ -2908,108 +2692,21 @@ pub(crate) fn ctx_submenu(
     label: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let sub_id = ui.make_persistent_id(("ctx_sub", id_salt));
-    let active_key = egui::Id::new(("ctx_sub_active_group", ui.layer_id()));
-    let desired = egui::vec2(ui.available_width().clamp(88.0, 206.0), 27.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-    let prev_open = ui
-        .ctx()
-        .data(|d| d.get_temp::<Option<egui::Id>>(active_key).flatten())
-        == Some(sub_id);
-
-    if resp.hovered() || resp.clicked() {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(active_key, Some(sub_id)));
-    }
-    let mut is_open = ui
-        .ctx()
-        .data(|d| d.get_temp::<Option<egui::Id>>(active_key).flatten())
-        == Some(sub_id);
-
-    if ui.is_rect_visible(rect) {
-        if resp.hovered() || is_open {
-            ui.painter().rect_filled(
-                rect,
-                egui::CornerRadius::same(RADIUS_SM),
-                p.primary_tint,
-            );
-        }
-        ui.painter().text(
-            egui::pos2(rect.left() + 10.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(TEXT_BASE),
-            if resp.hovered() || is_open {
-                p.ink
-            } else {
-                p.body
+    let solid = p.opaque();
+    let p = &solid;
+    ui.push_id(id_salt, |ui| {
+        ui.menu_button(
+            egui::RichText::new(label).size(TEXT_BASE).color(p.body),
+            |ui| {
+                apply_context_menu_style(ui, p);
+                ui.set_min_width(184.0);
+                ui.set_max_width(214.0);
+                ui.vertical(|ui| {
+                    add_contents(ui);
+                });
             },
         );
-        let cx = rect.right() - 10.0;
-        let cy = rect.center().y;
-        let s = egui::Stroke::new(1.3_f32, if is_open { p.primary } else { p.muted });
-        ui.painter().line_segment([egui::pos2(cx - 2.0, cy - 3.5), egui::pos2(cx + 2.0, cy)], s);
-        ui.painter().line_segment([egui::pos2(cx + 2.0, cy), egui::pos2(cx - 2.0, cy + 3.5)], s);
-    }
-
-    if is_open {
-        let screen = ui.ctx().screen_rect();
-        let est_w = 204.0;
-        // Anchor tightly to this trigger item's actual parent menu edge (NOT screen-wide clip_rect!)
-        let right_edge = rect.right() + 6.0;
-        let left_edge = rect.left() - 6.0;
-        let open_right = right_edge + est_w <= screen.right() - 8.0;
-        let pos_x = if open_right {
-            right_edge + 2.0
-        } else {
-            (left_edge - est_w - 2.0).max(screen.left() + 8.0)
-        };
-        let pos_y = rect.top().clamp(screen.top() + 8.0, (screen.bottom() - 160.0).max(8.0));
-
-        let mut close_all = false;
-        let area = egui::Area::new(sub_id)
-            .order(egui::Order::Tooltip)
-            .fixed_pos(egui::pos2(pos_x, pos_y))
-            .constrain(true)
-            .show(ui.ctx(), |sub_ui| {
-                let opaque_bg = egui::Color32::from_rgb(p.canvas.r(), p.canvas.g(), p.canvas.b());
-                egui::Frame::popup(sub_ui.style())
-                    .fill(opaque_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                    .corner_radius(egui::CornerRadius::same(RADIUS_MD))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(sub_ui, |sub_ui| {
-                        apply_context_menu_style(sub_ui, p);
-                        sub_ui.vertical(|sub_ui| {
-                            add_contents(sub_ui);
-                        });
-                        if sub_ui.input(|i| i.pointer.any_released())
-                            && sub_ui.rect_contains_pointer(sub_ui.max_rect())
-                        {
-                            close_all = true;
-                        }
-                    });
-            });
-
-        // Keep open while pointer is over the trigger row, the bridge gap, or the submenu itself
-        if let Some(ptr) = ui.ctx().pointer_latest_pos() {
-            let bridge = rect.union(area.response.rect).expand(10.0);
-            if prev_open
-                && !rect.expand(4.0).contains(ptr)
-                && !area.response.rect.expand(6.0).contains(ptr)
-                && !bridge.contains(ptr)
-            {
-                is_open = false;
-            }
-        }
-        if close_all || !is_open {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp::<Option<egui::Id>>(active_key, None));
-            if close_all {
-                ui.close_menu();
-            }
-        }
-    }
+    });
 }
 
 /// Smooth sliding pill toggle switch for all boolean settings (matching macOS / iOS / Image #2).
@@ -3149,11 +2846,11 @@ pub(crate) fn paint_role_badge(ui: &mut egui::Ui, p: &ThemePalette, role: &str) 
 
 /// Editorial secondary dialog frame (Hallmark-inspired clean surface, generous padding, crisp hairline).
 pub(crate) fn styled_dialog_frame(p: &ThemePalette) -> egui::Frame {
-    let [r, g, b, _] = p.canvas.to_srgba_unmultiplied();
-    let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, 248);
+    let opaque = p.opaque();
+    let fill = opaque.canvas;
     egui::Frame::NONE
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .stroke(egui::Stroke::new(1.0_f32, opaque.hairline))
         .corner_radius(egui::CornerRadius::same(RADIUS_LG))
         .inner_margin(egui::Margin::symmetric(20, 18))
         .shadow(egui::Shadow {
@@ -3175,6 +2872,8 @@ pub(crate) fn modal_window(
         .constrain(true)
         .order(egui::Order::Foreground)
         .frame(styled_dialog_frame(p))
+        .movable(true)
+        .fade_in(false)
         .collapsible(false)
         .resizable(false)
 }
@@ -3399,5 +3098,94 @@ mod markdown_rich_tests {
                 render_markdown_rich(ctx, ui, &p, md, None);
             });
         });
+    }
+
+    #[test]
+    fn context_submenu_item_click_invokes_the_nested_action() {
+        let ctx = egui::Context::default();
+        let p = ThemePalette::for_mode(false);
+        let mut clicked = 0usize;
+        let mut render = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.button("Root menu");
+                        resp.context_menu(|ui| {
+                            apply_context_menu_style(ui, &p);
+                            ctx_submenu(ui, &p, "subtest", "Submenu", |ui| {
+                                if ctx_menu_item(ui, &p, "Sub item", None, true).clicked() {
+                                    clicked += 1;
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
+                },
+            )
+        };
+        let find = |out: &egui::FullOutput, label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing menu label {label}"))
+        };
+        let root = find(&render(vec![]), "Root menu");
+        let _ = render(vec![egui::Event::PointerMoved(root)]);
+        let _ = render(vec![egui::Event::PointerButton {
+            pos: root,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = render(vec![egui::Event::PointerButton {
+            pos: root,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let sub = find(&render(vec![]), "Submenu");
+        let _ = render(vec![egui::Event::PointerMoved(sub)]);
+        let item = find(&render(vec![]), "Sub item");
+        let _ = render(vec![egui::Event::PointerMoved(item)]);
+        let _ = render(vec![egui::Event::PointerButton {
+            pos: item,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = render(vec![egui::Event::PointerButton {
+            pos: item,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(clicked, 1);
+    }
+
+    #[test]
+    fn opaque_palette_recovers_cream_from_wallpaper_glass() {
+        let base = ThemePalette::for_mode_with_accent(false, AccentPreset::Terracotta);
+        let glass = base.for_wallpaper(false);
+        assert!(glass.canvas.a() < 255);
+        let solid = glass.opaque();
+        assert_eq!(solid.canvas.a(), 255);
+        assert!(solid.canvas.r() >= 240, "canvas={:?}", solid.canvas);
+        assert!(solid.canvas.g() >= 240, "canvas={:?}", solid.canvas);
+        assert!(solid.canvas.b() >= 230, "canvas={:?}", solid.canvas);
+        let plain = base.opaque();
+        assert_eq!(plain.canvas, base.canvas);
     }
 }

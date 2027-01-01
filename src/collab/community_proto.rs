@@ -241,6 +241,8 @@ pub(crate) struct PublicPool {
     pub owner_edu_verified: bool,
     #[serde(default)]
     pub bg_image_path: String,
+    #[serde(default)]
+    pub announcement: String,
     pub paper_count: usize,
     pub created_at: String,
 }
@@ -251,7 +253,36 @@ pub(crate) struct PoolFolder {
     pub pool_id: String,
     pub parent_id: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub note: String,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PoolMemberInfo {
+    pub user_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub user_color: String,
+    #[serde(default)]
+    pub academic_role: String,
+    #[serde(default)]
+    pub is_owner: bool,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct UniversityMembersSnapshot {
+    pub university: String,
+    pub online: usize,
+    pub total: usize,
+    #[serde(default)]
+    pub members: Vec<PoolMemberInfo>,
+    #[serde(default)]
+    pub has_member_list: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -15,6 +15,7 @@ mod evidence;
 mod fonts;
 mod i18n;
 mod icons;
+mod markdown;
 #[path = "ui/markdown_editor.rs"]
 mod markdown_editor;
 mod models;

@@ -329,11 +329,32 @@ fn three_profiles_invites_shared_highlights_chat_follow_and_permissions() {
         ..Default::default()
     })
     .unwrap();
+    b.db.execute_batch(
+        "CREATE TRIGGER no_chat BEFORE INSERT ON group_outbox BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let view = &mut b.reader.as_mut().unwrap().view;
+    view.chat_draft = "See this".into();
+    view.chat_ref_page = Some(0);
+    view.chat_ref_ann_id = Some(annotation.id.clone());
+    assert!(b
+        .reader_actions(ReaderAction {
+            send_chat: Some(("See this".into(), Some(0), Some(annotation.id.clone()))),
+            ..Default::default()
+        })
+        .is_err());
+    assert_eq!(b.reader.as_ref().unwrap().view.chat_draft, "See this");
+    assert_eq!(
+        b.reader.as_ref().unwrap().view.chat_ref_ann_id.as_ref(),
+        Some(&annotation.id)
+    );
+    b.db.execute_batch("DROP TRIGGER no_chat").unwrap();
     b.reader_actions(ReaderAction {
         send_chat: Some(("See this".to_owned(), Some(0), Some(annotation.id.clone()))),
         ..Default::default()
     })
     .unwrap();
+    assert!(b.reader.as_ref().unwrap().view.chat_draft.is_empty());
     a.reader_actions(ReaderAction {
         send_chat: Some(("Page only".to_owned(), Some(0), None)),
         ..Default::default()
@@ -993,6 +1014,9 @@ fn cached_group_and_personal_workspace_restore_without_new_download_or_follow_an
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(4));
     }
+    assert!(b.reader.is_none());
+    assert_eq!(b.detached.len(), 1);
+    super::features_v067::fold_first_detached(&mut b);
     assert_eq!(b.reader_tab_count(), 2);
     assert!(b.lan.jobs.is_empty());
     assert!(b.lan.invitations.is_empty());
@@ -1029,4 +1053,32 @@ fn cached_group_and_personal_workspace_restore_without_new_download_or_follow_an
     b.checkpoint_workspace().unwrap();
     b.open_paper(&personal).unwrap();
     assert!(!b.reader_hidden);
+}
+
+#[test]
+fn detached_group_read_opens_a_standalone_window() {
+    let home = TestProfile::create();
+    let member = TestProfile::create();
+    let mut host = host_lab(&home);
+    let mut peer = join(&member, &host, "Reader");
+    let group = host.groups[0].id.clone();
+    host.upload_files(&group, None, vec![fixture()]);
+    await_state(&mut [&mut host, &mut peer], |apps| {
+        apps.iter().all(|app| app.lan.papers.len() == 1)
+    });
+    let shared = peer.lan.papers[0].clone();
+    peer.download_pdf(shared.clone(), Download::ReadDetached);
+    await_state(&mut [&mut host, &mut peer], |apps| {
+        !apps[1].detached.is_empty()
+    });
+    assert!(peer.reader.is_none());
+    assert_eq!(peer.detached.len(), 1);
+    assert_eq!(
+        peer.detached[0].1.view.room_id.as_deref(),
+        Some(shared.id.as_str())
+    );
+    assert_eq!(
+        peer.detached[0].1.view.group_id.as_deref(),
+        Some(group.as_str())
+    );
 }

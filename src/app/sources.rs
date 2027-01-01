@@ -156,6 +156,7 @@ pub(super) struct Pending {
     rx: Receiver<Result<Highlight, String>>,
     cancel: Arc<AtomicBool>,
     origin: Origin,
+    detached: bool,
     started: Instant,
     path: PathBuf,
     hash: String,
@@ -180,16 +181,26 @@ impl PaperApp {
     }
 
     pub(super) fn follow_source(&mut self, key: &str, link: Link) {
+        self.follow_source_mode(key, link, false);
+    }
+
+    /// UI entry point: citations and note links always open in a standalone
+    /// reader window instead of replacing the library in the main window.
+    pub(super) fn follow_source_detached(&mut self, key: &str, link: Link) {
+        self.follow_source_mode(key, link, true);
+    }
+
+    fn follow_source_mode(&mut self, key: &str, link: Link, detached: bool) {
         self.sources.pending = None;
         self.ai.history.open = false;
         self.ai.history.confirm = false;
         self.ai.history.rows.clear();
-        if let Err(e) = self.start_source(key, link) {
+        if let Err(e) = self.start_source(key, link, detached) {
             self.set_notice(NoticeKind::Error, e);
         }
     }
 
-    fn start_source(&mut self, key: &str, link: Link) -> Result<(), String> {
+    fn start_source(&mut self, key: &str, link: Link, detached: bool) -> Result<(), String> {
         if !link.target.valid() {
             return Err("无效的原文引用。".into());
         }
@@ -216,16 +227,41 @@ impl PaperApp {
             path,
             hash,
             destination,
+            detached,
             started: Instant::now(),
         });
         Ok(())
+    }
+
+    fn source_origin_current(&self, origin: &Origin) -> bool {
+        match origin {
+            Origin::Reading(key, hash, page) => {
+                let matches = |reader: &reading::Reading| {
+                    reader.key() == *key
+                        && reader.view.paper_sha256.eq_ignore_ascii_case(hash)
+                        && reader.view.current_page == *page
+                };
+                self.reader
+                    .as_ref()
+                    .filter(|_| !self.reader_hidden)
+                    .is_some_and(matches)
+                    || self.detached.iter().any(|(_, reader, _)| matches(reader))
+            }
+            Origin::Library(selected, active) => {
+                self.reader.as_ref().is_none_or(|_| self.reader_hidden)
+                    && self.selected.as_ref().map(|paper| paper.id) == *selected
+                    && self.lan.active == *active
+            }
+        }
     }
 
     pub(super) fn poll_source(&mut self, ctx: &egui::Context) {
         let Some(task) = self.sources.pending.as_ref() else {
             return;
         };
-        if self.source_origin() != task.origin || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.source_origin_current(&task.origin)
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             self.sources.pending = None;
             return;
         }
@@ -276,6 +312,123 @@ impl PaperApp {
                 r.view.group_id.as_ref() == Some(g) && r.view.room_id.as_ref() == Some(room)
             }
         };
+        let page = mark.page;
+        let detached = task.detached;
+        let existing_detached = self.detached.iter().find_map(|(id, reader, _)| {
+            target_matches(reader).then(|| {
+                (
+                    *id,
+                    reader.view.paper_sha256.clone(),
+                    reader.view.pdf_path.clone(),
+                )
+            })
+        });
+        if let Some((id, hash, path)) = existing_detached {
+            if !hash.eq_ignore_ascii_case(&task.hash) || path != task.path {
+                return Err("当前标签的附件已变动，请关闭旧标签后重试。".into());
+            }
+            self.focus_viewport = Some(id);
+            if let Some((_, reader, _)) = self
+                .detached
+                .iter_mut()
+                .find(|(viewport, _, _)| *viewport == id)
+            {
+                reader.view.show_source(mark);
+            }
+            if let Location::Paper(paper_id) = &task.destination {
+                self.update_reading_page(*paper_id, page)?;
+            }
+            self.notice.clear();
+            return Ok(());
+        }
+        let existing_embedded = self
+            .reader_tabs_left
+            .iter()
+            .chain(self.reader.iter())
+            .chain(&self.reader_tabs_right)
+            .position(target_matches);
+        // A legacy restored workspace may still host an in-window reader.
+        // Prefer that existing view when it already matches the source, while
+        // all new UI opens use dedicated reader windows.
+        if detached && existing_embedded.is_none() {
+            match &task.destination {
+                Location::Paper(id) => {
+                    let (title, status): (String, String) = self
+                        .db
+                        .query_row(
+                            "SELECT title,reading_status FROM papers WHERE id=?1 AND deleted_at IS NULL",
+                            [id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.db
+                        .execute(
+                            "UPDATE papers SET file_hash=?2 WHERE id=?1 AND COALESCE(file_hash,'')=''",
+                            params![id, task.hash],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.open_paper_detached(&Paper {
+                        id: *id,
+                        title,
+                        reading_status: status,
+                        file_hash: task.hash.clone(),
+                        pdf_path: task.path.to_string_lossy().to_string(),
+                        current_page: page as i64 + 1,
+                        ..Default::default()
+                    })?;
+                    let reader = self
+                        .detached
+                        .iter_mut()
+                        .find(|(_, reader, _)| target_matches(reader))
+                        .map(|(_, reader, _)| reader)
+                        .ok_or("未能打开对应的原文窗口。")?;
+                    if !reader
+                        .view
+                        .paper_sha256
+                        .eq_ignore_ascii_case(&task.hash)
+                    {
+                        return Err("来源文件不匹配。".into());
+                    }
+                    reader.view.show_source(mark);
+                    self.update_reading_page(*id, page)?;
+                    self.notice.clear();
+                    return Ok(());
+                }
+                Location::Community(id) => {
+                    let (title, path) = self
+                        .local_pool_pdf(id, &task.hash)
+                        .ok_or("社区论文已移除或无法访问。")?;
+                    let reader = self.community_reader(id, &title, task.hash.clone(), path)?;
+                    let viewport = self.push_detached_reader(reader);
+                    if let Some((_, reader, _)) = self
+                        .detached
+                        .iter_mut()
+                        .find(|(candidate, _, _)| *candidate == viewport)
+                    {
+                        reader.view.show_source(mark);
+                    }
+                    self.notice.clear();
+                    return Ok(());
+                }
+                Location::Group(group, room) => {
+                    let paper = database::shared::paper(&self.db, group, room)?
+                        .ok_or("群组论文已移除。")?;
+                    self.received_pdf(
+                        paper,
+                        task.path.clone(),
+                        lan::Download::ReadDetached,
+                        false,
+                    )?;
+                    if let Some((_, reader, _)) = self.detached.iter_mut().find(|(_, reader, _)| {
+                        target_matches(reader)
+                    }) {
+                        reader.view.show_source(mark);
+                    }
+                    self.notice.clear();
+                    return Ok(());
+                }
+            }
+        }
         let existing = self
             .reader_tabs_left
             .iter()
@@ -283,6 +436,7 @@ impl PaperApp {
             .chain(&self.reader_tabs_right)
             .enumerate()
             .find(|(_, r)| target_matches(r))
+            .filter(|_| existing_embedded.is_some())
             .map(|(i, r)| (i, r.view.paper_sha256.clone(), r.view.pdf_path.clone()));
         if let Some((index, hash, path)) = existing {
             if !hash.eq_ignore_ascii_case(&task.hash) || path != task.path {
@@ -336,7 +490,6 @@ impl PaperApp {
         if !r.view.paper_sha256.eq_ignore_ascii_case(&task.hash) {
             return Err("来源文件不匹配。".into());
         }
-        let page = mark.page;
         r.view.show_source(mark);
         self.reader_hidden = false;
         self.notice.clear();

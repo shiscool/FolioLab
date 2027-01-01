@@ -74,19 +74,22 @@ impl PaperApp {
         doc_key: &str,
         registry: &HashMap<i64, usize>,
         reset_first: bool,
-    ) {
+    ) -> rusqlite::Result<()> {
+        let tx = self.db.unchecked_transaction()?;
         if reset_first {
-            let _ = self
-                .db
-                .execute("DELETE FROM doc_citations WHERE doc_key=?1", [doc_key]);
+            tx.execute("DELETE FROM doc_citations WHERE doc_key=?1", [doc_key])?;
         }
         for (paper_id, ref_num) in registry {
-            let _ = self.db.execute(
+            if tx.execute(
                 "INSERT INTO doc_citations (doc_key, paper_id, ref_number) VALUES (?1, ?2, ?3)
                  ON CONFLICT(doc_key, paper_id) DO UPDATE SET ref_number=excluded.ref_number",
                 params![doc_key, paper_id, *ref_num as i64],
-            );
+            )? != 1
+            {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
         }
+        tx.commit()
     }
 
     pub(super) fn load_citation_history(&mut self) {

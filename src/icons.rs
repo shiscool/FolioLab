@@ -47,6 +47,8 @@ pub(crate) enum Icon {
     RoleAlumni,
     Flame,
     Pin,
+    ArrowLeft,
+    ChevronRight,
 }
 
 /// Paint a crisp, anti-aliased Lucide-style vector icon inside `rect`.
@@ -794,6 +796,21 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                     v(-0.14, -0.16),
                     v(-0.06, -0.02),
                 ],
+                stroke,
+            ));
+        }
+        Icon::ArrowLeft => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.line_segment([v(0.34, 0.0), v(-0.32, 0.0)], stroke);
+            painter.add(egui::Shape::line(
+                vec![v(-0.04, -0.28), v(-0.34, 0.0), v(-0.04, 0.28)],
+                stroke,
+            ));
+        }
+        Icon::ChevronRight => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::line(
+                vec![v(-0.14, -0.28), v(0.18, 0.0), v(-0.14, 0.28)],
                 stroke,
             ));
         }

@@ -313,6 +313,7 @@ pub(super) fn choose(
     trace: &mut Trace,
     work: &Work<'_>,
 ) -> Result<Vec<usize>, String> {
+    let outcome = if question.is_some() { "回答" } else { "总结" };
     let mut ids: Vec<_> = (0..doc.parts.len()).collect();
     let size: usize = doc.parts.iter().map(|s| s.cost()).sum();
     if size > BUDGET {
@@ -349,7 +350,7 @@ pub(super) fn choose(
             let chosen = super::super::answer(
                 super::super::chat_completion(client, system, &user).map_err(|e| {
                     format!(
-                        "原文筛选第 {}/{} 批失败，未生成不完整的回答。{e}",
+                        "分段阅读全文第 {}/{} 部分失败，未生成{outcome}。{e}",
                         idx + 1,
                         parts.len()
                     )

@@ -796,7 +796,7 @@ impl PaperApp {
                             .color(p.ink),
                         );
                         if !self.lan.trash {
-                            ui.weak("所有成员都可以上传 PDF，或从个人文库右键分享到群组。");
+                            ui.weak("所有成员都可以上传 PDF。");
                         }
                     });
                 }
@@ -907,7 +907,7 @@ impl PaperApp {
                                 response.dnd_set_drag_payload(DragPaper(paper.clone()));
                             }
                             if cached && response.clicked() && !busy {
-                                self.download_pdf(paper.clone(), Download::Read);
+                                self.download_pdf(paper.clone(), Download::ReadDetached);
                             }
                         }
                         response.clone().on_hover_text(format!("{}\n{} · {}", paper.title, paper.uploaded_by_name, paper.uploaded_by_id));
@@ -981,7 +981,7 @@ impl PaperApp {
             self.download_pdf(paper.clone(), Download::External);
             acted = true;
         }
-        self.pool_menu(ui, p, &Paper {
+        let local_paper = Paper {
             title: paper.title.clone(),
             authors: paper.authors.clone(),
             year: paper.year.clone(),
@@ -989,7 +989,8 @@ impl PaperApp {
             doi: paper.doi.clone(),
             abstract_text: paper.abstract_text.clone(),
             ..Paper::default()
-        });
+        };
+        self.pool_menu(ui, p, &[local_paper]);
         ui.menu_button("复制到我的文库", |ui| {
             crate::theme::apply_context_menu_style(ui, p);
             if crate::theme::ctx_menu_item(ui, p, "仅加入文库", None, true).clicked() {

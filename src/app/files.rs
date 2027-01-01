@@ -67,100 +67,6 @@ impl PaperApp {
         Self::reveal_in_explorer(&paper.pdf_path);
     }
 
-    /// One-time automatic cleanup for PDFs imported by older versions that prepended
-    /// `{12-hex-hash}_` and replaced Unicode characters with `_`.
-    pub(super) fn migrate_legacy_pdf_filenames(db: &Connection, data_dir: &Path) {
-        let papers_dir = data_dir.join("papers");
-        if !papers_dir.exists() {
-            return;
-        }
-        let Ok(mut stmt) =
-            db.prepare("SELECT id, title, pdf_path FROM papers WHERE pdf_path != ''")
-        else {
-            return;
-        };
-        let rows: Vec<(i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
-
-        for (id, title, pdf_path) in rows {
-            let old_path = PathBuf::from(&pdf_path);
-            if !old_path.exists() {
-                continue;
-            }
-            let Some(file_name) = old_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            // Detect legacy `{12 lowercase hex chars}_...` prefix
-            let bytes = file_name.as_bytes();
-            if bytes.len() <= 13
-                || bytes[12] != b'_'
-                || !bytes[..12]
-                    .iter()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-            {
-                continue;
-            }
-            let stripped = file_name[13..].trim_start_matches(['_', ' ']);
-            let stem_from_file = Path::new(stripped)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .trim_matches(['_', ' ']);
-            let base_stem = if stem_from_file.len() >= 4 {
-                stem_from_file.replace('_', " ")
-            } else if !title.trim().is_empty() {
-                title.trim().to_owned()
-            } else {
-                continue;
-            };
-            let clean_stem: String = base_stem
-                .chars()
-                .map(|c| {
-                    if c.is_control()
-                        || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                    {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if clean_stem.is_empty() {
-                continue;
-            }
-            // Keep filename reasonably bounded on Windows MAX_PATH
-            let bounded_stem: String = clean_stem.chars().take(120).collect();
-            let ext = old_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("pdf");
-            let parent = old_path.parent().unwrap_or(&papers_dir);
-            let mut target = parent.join(format!("{bounded_stem}.{ext}"));
-            if target == old_path {
-                continue;
-            }
-            let mut n = 2usize;
-            while target.exists() {
-                target = parent.join(format!("{bounded_stem} ({n}).{ext}"));
-                n += 1;
-            }
-            if fs::rename(&old_path, &target).is_ok() {
-                let _ = db.execute(
-                    "UPDATE papers SET pdf_path = ?1 WHERE id = ?2",
-                    params![target.to_string_lossy(), id],
-                );
-            }
-        }
-    }
-
     /// Open OS file manager asynchronously via native Win32 Shell API (`SHOpenFolderAndSelectItems`)
     /// so it opens instantaneously with zero lag, normal window placement, and exact file selection.
     pub(super) fn reveal_in_explorer(path: &str) {
@@ -229,35 +135,87 @@ impl PaperApp {
         };
         self.import_rx = None;
         match self.reload().and(result) {
-            Ok(msg) => self.set_notice(NoticeKind::Success, msg),
+            Ok(report) => {
+                let message = format!(
+                    "已导入 {} 篇，跳过 {} 篇重复文献，回收站 {} 篇，失败 {} 篇。",
+                    report.added,
+                    report.skipped,
+                    report.trash.len(),
+                    report.errors.len()
+                );
+                self.set_notice(
+                    if report.errors.is_empty() {
+                        NoticeKind::Success
+                    } else {
+                        NoticeKind::Error
+                    },
+                    message,
+                );
+                if !report.errors.is_empty() || !report.trash.is_empty() {
+                    self.import_report = Some(report);
+                }
+            }
             Err(msg) => self.set_notice(NoticeKind::Error, msg),
         }
+    }
+
+    pub(super) fn restore_import_hit(
+        &mut self,
+        id: i64,
+        hash: &str,
+        collection: Option<i64>,
+    ) -> Result<(), String> {
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let path:String=tx.query_row("SELECT pdf_path FROM papers WHERE id=?1 AND file_hash=?2 AND deleted_at IS NOT NULL",params![id,hash],|r|r.get(0)).map_err(|_|"记录已变化，请重新导入")?;
+        if pdf_tools::file_hash(Path::new(&path))? != hash {
+            return Err("原附件已损坏，未恢复".into());
+        }
+        if tx
+            .execute("UPDATE papers SET deleted_at=NULL WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?
+            != 1
+        {
+            return Err("恢复失败".into());
+        }
+        if let Some(target) = collection {
+            tx.execute(
+                "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id) VALUES(?1,?2)",
+                params![id, target],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.reload()
     }
 
     fn import_batch(
         data_dir: &Path,
         collection: Option<i64>,
         files: Vec<PathBuf>,
-    ) -> Result<String, String> {
+    ) -> Result<ImportReport, String> {
         let db = Connection::open(data_dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
         db.execute_batch("PRAGMA foreign_keys=ON;")
             .map_err(|e| e.to_string())?;
-        let mut added = 0;
-        let mut skipped = 0;
-        let mut errors = Vec::new();
+        let mut report = ImportReport {
+            collection,
+            ..Default::default()
+        };
         for source in files {
-            match Self::import_one_pdf(&db, data_dir, collection, &source, None) {
-                Ok(true) => added += 1,
-                Ok(false) => skipped += 1,
-                Err(e) => errors.push(format!("{}: {e}", source.display())),
+            match Self::import_pdf_checked(
+                &db,
+                data_dir,
+                collection,
+                &source,
+                None,
+                Some(&mut report.trash),
+            ) {
+                Ok(Some(true)) => report.added += 1,
+                Ok(Some(false)) => report.skipped += 1,
+                Ok(None) => (),
+                Err(e) => report.errors.push(format!("{} · {e}", source.display())),
             }
         }
-        let result = format!("已导入 {added} 篇，跳过 {skipped} 篇重复文献。");
-        if errors.is_empty() {
-            Ok(result)
-        } else {
-            Err(format!("{result} {}", errors.join(" | ")))
-        }
+        Ok(report)
     }
 
     pub(super) fn import_one_pdf(
@@ -267,16 +225,36 @@ impl PaperApp {
         source: &Path,
         group_meta: Option<&crate::models::GroupPaper>,
     ) -> Result<bool, String> {
+        Self::import_pdf_checked(db, data_dir, collection, source, group_meta, None)?
+            .ok_or_else(|| "文献在回收站中，请先恢复".into())
+    }
+
+    fn import_pdf_checked(
+        db: &Connection,
+        data_dir: &Path,
+        collection: Option<i64>,
+        source: &Path,
+        group_meta: Option<&crate::models::GroupPaper>,
+        trash: Option<&mut Vec<(i64, String, String)>>,
+    ) -> Result<Option<bool>, String> {
         let hash = pdf_tools::file_hash(source)?;
-        let exists: Option<i64> = db
+        let exists: Option<(i64,bool)> = db
             .query_row(
-                "SELECT id FROM papers WHERE file_hash = ?1",
+                "SELECT id,deleted_at IS NOT NULL FROM papers WHERE file_hash = ?1 ORDER BY deleted_at IS NULL DESC",
                 [&hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?,row.get(1)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if let Some(id) = exists {
+        if let Some((id, deleted)) = exists {
+            if deleted {
+                if let Some(items) = trash {
+                    if !items.iter().any(|i| i.0 == id) {
+                        items.push((id, hash, source.display().to_string()));
+                    }
+                }
+                return Ok(None);
+            }
             if let Some(target) = collection {
                 return db
                     .execute(
@@ -284,10 +262,10 @@ impl PaperApp {
                          SELECT id,?2 FROM papers WHERE id=?1 AND deleted_at IS NULL",
                         params![id, target],
                     )
-                    .map(|n| n > 0)
+                    .map(|n| Some(n > 0))
                     .map_err(|e| e.to_string());
             }
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         let filename = source
@@ -331,7 +309,23 @@ impl PaperApp {
                 n += 1;
             }
         }
-        fs::copy(source, &stored).map_err(|e| e.to_string())?;
+        let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
+        let mut output = fs::File::create_new(&stored).map_err(|e| e.to_string())?;
+        struct PendingCopy(Option<PathBuf>);
+        impl Drop for PendingCopy {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let mut pending = PendingCopy(Some(stored.clone()));
+        let copied = std::io::copy(&mut input, &mut output);
+        drop(output);
+        copied.map_err(|e| e.to_string())?;
+        if pdf_tools::file_hash(&stored)? != hash {
+            return Err("复制期间文件发生变化".into());
+        }
         let fallback_title = source
             .file_stem()
             .and_then(|name| name.to_str())
@@ -366,7 +360,7 @@ impl PaperApp {
             .trim_start_matches(r"\\?\")
             .to_owned();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        tx.execute(
+        if tx.execute(
                 "INSERT INTO papers (title, authors, year, journal, doi, abstract_text, pdf_path, source_path, file_hash, full_text)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
@@ -382,17 +376,23 @@ impl PaperApp {
                     extracted.as_deref().unwrap_or("")
                 ],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?!=1{return Err("文献未写入".into());}
         let paper_id = tx.last_insert_rowid();
         if let Some(collection_id) = collection {
-            tx.execute(
-                "INSERT OR IGNORE INTO paper_collections (paper_id, collection_id) VALUES (?1, ?2)",
-                params![paper_id, collection_id],
-            )
-            .map_err(|e| e.to_string())?;
+            if tx
+                .execute(
+                    "INSERT INTO paper_collections (paper_id, collection_id) VALUES (?1, ?2)",
+                    params![paper_id, collection_id],
+                )
+                .map_err(|e| e.to_string())?
+                != 1
+            {
+                return Err("合集关联未写入".into());
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(true)
+        pending.0 = None;
+        Ok(Some(true))
     }
 
     pub(super) fn export_bibliography(&mut self, ris: bool) {

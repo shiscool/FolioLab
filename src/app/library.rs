@@ -169,7 +169,9 @@ impl PaperApp {
                        AND (?7 IS NULL OR EXISTS (SELECT 1 FROM paper_tags pt JOIN tags t ON t.id=pt.tag_id WHERE pt.paper_id=p.id AND t.name=?7))
                        AND (?2 = '%%' OR p.title LIKE ?2 OR p.authors LIKE ?2
                             OR p.year LIKE ?2 OR p.journal LIKE ?2 OR p.doi LIKE ?2
-                            OR p.abstract_text LIKE ?2 OR p.full_text LIKE ?2
+                            OR p.abstract_text LIKE ?2 OR p.full_text LIKE ?2 OR p.notes LIKE ?2 OR p.source_path LIKE ?2
+ OR EXISTS(SELECT 1 FROM annotations a WHERE a.paper_id=p.id AND (a.quote LIKE ?2 OR a.note LIKE ?2))
+ OR EXISTS(SELECT 1 FROM pdf_annotations a WHERE a.paper_sha256=p.file_hash AND p.file_hash<>'' AND a.group_id IS NULL AND a.deleted_at IS NULL AND (a.selected_text LIKE ?2 OR a.comment LIKE ?2))
                             OR EXISTS (SELECT 1 FROM paper_tags pt JOIN tags t ON t.id = pt.tag_id
                                        WHERE pt.paper_id = p.id AND t.name LIKE ?2))
                      ORDER BY {}",
@@ -1015,65 +1017,99 @@ impl PaperApp {
             || "全部文献".to_string(),
             |id| self.collection_full_path(id),
         );
-        let groups = self.duplicate_groups().map_err(|e| e.to_string())?;
         self.dedup_plan = None;
-        if groups.is_empty() {
+        let plan = self.duplicate_groups(scope).map_err(|e| e.to_string())?;
+        if plan.groups.is_empty() {
             self.set_notice(NoticeKind::Info, "当前目录及子目录未发现重复文献");
         } else {
-            self.dedup_plan = Some(DedupPlan { scope, groups });
+            self.dedup_plan = Some(plan);
         }
         Ok(())
     }
-
-    fn duplicate_groups(&self) -> rusqlite::Result<Vec<Vec<i64>>> {
-        // Visit the most complete records first, breaking ties by creation time.
+    fn duplicate_groups(&self, scope: String) -> rusqlite::Result<DedupPlan> {
         let mut stmt = self.db.prepare("WITH RECURSIVE scope(id) AS (
             SELECT ?1 UNION SELECT c.id FROM collections c JOIN scope s ON c.parent_id=s.id
-        ) SELECT id,coalesce(file_hash,''),doi,title FROM papers p
+        ) SELECT id,pdf_path,doi,title,length(notes),
+ (SELECT count(*) FROM annotations WHERE paper_id=p.id)+(SELECT count(*) FROM pdf_annotations WHERE paper_sha256=p.file_hash AND group_id IS NULL AND deleted_at IS NULL),
+ (SELECT group_concat(name,', ') FROM tags JOIN paper_tags ON tag_id=tags.id WHERE paper_id=p.id),
+ (SELECT count(*) FROM doc_citations WHERE paper_id=p.id) FROM papers p
         WHERE deleted_at IS NULL AND (?1 IS NULL OR EXISTS (
             SELECT 1 FROM paper_collections pc WHERE pc.paper_id=p.id AND collection_id IN (SELECT id FROM scope)))
         ORDER BY ((trim(pdf_path)!='') + (trim(doi)!='') + (trim(title)!='') + (trim(authors)!='')
             + (trim(year)!='') + (trim(journal)!='') + (trim(abstract_text)!='') + (trim(notes)!='')
             + (trim(volume)!='') + (trim(issue)!='') + (trim(pages)!='')) DESC, created_at DESC, id DESC")?;
         let mut rows = stmt.query([self.selected_collection])?;
-        let mut owners = HashMap::new();
-        let mut edges: HashMap<i64, Vec<i64>> = HashMap::new();
-        let mut order = Vec::new();
+        let mut buckets = std::collections::BTreeMap::<(usize, String), Vec<i64>>::new();
+        let mut details = HashMap::new();
+        let mut files_by_size = HashMap::<u64, Vec<(i64, String)>>::new();
         while let Some(row) = rows.next()? {
             let id = row.get::<_, i64>(0)?;
-            order.push(id);
-            for column in 1..=3 {
-                let raw = row.get::<_, String>(column)?;
-                if raw.trim().is_empty() {
-                    continue;
+            let path = row.get::<_, String>(1)?;
+            let doi = row.get::<_, String>(2)?;
+            let title = row.get::<_, String>(3)?;
+            details.insert(
+                id,
+                format!(
+                    "#{id} {title} · {doi}\n笔记 {} 字 · 批注 {} · 标签 {} · 引用文档 {}\n{path}",
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "—".into()),
+                    row.get::<_, i64>(7)?
+                ),
+            );
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() && meta.len() > 0 {
+                    files_by_size
+                        .entry(meta.len())
+                        .or_default()
+                        .push((id, path));
                 }
-                let key = if column == 1 {
-                    raw
-                } else {
-                    raw.trim().to_lowercase()
-                };
-                if let Some(other) = owners.insert((column, key), id) {
-                    edges.entry(other).or_default().push(id);
-                    edges.entry(id).or_default().push(other);
+            }
+            for (i, key) in [
+                (1, doi.trim().to_lowercase()),
+                (2, title.trim().to_lowercase()),
+            ] {
+                if !key.is_empty() {
+                    buckets.entry((i, key)).or_default().push(id);
+                }
+            }
+        }
+        for files in files_by_size.into_values().filter(|files| files.len() > 1) {
+            for (id, path) in files {
+                if let Ok(hash) = pdf_tools::file_hash(Path::new(&path)) {
+                    buckets.entry((0, hash)).or_default().push(id);
                 }
             }
         }
         let mut groups = Vec::new();
-        for id in order {
-            if !edges.contains_key(&id) {
+        let mut seen = HashSet::new();
+        for ((i, key), ids) in buckets {
+            if ids.len() < 2 || !seen.insert(ids.clone()) {
                 continue;
             }
-            let mut pending = vec![id];
-            let mut group = Vec::new();
-            while let Some(next) = pending.pop() {
-                if let Some(neighbors) = edges.remove(&next) {
-                    group.push(next);
-                    pending.extend(neighbors);
-                }
-            }
-            groups.push(group);
+            groups.push(DedupGroup {
+                keep: ids[0],
+                recycle: if i == 0 {
+                    ids[1..].iter().copied().collect()
+                } else {
+                    HashSet::new()
+                },
+                ids,
+                exact: (i == 0).then_some(key),
+                reason: [
+                    "PDF 内容相同",
+                    "仅 DOI 匹配，需手动选择",
+                    "题名匹配，需手动选择",
+                ][i]
+                    .into(),
+            });
         }
-        Ok(groups)
+        Ok(DedupPlan {
+            scope,
+            groups,
+            details,
+        })
     }
 
     pub(super) fn confirm_dedup(&mut self) -> Result<(), String> {
@@ -1082,16 +1118,42 @@ impl PaperApp {
         };
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
         let mut removed = HashSet::new();
+        let keepers: HashSet<_> = plan
+            .groups
+            .iter()
+            .filter(|g| !g.recycle.is_empty())
+            .map(|g| g.keep)
+            .collect();
         for group in plan.groups {
-            let keep = group[0];
-            for &id in &group[1..] {
+            if group.recycle.is_empty() {
+                continue;
+            }
+            let keep = group.keep;
+            for &id in group.recycle.iter().chain(std::iter::once(&keep)) {
+                let path: String = tx
+                    .query_row(
+                        "SELECT pdf_path FROM papers WHERE id=?1 AND deleted_at IS NULL",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| "记录已变化，请重新扫描")?;
+                if let Some(hash) = &group.exact {
+                    if pdf_tools::file_hash(Path::new(&path))? != *hash {
+                        return Err("文件已更改，请重新扫描".into());
+                    }
+                }
+            }
+            for id in group.recycle {
+                if keepers.contains(&id) || removed.contains(&id) {
+                    return Err("同一记录被重复处理或同时选为保留项，请分批操作".into());
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id)
                     SELECT ?1,collection_id FROM paper_collections WHERE paper_id=?2",
                     params![keep, id],
                 )
                 .map_err(|e| e.to_string())?;
-                tx.execute("UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",[id]).map_err(|e|e.to_string())?;
+                if tx.execute("UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",[id]).map_err(|e|e.to_string())?!=1{return Err("回收失败".into());}
                 removed.insert(id);
             }
         }
@@ -1138,14 +1200,15 @@ impl PaperApp {
         {
             self.select_for_edit(None)?;
         }
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
         for id in &self.selected_ids {
-            self.db
-                .execute(
-                    "UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",
-                    [id],
-                )
+            tx.execute(
+                "UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",
+                [id],
+            )
                 .map_err(|e| e.to_string())?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         self.selected_ids.clear();
         self.reload()
     }

@@ -302,7 +302,7 @@ fn bookmarks_keyboard_rename_jump_reopen_remove_and_reject_invalid_page() {
     );
 }
 
-pub(super) fn restored(profile: &TestProfile) -> PaperApp {
+pub(super) fn restored_detached(profile: &TestProfile) -> PaperApp {
     let mut app = profile.open();
     let ctx = egui::Context::default();
     let until = Instant::now() + Duration::from_secs(8);
@@ -312,6 +312,39 @@ pub(super) fn restored(profile: &TestProfile) -> PaperApp {
         std::thread::sleep(Duration::from_millis(5));
     }
     app
+}
+
+/// Compatibility helper for older reader tests: restore, then fold the first
+/// standalone window back into the in-window reader shape.
+pub(super) fn fold_first_detached(app: &mut PaperApp) {
+    if app.reader.is_none() && !app.detached.is_empty() {
+        let (_, active, tabs) = app.detached.remove(0);
+        app.reader = Some(active);
+        app.reader_tabs_left = tabs.left;
+        app.reader_tabs_right = tabs.right;
+        app.split_reader = tabs.split;
+    }
+}
+
+pub(super) fn restored(profile: &TestProfile) -> PaperApp {
+    let mut app = restored_detached(profile);
+    fold_first_detached(&mut app);
+    app
+}
+
+#[test]
+fn workspace_restore_opens_saved_reader_windows_standalone() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    let paper = add(&mut app, "two-pages.pdf", 1);
+    app.open_paper(&paper).unwrap();
+    app.checkpoint_workspace().unwrap();
+    drop(app);
+    let reopened = restored_detached(&profile);
+    assert!(reopened.reader.is_none());
+    assert_eq!(reopened.detached.len(), 1);
+    assert_eq!(reopened.detached[0].1.personal_id, Some(1));
+    assert!(!reopened.reader_hidden);
 }
 
 #[test]
@@ -398,7 +431,7 @@ fn workspace_restores_middle_tab_order_zoom_position_panels_and_hidden_state_on_
     eframe::App::on_exit(&mut app, None);
     drop(app);
     let mut app = restored(&dir);
-    assert!(app.reader_hidden);
+    assert!(!app.reader_hidden);
     assert_eq!(app.reader_tab_count(), 3);
     for _ in 0..3 {
         app.close_reader_tab(0);
@@ -470,8 +503,10 @@ fn workspace_skips_changed_missing_trashed_and_reused_ids_without_stealing_focus
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(app.reader_hidden);
-    assert_eq!(app.reader_tab_count(), 1);
+    assert!(!app.reader_hidden);
+    assert!(app.reader.is_none());
+    assert_eq!(app.detached.len(), 1);
+    assert_eq!(app.detached[0].1.personal_id, Some(2));
 }
 
 #[test]
@@ -593,9 +628,17 @@ fn ai_history_routes_late_replies_persists_and_resumes_only_matching_context() {
         assert!(!body.to_string().contains("reply for reader"));
         Ok(fake_answer("continued"))
     });
+    app.ai.scope.history = true;
     app.ask_with_history("paper:1".into(), String::new(), None, "continue".into());
     drain_chat(&mut app);
     assert_eq!(app.ai.chat_history.last().unwrap().content, "continued");
+    app.ai.client.request = Arc::new(|_, _, body| {
+        assert_eq!(body.unwrap()["messages"].as_array().unwrap().len(), 2);
+        Ok(fake_answer("no context"))
+    });
+    app.ask_with_history("paper:1".into(), String::new(), None, "private".into());
+    drain_chat(&mut app);
+    assert_eq!(app.ai.chat_history.last().unwrap().content, "no context");
     app.clear_saved_chat(false).unwrap();
     drop(app);
     let mut app = profile.open();
@@ -726,6 +769,7 @@ fn history_window_search_pages_caps_model_input_and_confirms_clearing() {
         assert_eq!(body["messages"][1]["content"], "subject_44");
         Ok(fake_answer("answer"))
     });
+    app.ai.scope.history = true;
     app.ask_with_history(
         "paper:1".into(),
         String::new(),
@@ -885,6 +929,9 @@ fn application_backup_rebases_managed_pdf_and_preserves_bookmark_history_workspa
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert!(app.reader.is_none());
+    assert_eq!(app.detached.len(), 1);
+    fold_first_detached(&mut app);
     assert!(app.reader.is_some(), "{}", app.notice);
     let r = &app.reader.as_ref().unwrap().view;
     assert!(r.pdf_path.starts_with(&destination.0));
@@ -1039,7 +1086,7 @@ fn detached_only_session_retains_its_reader_and_legacy_main_snapshots_still_open
     assert!(app.reader.is_none());
     app.checkpoint_workspace().unwrap();
     drop(app);
-    let app = restored(&dir);
+    let app = restored_detached(&dir);
     assert!(app.reader.is_none());
     assert_eq!(app.detached.len(), 1);
     assert_eq!(app.detached[0].1.personal_id, Some(1));
@@ -1050,9 +1097,10 @@ fn detached_only_session_retains_its_reader_and_legacy_main_snapshots_still_open
     snap.as_object_mut().unwrap().remove("comparison");
     app.set_pref("reader_workspace_v1", &snap.to_string());
     drop(app);
-    let app = restored(&dir);
-    assert_eq!(app.reader.as_ref().unwrap().personal_id, Some(1));
-    assert!(app.detached.is_empty());
+    let app = restored_detached(&dir);
+    assert!(app.reader.is_none());
+    assert_eq!(app.detached.len(), 1);
+    assert_eq!(app.detached[0].1.personal_id, Some(1));
 }
 
 #[test]
