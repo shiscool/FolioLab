@@ -10,6 +10,7 @@ mod backup;
 mod citations;
 mod collab;
 mod community;
+mod community_export;
 mod database;
 mod evidence;
 mod fonts;

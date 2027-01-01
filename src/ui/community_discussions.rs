@@ -2,7 +2,7 @@
 use super::*;
 use crate::app::lan::Dialog;
 use crate::collab::community_proto::DiscussionGroupMeta;
-use crate::theme::{aligned_dropdown, row_centered, status_pill, toggle_switch};
+use crate::theme::{row_centered, toggle_switch};
 use crate::wallpaper::WallpaperRegion;
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -30,6 +30,14 @@ impl PaperApp {
         dark: bool,
         is_zh: bool,
     ) {
+        self.community.poll_public_discussions(ctx);
+        self.community.poll_public_discussion_actions(ctx);
+        if self.community.public_discussion_join_approved_pending
+            && !self.cloud_auth_token.is_empty()
+        {
+            self.community.public_discussion_join_approved_pending = false;
+            self.sync_cloud_account_groups(true);
+        }
         // Paint the same Center wallpaper or solid canvas behind Discussions panels so it never falls through to black.
         let avail_rect = ctx.available_rect();
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
@@ -223,6 +231,71 @@ impl PaperApp {
         if self.lan.dialog.is_some() {
             self.group_dialogs(ctx, p, is_zh);
         }
+        if let Some(gid) = self.community.show_discussion_join_requests.clone() {
+            let mut open = !crate::theme::dialog_escape(ctx);
+            crate::theme::modal_window(
+                ctx,
+                p,
+                egui::RichText::new("讨论组加入申请").strong().color(p.ink),
+            )
+            .open(&mut open)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                let pending: Vec<_> = self
+                    .community
+                    .public_discussion_incoming
+                    .iter()
+                    .filter(|r| r.group_id == gid && r.status == "pending")
+                    .cloned()
+                    .collect();
+                if pending.is_empty() {
+                    ui.add_space(12.0);
+                    ui.weak("暂无待处理的加入申请");
+                } else {
+                    for req in pending {
+                        crate::theme::row_centered(ui, 32.0, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&req.user_name)
+                                        .strong()
+                                        .color(p.ink),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if danger_button(ui, p, "拒绝").clicked() {
+                                        self.community.resolve_public_discussion_request(
+                                            &req.group_id,
+                                            &req.user_id,
+                                            false,
+                                        );
+                                    }
+                                    if primary_button(ui, p, "同意").clicked() {
+                                        self.community.resolve_public_discussion_request(
+                                            &req.group_id,
+                                            &req.user_id,
+                                            true,
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, p, "关闭").clicked() {
+                        self.community.show_discussion_join_requests = None;
+                    }
+                });
+            });
+            if !open {
+                self.community.show_discussion_join_requests = None;
+            }
+        }
         *dialog.lock().unwrap() = std::mem::replace(&mut self.lan.dialog, main_dialog);
     }
 
@@ -254,16 +327,25 @@ impl PaperApp {
                 .filter(|m| m.is_public)
                 .cloned()
                 .collect();
-            others.sort_by(|a, b| a.group_name.cmp(&b.group_name));
+            others.sort_by(|a, b| {
+                let aj = self.groups.iter().any(|g| g.id == a.group_id);
+                let bj = self.groups.iter().any(|g| g.id == b.group_id);
+                bj.cmp(&aj).then_with(|| a.group_name.cmp(&b.group_name))
+            });
             if others.is_empty() {
                 ui.weak(if is_zh { "暂无公开讨论组" } else { "No public groups" });
             }
             for meta in others {
                 ui.push_id(&meta.group_id, |ui| {
-                    if self.discussion_card(ui, p, &meta, is_zh).clicked() {
+                    let resp = self.discussion_card(ui, p, &meta, is_zh);
+                    if resp.clicked() {
                         self.select_group(&meta.group_id, None, false);
                     }
+                    resp.context_menu(|ui| {
+                        self.discussion_meta_context_menu(ui, p, &meta, is_zh);
+                    });
                 });
+                ui.add_space(2.0);
             }
         }
     }
@@ -278,69 +360,193 @@ impl PaperApp {
         let id = &meta.group_id;
         let selected = self.lan.active.as_ref() == Some(id);
         let online = self.lan.online.contains(id);
-        ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-            egui::Frame::NONE
-                .inner_margin(8)
-                .corner_radius(RADIUS_MD)
-                .fill(if selected {
-                    p.primary_tint
+        let joined = self.groups.iter().any(|g| &g.id == id);
+        let papers = self.community.links_for_discussion(id).len();
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 32.0),
+            egui::Sense::click(),
+        );
+        if ui.is_rect_visible(rect) {
+            let bg = if selected {
+                p.primary_tint
+            } else if response.hovered() {
+                p.surface_card
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            if bg != egui::Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(RADIUS_MD), bg);
+            }
+            if selected {
+                let accent = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 2.0, rect.top() + 6.0),
+                    egui::vec2(3.0, rect.height() - 12.0),
+                );
+                ui.painter()
+                    .rect_filled(accent, egui::CornerRadius::same(2), p.primary);
+            }
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 17.0, rect.center().y),
+                egui::vec2(14.0, 14.0),
+            );
+            paint_icon(
+                ui.painter(),
+                icon_rect,
+                if selected {
+                    Icon::Disclosure { open: true }
                 } else {
-                    p.surface_card
-                })
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if selected { p.primary } else { p.hairline_soft },
-                ))
-                .show(ui, |ui| {
-                    row_centered(ui, 24., |ui| {
-                        let (dot, resp) =
-                            ui.allocate_exact_size(egui::vec2(9., 9.), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            dot.center(),
-                            3.5,
-                            if online { p.success } else { p.muted_soft },
-                        );
-                        resp.on_hover_text(if online {
-                            if is_zh { "在线" } else { "Online" }
-                        } else {
-                            if is_zh { "离线" } else { "Offline" }
-                        });
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&meta.group_name).strong())
-                                .truncate(),
-                        )
-                        .on_hover_text(&meta.group_name);
-                    });
-                    row_centered(ui, 24., |ui| {
-                        if meta.is_public {
-                            status_pill(ui, if is_zh { "公开" } else { "Public" }, p.primary, p.primary_tint, p.primary_tint);
-                        } else {
-                            status_pill(ui, if is_zh { "私密" } else { "Private" }, p.muted, p.surface_input, p.hairline_soft);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(if is_zh {
-                                    format!(
-                                        "{} 篇 · {} 人",
-                                        self.community.links_for_discussion(id).len(),
-                                        meta.member_count
-                                    )
-                                } else {
-                                    format!(
-                                        "{} papers · {} members",
-                                        self.community.links_for_discussion(id).len(),
-                                        meta.member_count
-                                    )
-                                })
-                                .small()
-                                .color(p.muted),
-                            )
-                            .truncate(),
-                        );
-                    });
-                });
-        })
-        .response
+                    Icon::Group
+                },
+                if selected { p.primary } else { p.muted },
+            );
+            if online {
+                ui.painter().circle_filled(
+                    egui::pos2(rect.left() + 7.0, rect.bottom() - 7.0),
+                    2.8,
+                    p.success,
+                );
+            }
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 31.0, rect.top()),
+                egui::pos2(rect.right() - 118.0, rect.bottom()),
+            );
+            let galley = ui.painter().layout_no_wrap(
+                meta.group_name.clone(),
+                egui::FontId::proportional(13.0),
+                if selected { p.ink } else { p.body },
+            );
+            ui.painter().with_clip_rect(clip).galley(
+                egui::pos2(rect.left() + 32.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                p.ink,
+            );
+            if meta.is_public {
+                ui.painter().text(
+                    egui::pos2(rect.right() - 94.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    if is_zh { "公开" } else { "Public" },
+                    egui::FontId::proportional(10.5),
+                    p.primary,
+                );
+            }
+            ui.painter().text(
+                egui::pos2(rect.right() - 8.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                if is_zh {
+                    format!("{}篇·{}人", papers, meta.member_count)
+                } else {
+                    format!("{}p·{}m", papers, meta.member_count)
+                },
+                egui::FontId::proportional(11.0),
+                p.muted,
+            );
+        }
+        response.on_hover_text(format!(
+            "{} · {}",
+            meta.group_name,
+            if joined {
+                if is_zh { "已加入" } else { "Joined" }
+            } else if is_zh {
+                "公开讨论组，右键可申请加入"
+            } else {
+                "Public group · right-click to join"
+            }
+        ))
+    }
+
+    fn discussion_meta_context_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        meta: &DiscussionGroupMeta,
+        is_zh: bool,
+    ) {
+        crate::theme::apply_context_menu_style(ui, p);
+        let gid = &meta.group_id;
+        let joined = self.groups.iter().any(|g| &g.id == gid);
+        if joined {
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "进入讨论组" } else { "Open" }, None, true).clicked() {
+                self.select_group(gid, None, false);
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "连接信息" } else { "Connection" }, None, true).clicked() {
+                self.lan.dialog = Some(Dialog::Info(gid.clone()));
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "修改本群用户名…" } else { "Group nickname…" }, None, true).clicked() {
+                let current = self.group_nicknames.get(gid).cloned().unwrap_or_default();
+                self.lan.dialog = Some(Dialog::GroupNickname { group_id: gid.clone(), name: current });
+                ui.close_menu();
+            }
+            let toggle_lbl = if meta.is_public {
+                if is_zh { "设为私密讨论组" } else { "Make private" }
+            } else if is_zh {
+                "设为公开讨论组"
+            } else {
+                "Make public"
+            };
+            if crate::theme::ctx_menu_item(ui, p, toggle_lbl, None, true).clicked() {
+                self.community.set_discussion_public(
+                    gid,
+                    &meta.group_name,
+                    &meta.owner_id,
+                    meta.member_count,
+                    !meta.is_public,
+                    &self.identity.user_id,
+                );
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "复制讨论组名称" } else { "Copy name" }, None, true).clicked() {
+                ui.ctx().copy_text(meta.group_name.clone());
+                self.community.set_feedback(true, if is_zh { "已复制讨论组名称" } else { "Group name copied" });
+                ui.close_menu();
+            }
+            crate::theme::ctx_menu_sep(ui, p);
+            let is_owner = self.groups.iter().any(|g| {
+                &g.id == gid && matches!(g.role.as_str(), "host" | "cloud_host")
+            });
+            if crate::theme::ctx_menu_danger(
+                ui,
+                p,
+                if is_owner {
+                    if is_zh { "解散讨论组…" } else { "Dissolve…" }
+                } else if is_zh {
+                    "退出讨论组…"
+                } else {
+                    "Leave group…"
+                },
+                None,
+            )
+            .clicked()
+            {
+                self.lan.dialog = Some(Dialog::Dissolve(gid.clone()));
+                ui.close_menu();
+            }
+        } else {
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "申请加入讨论组…" } else { "Request to join…" }, None, true).clicked() {
+                self.community.apply_public_discussion(gid, &meta.group_name);
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "使用邀请码 / PIN 加入…" } else { "Join with invite / PIN…" }, None, true).clicked() {
+                self.lan.join_dialog(None, &self.cloud_server_addr);
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "查看公开信息" } else { "View public info" }, None, true).clicked() {
+                self.select_group(gid, None, false);
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "复制讨论组名称" } else { "Copy name" }, None, true).clicked() {
+                ui.ctx().copy_text(meta.group_name.clone());
+                self.community.set_feedback(true, if is_zh { "已复制讨论组名称" } else { "Group name copied" });
+                ui.close_menu();
+            }
+            if crate::theme::ctx_menu_item(ui, p, if is_zh { "复制服务器地址" } else { "Copy server address" }, None, true).clicked() {
+                ui.ctx().copy_text(self.cloud_server_addr.clone());
+                self.community.set_feedback(true, if is_zh { "已复制服务器地址" } else { "Server address copied" });
+                ui.close_menu();
+            }
+        }
     }
 
     fn discussion_workspace_header(
@@ -369,6 +575,30 @@ impl PaperApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if joined {
+                    let owner = self.groups.iter().any(|g| {
+                        &g.id == gid && matches!(g.role.as_str(), "host" | "cloud_host")
+                    });
+                    if owner && meta.is_public {
+                        let pending_count = self
+                            .community
+                            .public_discussion_incoming
+                            .iter()
+                            .filter(|r| &r.group_id == gid && r.status == "pending")
+                            .count();
+                        let label = if pending_count > 0 {
+                            format!("加入申请 ({pending_count})")
+                        } else if is_zh {
+                            "加入申请".to_owned()
+                        } else {
+                            "Requests".to_owned()
+                        };
+                        if compact_button(ui, p, &label).clicked() {
+                            self.community.show_discussion_join_requests = Some(gid.clone());
+                            self.community.public_discussion_poll = None;
+                            let ctx = ui.ctx().clone();
+                            self.community.poll_public_discussions(&ctx);
+                        }
+                    }
                     if compact_button(ui, p, if is_zh { "连接信息" } else { "Connection" }).clicked() {
                         self.lan.dialog = Some(Dialog::Info(gid.clone()));
                     }
@@ -400,20 +630,33 @@ impl PaperApp {
                     }
                     ui.label(if is_zh { "公开讨论" } else { "Public" });
                 } else if primary_button(ui, p, if is_zh { "加入讨论组" } else { "Join" }).clicked() {
-                    self.lan.join_dialog(None, &self.cloud_server_addr);
+                    if meta.is_public {
+                        self.community.apply_public_discussion(gid, &meta.group_name);
+                    } else {
+                        self.lan.join_dialog(None, &self.cloud_server_addr);
+                    }
                 }
             });
         });
         row_centered(ui, 28., |ui| {
             ui.strong(if is_zh { "正在讨论的论文" } else { "Linked Papers" });
             if joined {
-                aligned_dropdown(
+                let popup_id = ui.make_persistent_id(("bind_paper", gid));
+                let btn = compact_button(ui, p, if is_zh { "+ 关联讨论论文" } else { "+ Link Paper" });
+                if btn.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                }
+                egui::popup_below_widget(
                     ui,
-                    p,
-                    ("bind_paper", gid),
-                    148.,
-                    if is_zh { "+ 关联讨论论文" } else { "+ Link Paper" },
-                    |ui| self.discussion_picker(ui, gid, is_zh),
+                    popup_id,
+                    &btn,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        crate::theme::apply_context_menu_style(ui, p);
+                        ui.set_min_width(390.0);
+                        ui.set_max_width(390.0);
+                        self.discussion_picker(ui, p, gid, is_zh);
+                    },
                 );
             }
         });
@@ -463,7 +706,7 @@ impl PaperApp {
         }
     }
 
-    fn discussion_picker(&mut self, ui: &mut egui::Ui, gid: &str, is_zh: bool) {
+    fn discussion_picker(&mut self, ui: &mut egui::Ui, p: &ThemePalette, gid: &str, is_zh: bool) {
         ui.set_width(380.);
         let key = ui.id().with("paper_source");
         let search_key = ui.id().with("paper_search");
@@ -529,17 +772,31 @@ impl PaperApp {
                             return;
                         }
                         any = true;
-                        let resp = ui
-                            .scope_builder(
-                                egui::UiBuilder::new().sense(egui::Sense::click()),
-                                |ui| {
-                                    row_centered(ui, 26., |ui| {
-                                        ui.add(egui::Label::new(title).truncate());
-                                    });
-                                },
-                            )
-                            .response
-                            .on_hover_text(title);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Sense::click(),
+                        );
+                        if ui.is_rect_visible(rect) {
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(6),
+                                    p.surface_card,
+                                );
+                            }
+                            let clip = rect.shrink2(egui::vec2(8.0, 0.0));
+                            let galley = ui.painter().layout_no_wrap(
+                                title.to_owned(),
+                                egui::FontId::proportional(TEXT_SM),
+                                if resp.hovered() { p.ink } else { p.body },
+                            );
+                            ui.painter().with_clip_rect(clip).galley(
+                                egui::pos2(clip.left(), rect.center().y - galley.size().y * 0.5),
+                                galley,
+                                p.ink,
+                            );
+                        }
+                        let resp = resp.on_hover_text(title);
                         if resp.clicked() {
                             picked = Some((
                                 title.to_owned(),

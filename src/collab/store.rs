@@ -154,6 +154,27 @@ impl HubStore {
         Ok(token)
     }
 
+    /// Issue (or return existing) member token for an approved public-group join request.
+    pub fn admit_approved(&self, user_id: &str) -> Result<String, String> {
+        if user_id.trim().is_empty() {
+            return Err("无效用户".into());
+        }
+        if user_id == self.owner {
+            return Ok(self.group.access_token.clone());
+        }
+        if let Some(token) = self.member_token(user_id) {
+            return Ok(token);
+        }
+        let token = Uuid::new_v4().to_string();
+        self.db
+            .execute(
+                "INSERT INTO hub_members(user_id,token) VALUES (?1,?2)",
+                params![user_id, token],
+            )
+            .map_err(sql)?;
+        Ok(token)
+    }
+
     pub fn admins(&self) -> Result<Admins, String> {
         let mut query = self
             .db

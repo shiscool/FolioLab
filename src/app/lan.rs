@@ -47,6 +47,20 @@ pub(in crate::app) enum Dialog {
     Purge(Box<GroupPaper>),
 }
 
+fn sync_community_group_dialog(ctx: &egui::Context, dialog: Option<Dialog>) {
+    let slot = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Option<Dialog>>>>(
+            egui::Id::new("community_group_dialog"),
+        )
+        .clone()
+    });
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    *guard = dialog;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Download {
     Read,
@@ -1016,7 +1030,11 @@ impl PaperApp {
         Ok(false)
     }
 
-    fn finish_lan_job(&mut self, result: Outcome) -> Result<(), String> {
+    fn finish_lan_job(
+        &mut self,
+        result: Outcome,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
         match result {
             Outcome::Authenticated(resp, server_addr, silent, epoch) => {
                 if epoch != self.lan.auth_epoch {
@@ -1092,6 +1110,9 @@ impl PaperApp {
                 if show {
                     self.select_group(&g.id, None, false);
                     self.lan.dialog = Some(Dialog::Info(g.id.clone()));
+                    if self.community.open {
+                        sync_community_group_dialog(ctx, Some(Dialog::Info(g.id.clone())));
+                    }
                 }
                 self.connect_group(g);
             }
@@ -1102,6 +1123,9 @@ impl PaperApp {
                 self.groups = database::groups(&self.db)?;
                 self.select_group(&g.id, None, false);
                 self.lan.dialog = Some(Dialog::Info(g.id.clone()));
+                if self.community.open {
+                    sync_community_group_dialog(ctx, Some(Dialog::Info(g.id.clone())));
+                }
                 self.connect_group(g);
             }
             Outcome::HealthChecked(msg) => {
@@ -1115,6 +1139,9 @@ impl PaperApp {
                 shared::save_group(&self.db, &g)?;
                 self.groups = database::groups(&self.db)?;
                 self.lan.dialog = None;
+                if self.community.open {
+                    sync_community_group_dialog(ctx, None);
+                }
                 self.select_group(&g.id, None, false);
                 self.connect_group(g);
             }
@@ -1152,7 +1179,7 @@ impl PaperApp {
             .collect();
         for (key, result) in finished {
             self.lan.jobs.remove(&key);
-            if let Err(e) = result.and_then(|out| self.finish_lan_job(out)) {
+            if let Err(e) = result.and_then(|out| self.finish_lan_job(out, ctx)) {
                 if key == "health" {
                     self.lan.health_feedback = Some(Err(e.clone()));
                 }
