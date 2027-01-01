@@ -51,8 +51,9 @@ impl PaperApp {
         let dir = self.data_dir.clone();
         self.maintenance = Some(Task::Backup(rx));
         self.set_notice(NoticeKind::Info, "正在备份本机文库、托管群组及附件…");
+        let community = self.backup_community;
         std::thread::spawn(move || {
-            let _ = tx.send(backup::snapshot(&dir, &parent));
+            let _ = tx.send(backup::snapshot(&dir, &parent, community));
         });
     }
 
@@ -86,6 +87,9 @@ impl PaperApp {
         let (tx, rx) = mpsc::channel();
         let dir = self.data_dir.clone();
         let placeholder = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        if stage.join("community.sqlite3").exists() {
+            drop(self.community.db.take());
+        }
         let previous = std::mem::replace(&mut self.db, placeholder);
         self.maintenance = Some(Task::Installing(rx));
         std::thread::spawn(move || {

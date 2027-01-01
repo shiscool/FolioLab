@@ -81,7 +81,6 @@ impl SavedWindow {
 struct Pending {
     snapshot: Snapshot,
     verified: Receiver<HashMap<(usize, usize), PathBuf>>,
-    keep_library: bool,
 }
 
 #[derive(Default)]
@@ -278,7 +277,6 @@ impl PaperApp {
         self.workspace.pending = Some(Pending {
             snapshot,
             verified,
-            keep_library: false,
         });
         Ok(())
     }
@@ -294,17 +292,6 @@ impl PaperApp {
             }
             return;
         }
-        // Never take focus away after the user has started working.
-        pending.keep_library |= ctx.input(|i| {
-            i.pointer.any_pressed()
-                || i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
-                    )
-                })
-                || !i.raw.dropped_files.is_empty()
-        });
         let verified = match pending.verified.try_recv() {
             Ok(files) => files,
             Err(mpsc::TryRecvError::Empty) => {
@@ -317,11 +304,7 @@ impl PaperApp {
                 return;
             }
         };
-        let Some(Pending {
-            snapshot,
-            keep_library,
-            ..
-        }) = self.workspace.pending.take()
+        let Some(Pending { snapshot, .. }) = self.workspace.pending.take()
         else {
             return;
         };
@@ -384,26 +367,15 @@ impl PaperApp {
                 continue;
             };
             let split = comparison.filter(|key| *key != active.key());
-            if window == 0 {
-                self.reader_tabs_left = restored;
-                self.reader = Some(active);
-                self.reader_tabs_right = right;
-                self.split_reader = split;
-                self.reader_hidden = snapshot.hidden || keep_library || self.open_rx.is_some();
-                if !self.reader_hidden {
-                    self.update_tab_presence(None);
-                }
-            } else {
-                let mut tabs = reading::WindowTabs::default();
-                tabs.left = restored;
-                tabs.right = right;
-                tabs.split = split;
-                self.detached.push((
-                    egui::ViewportId::from_hash_of(uuid::Uuid::new_v4()),
-                    active,
-                    tabs,
-                ));
-            }
+            let mut tabs = reading::WindowTabs::default();
+            tabs.left = restored;
+            tabs.right = right;
+            tabs.split = split;
+            self.detached.push((
+                egui::ViewportId::from_hash_of(uuid::Uuid::new_v4()),
+                active,
+                tabs,
+            ));
         }
         self.workspace.last = Some(snapshot);
         if skipped > 0 {

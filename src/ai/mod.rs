@@ -586,3 +586,33 @@ mod tests {
         );
     }
 }
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SendScope {
+    pub pdf: bool,
+    pub notes: bool,
+    pub annotations: bool,
+    pub history: bool,
+}
+impl SendScope {
+    pub fn controls(&mut self, ui: &mut eframe::egui::Ui, endpoint: &str, zh: bool) {
+        ui.weak(format!(
+            "{} · {}",
+            if zh {
+                "问题与选段"
+            } else {
+                "Question and quote"
+            },
+            endpoint
+        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.pdf, if zh { "全文" } else { "Full PDF" });
+            ui.checkbox(&mut self.notes, if zh { "笔记" } else { "Notes" });
+            ui.checkbox(
+                &mut self.annotations,
+                if zh { "批注" } else { "Annotations" },
+            );
+            ui.checkbox(&mut self.history, if zh { "历史" } else { "History" });
+        });
+    }
+}

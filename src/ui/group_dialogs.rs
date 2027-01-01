@@ -3,7 +3,6 @@ use super::group_library::folder_label;
 use super::*;
 use crate::app::lan::Dialog;
 use crate::collab::protocol::SyncPayload;
-use crate::database::shared;
 use crate::models::{now, GroupFolder};
 use uuid::Uuid;
 
@@ -69,7 +68,6 @@ impl PaperApp {
                     "新建文件夹"
                 }
             }
-            Dialog::Share { .. } => "分享到群组",
             Dialog::Purge(_) => "彻底删除群组论文",
         };
         let mut open = !crate::theme::dialog_escape(ctx);
@@ -589,27 +587,6 @@ impl PaperApp {
                                 self.lan.tree_collapsed=false;
                             }
                             self.submit_notice(group,SyncPayload::FolderUpsert{folder});done=true;
-                        }
-                    }
-                    Dialog::Share{papers,group,folder}=>{
-                        ui.label(egui::RichText::new(format!("共享 {} 篇文献",papers.len())).strong());
-                        ui.weak("会共享 PDF 与文献元数据。私人笔记、标签和个人批注保留在本机。");
-                        ui.add_space(8.);
-                        let label=self.groups.iter().find(|g|&g.id==group).map_or("选择群组",|g|g.name.as_str());
-                        egui::ComboBox::from_id_salt("share_target").selected_text(label).width(345.).show_ui(ui,|ui|{
-                            for g in &self.groups {if ui.selectable_value(group,g.id.clone(),&g.name).changed(){*folder=None;}}
-                        });
-                        let folders=shared::folders(&self.db,group).unwrap_or_default();
-                        egui::ComboBox::from_id_salt("share_folder").width(345.).selected_text(folder_label(&folders,folder.as_deref())).show_ui(ui,|ui|{
-                            ui.selectable_value(folder,None,"根目录");
-                            for f in &folders {ui.selectable_value(folder,Some(f.id.clone()),folder_label(&folders,Some(&f.id)));}
-                        });
-                        ui.add_space(8.);
-                        if primary_button_state(ui,p,"共享论文",self.lan.online.contains(group),Some("请先连接该群组"),None).clicked(){
-                            for paper in papers.drain(..) {
-                                self.upload_pdf(group,folder.clone(),paper.pdf_path.clone().into(),Some(paper));
-                            }
-                            done=true;
                         }
                     }
                     Dialog::Purge(paper)=>{

@@ -8,8 +8,8 @@
 //! - Editor right-click context menu & live character/line counter.
 
 use crate::theme::{
-    apply_context_menu_style, compact_button, ctx_menu_item, ctx_menu_sep, row_centered,
-    ThemePalette, TEXT_BASE, TEXT_XS,
+    apply_context_menu_style, ctx_menu_item, ctx_menu_sep, row_centered, ThemePalette, RADIUS_LG,
+    RADIUS_MD, TEXT_BASE, TEXT_SM, TEXT_XS,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,10 @@ pub(crate) struct MarkdownEditorState {
     redo_stack: Vec<Snapshot>,
     last_observed: String,
     initialized: bool,
+    slash_start: Option<usize>,
+    slash_selected: usize,
+    slash_query_prev: String,
+    slash_scroll_to_selected: bool,
     pending_files_rx:
         Option<std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<PathBuf>>>>>,
 }
@@ -39,9 +43,183 @@ impl Default for MarkdownEditorState {
             redo_stack: Vec::new(),
             last_observed: String::new(),
             initialized: false,
+            slash_start: None,
+            slash_selected: 0,
+            slash_query_prev: String::new(),
+            slash_scroll_to_selected: false,
             pending_files_rx: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlashAction {
+    Paragraph,
+    Heading1,
+    Heading2,
+    Heading3,
+    Bullet,
+    TaskList,
+    Numbered,
+    Quote,
+    Code,
+    Divider,
+    Table,
+    Link,
+    Image,
+    Attachment,
+}
+
+struct SlashCommand {
+    action: SlashAction,
+    icon: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    hint_zh: &'static str,
+    hint_en: &'static str,
+    keywords: &'static str,
+}
+
+const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        action: SlashAction::Paragraph,
+        icon: "T",
+        zh: "正文",
+        en: "Text",
+        hint_zh: "普通段落",
+        hint_en: "Plain paragraph",
+        keywords: "text paragraph zhengwen 正文 普通",
+    },
+    SlashCommand {
+        action: SlashAction::Heading1,
+        icon: "H1",
+        zh: "一级标题",
+        en: "Heading 1",
+        hint_zh: "页面大标题",
+        hint_en: "Large section heading",
+        keywords: "h1 heading1 title biaoti 标题 一级",
+    },
+    SlashCommand {
+        action: SlashAction::Heading2,
+        icon: "H2",
+        zh: "二级标题",
+        en: "Heading 2",
+        hint_zh: "章节标题",
+        hint_en: "Medium section heading",
+        keywords: "h2 heading2 title biaoti 标题 二级",
+    },
+    SlashCommand {
+        action: SlashAction::Heading3,
+        icon: "H3",
+        zh: "三级标题",
+        en: "Heading 3",
+        hint_zh: "小节标题",
+        hint_en: "Small section heading",
+        keywords: "h3 heading3 title biaoti 标题 三级",
+    },
+    SlashCommand {
+        action: SlashAction::Bullet,
+        icon: "•",
+        zh: "无序列表",
+        en: "Bulleted list",
+        hint_zh: "创建项目符号列表",
+        hint_en: "Create a bulleted list",
+        keywords: "bullet list ul wuxu 列表 无序",
+    },
+    SlashCommand {
+        action: SlashAction::TaskList,
+        icon: "☐",
+        zh: "任务列表",
+        en: "To-do list",
+        hint_zh: "创建待办事项",
+        hint_en: "Track tasks",
+        keywords: "todo task checkbox renwu 任务 待办 复选",
+    },
+    SlashCommand {
+        action: SlashAction::Numbered,
+        icon: "1.",
+        zh: "有序列表",
+        en: "Numbered list",
+        hint_zh: "创建编号列表",
+        hint_en: "Create a numbered list",
+        keywords: "number numbered ordered list ol youxu 列表 有序",
+    },
+    SlashCommand {
+        action: SlashAction::Quote,
+        icon: "“",
+        zh: "引用",
+        en: "Quote",
+        hint_zh: "引用一段文字",
+        hint_en: "Capture a quote",
+        keywords: "quote blockquote yinyong 引用",
+    },
+    SlashCommand {
+        action: SlashAction::Code,
+        icon: "</>",
+        zh: "代码块",
+        en: "Code block",
+        hint_zh: "插入代码片段",
+        hint_en: "Insert a code block",
+        keywords: "code block daima 代码",
+    },
+    SlashCommand {
+        action: SlashAction::Divider,
+        icon: "—",
+        zh: "分割线",
+        en: "Divider",
+        hint_zh: "用横线分隔内容",
+        hint_en: "Separate with a divider",
+        keywords: "divider hr line fenge 分割线",
+    },
+    SlashCommand {
+        action: SlashAction::Table,
+        icon: "▦",
+        zh: "表格",
+        en: "Table",
+        hint_zh: "插入 Markdown 表格",
+        hint_en: "Insert a table",
+        keywords: "table grid biaoge 表格",
+    },
+    SlashCommand {
+        action: SlashAction::Link,
+        icon: "↗",
+        zh: "链接",
+        en: "Link",
+        hint_zh: "插入网页或文献链接",
+        hint_en: "Add a link",
+        keywords: "link url lianjie 链接",
+    },
+    SlashCommand {
+        action: SlashAction::Image,
+        icon: "▣",
+        zh: "图片 / GIF",
+        en: "Image / GIF",
+        hint_zh: "从本机选择图片或动图",
+        hint_en: "Choose an image or GIF",
+        keywords: "image picture gif tupian 图片 动图",
+    },
+    SlashCommand {
+        action: SlashAction::Attachment,
+        icon: "＋",
+        zh: "附件",
+        en: "File",
+        hint_zh: "插入 PDF、文档或代码附件",
+        hint_en: "Attach a PDF, document or file",
+        keywords: "attachment file pdf fujian 附件 文件",
+    },
+];
+
+fn slash_matches(command: &SlashCommand, query: &str, _is_zh: bool) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    format!(
+        "{} {} {} {} {}",
+        command.zh, command.en, command.hint_zh, command.hint_en, command.keywords
+    )
+    .to_lowercase()
+    .contains(&query)
 }
 
 impl MarkdownEditorState {
@@ -95,7 +273,47 @@ impl MarkdownEditorState {
         self.redo_stack.clear();
         self.last_observed = text.to_owned();
         self.initialized = true;
+        self.slash_start = None;
+        self.slash_selected = 0;
+        self.slash_query_prev.clear();
+        self.slash_scroll_to_selected = false;
         self.pending_files_rx = None;
+    }
+
+    fn close_slash(&mut self) {
+        self.slash_start = None;
+        self.slash_selected = 0;
+        self.slash_query_prev.clear();
+        self.slash_scroll_to_selected = false;
+    }
+
+    fn slash_query(&self, text: &str) -> Option<String> {
+        let start = self.slash_start?;
+        let chars: Vec<char> = text.chars().collect();
+        if chars.get(start) != Some(&'/') {
+            return None;
+        }
+        let cursor = self.last_cursor.1.min(chars.len());
+        if cursor <= start {
+            return None;
+        }
+        let query: String = chars[start + 1..cursor].iter().collect();
+        if query.contains(['\n', '\r']) {
+            return None;
+        }
+        Some(query)
+    }
+
+    fn slash_filtered(&self, text: &str, is_zh: bool) -> Vec<usize> {
+        let Some(query) = self.slash_query(text) else {
+            return Vec::new();
+        };
+        SLASH_COMMANDS
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| slash_matches(command, &query, is_zh))
+            .map(|(index, _)| index)
+            .collect()
     }
 
     fn sync_external(&mut self, text: &str) {
@@ -158,6 +376,28 @@ impl MarkdownEditorState {
         let (a, b) = self.last_cursor;
         let start = a.min(b).min(total);
         let end = a.max(b).min(total);
+        self.push_undo(text, end);
+        let b_start = char_to_byte(text, start);
+        let b_end = char_to_byte(text, end);
+        text.replace_range(b_start..b_end, replacement);
+        let new_pos = start + replacement.chars().count();
+        self.last_cursor = (new_pos, new_pos);
+        self.last_observed = text.clone();
+        new_pos
+    }
+
+    /// Replace an arbitrary character-index range, preserving undo history.
+    pub fn replace_char_range(
+        &mut self,
+        text: &mut String,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> usize {
+        self.sync_external(text);
+        let total = text.chars().count();
+        let start = start.min(end).min(total);
+        let end = start.max(end.min(total));
         self.push_undo(text, end);
         let b_start = char_to_byte(text, start);
         let b_end = char_to_byte(text, end);
@@ -242,13 +482,26 @@ impl MarkdownEditorState {
 
     /// Insert a media/file Markdown snippet at the exact cursor position.
     pub fn insert_media_at_cursor(&mut self, text: &mut String, path: &Path) -> usize {
+        self.insert_media_at_cursor_in(text, path, "community_media")
+    }
+
+    pub fn insert_media_at_cursor_in(
+        &mut self,
+        text: &mut String,
+        path: &Path,
+        media_folder: &str,
+    ) -> usize {
         let raw_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("附件")
             .replace(['[', ']'], "");
         let name = crate::theme::clean_attachment_display_name(&raw_name);
-        let norm_path = path.to_string_lossy().replace('\\', "/");
+        let folder = media_folder.trim_matches('/');
+        let norm_path = format!(
+            "{folder}/{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
         let is_image = path
             .extension()
             .and_then(|e| e.to_str())
@@ -274,7 +527,7 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .map_or(s.len(), |(byte_idx, _)| byte_idx)
 }
 
-fn copy_media_into_dir(src: &Path, media_dir: &Path) -> PathBuf {
+fn copy_media_into_dir(src: &Path, media_dir: &Path) -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(media_dir);
     let ext = src
         .extension()
@@ -295,9 +548,9 @@ fn copy_media_into_dir(src: &Path, media_dir: &Path) -> PathBuf {
         ext
     ));
     if std::fs::copy(src, &dst).is_ok() {
-        dst
+        Some(dst)
     } else {
-        src.to_path_buf()
+        None
     }
 }
 
@@ -316,6 +569,7 @@ fn set_editor_cursor(ctx: &egui::Context, id: egui::Id, start: usize, end: usize
 pub(crate) struct MarkdownEditorResult {
     pub changed: bool,
     pub inserted_media: Vec<PathBuf>,
+    pub source_link: Option<crate::evidence::Link>,
 }
 
 /// Render a full Word/Markdown cursor-aware editor with formatting toolbar, shortcuts,
@@ -329,7 +583,10 @@ pub(crate) fn show_markdown_editor(
     text: &mut String,
     state: &mut MarkdownEditorState,
     media_dir: &Path,
+    media_folder: &str,
     is_markdown: bool,
+    is_zh: bool,
+    inline_marks: &[(std::ops::Range<usize>, crate::evidence::Link)],
     min_height: f32,
 ) -> MarkdownEditorResult {
     state.sync_external(text);
@@ -337,157 +594,19 @@ pub(crate) fn show_markdown_editor(
     let mut res = MarkdownEditorResult {
         changed: false,
         inserted_media: Vec::new(),
+        source_link: None,
     };
     let mut pending_cursor: Option<(usize, usize)> = None;
     for f in state.poll_file_pick(ctx) {
-        let saved = copy_media_into_dir(&f, media_dir);
-        let pos = state.insert_media_at_cursor(text, &saved);
+        let Some(saved) = copy_media_into_dir(&f, media_dir) else {
+            ui.colored_label(p.error, "附件复制失败");
+            continue;
+        };
+        let pos = state.insert_media_at_cursor_in(text, &saved, media_folder);
         pending_cursor = Some((pos, pos));
         res.inserted_media.push(saved);
         res.changed = true;
     }
-
-    // 1. Responsive Word/Markdown toolbar (folds formatting into compact menu in narrow split panes — fixes D12!)
-    let toolbar_avail = ui.available_width();
-    let narrow = toolbar_avail < 470.0;
-    row_centered(ui, 28.0, |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if is_markdown && !narrow {
-            if compact_button(ui, p, "B")
-                .on_hover_text("加粗 (Ctrl+B)")
-                .clicked()
-            {
-                pending_cursor = Some(state.wrap_selection(text, "**", "**", "加粗文本"));
-                res.changed = true;
-            }
-            if compact_button(ui, p, "I")
-                .on_hover_text("斜体 (Ctrl+I)")
-                .clicked()
-            {
-                pending_cursor = Some(state.wrap_selection(text, "*", "*", "斜体文本"));
-                res.changed = true;
-            }
-            if compact_button(ui, p, "H1")
-                .on_hover_text("一级标题 (Ctrl+1)")
-                .clicked()
-            {
-                let pos = state.insert_line_prefix(text, "# ");
-                pending_cursor = Some((pos, pos));
-                res.changed = true;
-            }
-            if compact_button(ui, p, "引用")
-                .on_hover_text("引用块")
-                .clicked()
-            {
-                let pos = state.insert_line_prefix(text, "> ");
-                pending_cursor = Some((pos, pos));
-                res.changed = true;
-            }
-            if compact_button(ui, p, "</>")
-                .on_hover_text("行内代码 (Ctrl+`)")
-                .clicked()
-            {
-                pending_cursor = Some(state.wrap_selection(text, "`", "`", "code"));
-                res.changed = true;
-            }
-            if compact_button(ui, p, "列表")
-                .on_hover_text("无序列表")
-                .clicked()
-            {
-                let pos = state.insert_line_prefix(text, "- ");
-                pending_cursor = Some((pos, pos));
-                res.changed = true;
-            }
-            if compact_button(ui, p, "链接")
-                .on_hover_text("插入链接 (Ctrl+K)")
-                .clicked()
-            {
-                pending_cursor = Some(state.wrap_selection(text, "[", "](https://)", "链接文字"));
-                res.changed = true;
-            }
-        } else if is_markdown {
-            crate::theme::aligned_dropdown(
-                ui,
-                p,
-                ("md_fmt_menu", id_salt),
-                74.0,
-                "格式",
-                |ui| {
-                    if ctx_menu_item(ui, p, "加粗", Some("Ctrl+B"), true).clicked() {
-                        pending_cursor = Some(state.wrap_selection(text, "**", "**", "加粗文本"));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ctx_menu_item(ui, p, "斜体", Some("Ctrl+I"), true).clicked() {
-                        pending_cursor = Some(state.wrap_selection(text, "*", "*", "斜体文本"));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ctx_menu_item(ui, p, "一级标题", Some("Ctrl+1"), true).clicked() {
-                        let pos = state.insert_line_prefix(text, "# ");
-                        pending_cursor = Some((pos, pos));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ctx_menu_item(ui, p, "引用块", None, true).clicked() {
-                        let pos = state.insert_line_prefix(text, "> ");
-                        pending_cursor = Some((pos, pos));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ctx_menu_item(ui, p, "行内代码", Some("Ctrl+`"), true).clicked() {
-                        pending_cursor = Some(state.wrap_selection(text, "`", "`", "code"));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ctx_menu_item(ui, p, "无序列表", None, true).clicked() {
-                        let pos = state.insert_line_prefix(text, "- ");
-                        pending_cursor = Some((pos, pos));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    if ctx_menu_item(ui, p, "插入链接", Some("Ctrl+K"), true).clicked() {
-                        pending_cursor =
-                            Some(state.wrap_selection(text, "[", "](https://)", "链接文字"));
-                        res.changed = true;
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                },
-            );
-        }
-        if compact_button(ui, p, if narrow { "插图" } else { "插图/GIF" })
-            .on_hover_text("在光标位置插入图片或 GIF 动图（也支持 Ctrl+V 直接粘贴截图）")
-            .clicked()
-        {
-            state.spawn_file_pick(true);
-        }
-        if compact_button(ui, p, if narrow { "附件" } else { "插附件" })
-            .on_hover_text("在光标位置插入 PDF / 文档 / 代码附件")
-            .clicked()
-        {
-            state.spawn_file_pick(false);
-        }
-        if compact_button(ui, p, "↶")
-            .on_hover_text("撤销 (Ctrl+Z)")
-            .clicked()
-        {
-            if let Some(pos) = state.undo(text) {
-                pending_cursor = Some((pos, pos));
-                res.changed = true;
-            }
-        }
-        if compact_button(ui, p, "↷")
-            .on_hover_text("重做 (Ctrl+Y)")
-            .clicked()
-        {
-            if let Some(pos) = state.redo(text) {
-                pending_cursor = Some((pos, pos));
-                res.changed = true;
-            }
-        }
-    });
-
-    ui.add_space(4.0);
 
     // 2. Intercept Word/Markdown shortcuts BEFORE TextEdit consumes them (only while focused!)
     let is_focused = ctx.memory(|m| m.has_focus(edit_id));
@@ -502,13 +621,35 @@ pub(crate) fn show_markdown_editor(
         let mut do_tab: i8 = 0;
         let mut do_list_enter = false;
         let mut do_paste_image = false;
+        let slash_open = is_markdown && state.slash_start.is_some();
+        let slash_count = if slash_open {
+            state.slash_filtered(text, is_zh).len()
+        } else {
+            0
+        };
+        let mut slash_move: i8 = 0;
+        let mut slash_accept = false;
+        let mut slash_close = false;
 
         ctx.input_mut(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
             let ime_active = i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
-            if cmd && !shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+            if slash_open {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    slash_move = 1;
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    slash_move = -1;
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    slash_close = true;
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    slash_accept = true;
+                }
+            }
+            if slash_move != 0 || slash_accept || slash_close {
+                // Slash-menu navigation consumes the key before editor shortcuts.
+            } else if cmd && !shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
                 do_undo = true;
             } else if (cmd && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y))
                 || (cmd
@@ -571,10 +712,39 @@ pub(crate) fn show_markdown_editor(
             }
         });
 
+        if slash_close {
+            state.close_slash();
+        }
+        if slash_move != 0 && slash_count > 0 {
+            state.slash_selected = if slash_move > 0 {
+                (state.slash_selected + 1) % slash_count
+            } else {
+                (state.slash_selected + slash_count - 1) % slash_count
+            };
+            state.slash_scroll_to_selected = true;
+            pending_cursor = Some(state.last_cursor);
+        }
+        if slash_accept {
+            let filtered = state.slash_filtered(text, is_zh);
+            if let Some(&command_index) = filtered
+                .get(state.slash_selected.min(filtered.len().saturating_sub(1)))
+            {
+                apply_slash_command(
+                    state,
+                    text,
+                    SLASH_COMMANDS[command_index].action,
+                    &mut pending_cursor,
+                    &mut res,
+                );
+            } else {
+                state.close_slash();
+            }
+        }
+
         if do_paste_image || crate::win_hooks::image_paste_requested(ctx) {
             if let Some(saved) = crate::win_hooks::paste_clipboard_image_to_dir(media_dir) {
                 crate::win_hooks::consume_image_paste(ctx);
-                let pos = state.insert_media_at_cursor(text, &saved);
+                let pos = state.insert_media_at_cursor_in(text, &saved, media_folder);
                 pending_cursor = Some((pos, pos));
                 res.inserted_media.push(saved);
                 res.changed = true;
@@ -671,57 +841,159 @@ pub(crate) fn show_markdown_editor(
     if !dropped.is_empty() && (is_focused || ui.rect_contains_pointer(ui.available_rect_before_wrap()))
     {
         for f in dropped {
-            let saved = copy_media_into_dir(&f, media_dir);
-            let pos = state.insert_media_at_cursor(text, &saved);
+            let Some(saved) = copy_media_into_dir(&f, media_dir) else {
+                ui.colored_label(p.error, "附件复制失败");
+                continue;
+            };
+            let pos = state.insert_media_at_cursor_in(text, &saved, media_folder);
             pending_cursor = Some((pos, pos));
             res.inserted_media.push(saved);
             res.changed = true;
         }
     }
 
-    // 4. Multiline TextEdit inside ScrollArea with fixed persistent Id + non-overlapping footer counter
-    let editor_box_h = (min_height - 20.0).max(120.0);
-    let before = text.clone();
-    let out = egui::ScrollArea::vertical()
-        .id_salt(("md_editor_scroll", id_salt))
-        .auto_shrink([false, false])
-        .max_height(editor_box_h)
-        .show(ui, |ui| {
-            egui::TextEdit::multiline(text)
-                .id(edit_id)
-                .desired_width(f32::INFINITY)
-                .min_size(egui::vec2(100.0, editor_box_h))
-                .font(egui::FontId::proportional(TEXT_BASE))
-                .lock_focus(true)
-                .show(ui)
-        })
-        .inner;
-    row_centered(ui, 18.0, |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let chars = text.chars().count();
-            let lines = text.lines().count().max(1);
-            ui.label(
-                egui::RichText::new(format!("{chars} 字 · {lines} 行"))
-                    .size(TEXT_XS)
-                    .color(p.muted_soft),
-            );
+    // 4. Notion-style document surface: borderless text, subtle footer, slash menu.
+    let typed_slash = is_focused
+        && is_markdown
+        && ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Text(text) if text == "/"))
         });
-    });
-
-    if out.response.changed() && *text != before {
-        state.push_undo(&before, state.last_cursor.1);
-        state.last_observed = text.clone();
-        res.changed = true;
-    }
-
-    // Track live cursor range whenever present
-    if let Some(range) = out.cursor_range {
-        let a = range.primary.ccursor.index;
-        let b = range.secondary.ccursor.index;
-        if pending_cursor.is_none() {
-            state.last_cursor = (a.min(b), a.max(b));
-        }
-    }
+    let editor_box_h = (min_height - 58.0).max(96.0);
+    let before = text.clone();
+    let mut slash_anchor: Option<egui::Pos2> = None;
+    let mut editor_out_holder = None;
+    egui::Frame::NONE
+        .fill(p.canvas)
+        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let out = egui::ScrollArea::vertical()
+                .id_salt(("md_editor_scroll", id_salt))
+                .auto_shrink([false, false])
+                .max_height(editor_box_h)
+                .scroll_bar_visibility(
+                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .show(ui, |ui| {
+                    let mut editor = egui::TextEdit::multiline(text)
+                        .id(edit_id)
+                        .frame(false)
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(100.0, editor_box_h))
+                        .font(egui::FontId::proportional(TEXT_BASE))
+                        .lock_focus(true);
+                    if is_markdown {
+                        editor = editor.hint_text(if is_zh {
+                            "输入 / 打开区块菜单，开始写 Markdown…"
+                        } else {
+                            "Type / for blocks, start writing Markdown…"
+                        });
+                    }
+                    editor.show(ui)
+                })
+                .inner;
+            if out.response.changed() && *text != before {
+                state.push_undo(&before, state.last_cursor.1);
+                state.last_observed = text.clone();
+                res.changed = true;
+            }
+            if let Some(range) = out.cursor_range {
+                let a = range.primary.ccursor.index;
+                let b = range.secondary.ccursor.index;
+                if pending_cursor.is_none() {
+                    state.last_cursor = (a.min(b), a.max(b));
+                }
+            }
+            let cursor = state.last_cursor.1.min(text.chars().count());
+            if typed_slash && is_markdown && pending_cursor.is_none() {
+                let chars: Vec<char> = text.chars().collect();
+                if cursor > 0 && chars.get(cursor - 1) == Some(&'/') {
+                    let previous = cursor
+                        .checked_sub(2)
+                        .and_then(|index| chars.get(index))
+                        .copied();
+                    let token_start = chars[..cursor - 1]
+                        .iter()
+                        .rposition(|ch| ch.is_whitespace())
+                        .map_or(0, |index| index + 1);
+                    let token: String = chars[token_start..cursor - 1].iter().collect();
+                    let url_like = token.ends_with(':')
+                        || token.ends_with(":/")
+                        || token.to_ascii_lowercase().contains("http");
+                    if previous.is_none_or(|ch| ch.is_whitespace() || !ch.is_ascii_alphanumeric())
+                        && !url_like
+                    {
+                        state.slash_start = Some(cursor - 1);
+                        state.slash_selected = 0;
+                        state.slash_query_prev.clear();
+                        state.slash_scroll_to_selected = true;
+                    }
+                }
+            }
+            if state.slash_start.is_some() {
+                if let Some(query) = state.slash_query(text) {
+                    if query != state.slash_query_prev {
+                        state.slash_query_prev = query;
+                        state.slash_selected = 0;
+                        state.slash_scroll_to_selected = true;
+                    }
+                    let count = state.slash_filtered(text, is_zh).len();
+                    if count == 0 {
+                        state.slash_selected = 0;
+                    } else {
+                        state.slash_selected = state.slash_selected.min(count - 1);
+                    }
+                } else {
+                    state.close_slash();
+                }
+                if let Some(range) = out.cursor_range {
+                    let cursor_rect = out.galley.pos_from_cursor(&range.primary);
+                    slash_anchor =
+                        Some(out.galley_pos + cursor_rect.left_bottom().to_vec2());
+                }
+            }
+            if !inline_marks.is_empty() {
+                res.source_link =
+                    crate::evidence::ui::inline_notes(ui, p, is_zh, &out, inline_marks);
+            }
+            row_centered(ui, 20.0, |ui| {
+                if is_markdown {
+                    let compact_hint = ui.available_width() < 240.0;
+                    ui.label(
+                        egui::RichText::new(if compact_hint && is_zh {
+                            "/ 菜单"
+                        } else if compact_hint {
+                            "/ menu"
+                        } else if is_zh {
+                            "/ 区块菜单 · Ctrl+B/I/K"
+                        } else {
+                            "/ blocks · Ctrl+B/I/K"
+                        })
+                        .size(TEXT_XS)
+                        .color(p.muted_soft),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let chars = text.chars().count();
+                    let lines = text.lines().count().max(1);
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            format!("{chars} 字 · {lines} 行")
+                        } else {
+                            format!("{chars} chars · {lines} lines")
+                        })
+                        .size(TEXT_XS)
+                        .color(p.muted_soft),
+                    );
+                });
+            });
+            editor_out_holder = Some(out);
+        });
+    let out = editor_out_holder.expect("markdown editor output");
 
     // 5. Right-click editing context menu (Cut / Copy / Paste / Select All / Insert Image / Undo / Redo)
     out.response.context_menu(|ui| {
@@ -749,7 +1021,7 @@ pub(crate) fn show_markdown_editor(
         }
         if ctx_menu_item(ui, p, "粘贴截图/图片", Some("Ctrl+V"), true).clicked() {
             if let Some(saved) = crate::win_hooks::paste_clipboard_image_to_dir(media_dir) {
-                let pos = state.insert_media_at_cursor(text, &saved);
+                let pos = state.insert_media_at_cursor_in(text, &saved, media_folder);
                 pending_cursor = Some((pos, pos));
                 res.inserted_media.push(saved);
                 res.changed = true;
@@ -782,6 +1054,134 @@ pub(crate) fn show_markdown_editor(
         }
     });
 
+    if state.slash_start.is_some() {
+        if let Some(anchor) = slash_anchor {
+            let filtered = state.slash_filtered(text, is_zh);
+            let menu_p = p.opaque();
+            let screen = ctx.screen_rect();
+            let menu_w = 228.0;
+            let row_h = 28.0;
+            let menu_h = 240.0;
+            let pos = egui::pos2(
+                anchor.x.clamp(
+                    screen.left() + 8.0,
+                    (screen.right() - menu_w - 8.0).max(screen.left() + 8.0),
+                ),
+                (anchor.y + 4.0).clamp(
+                    screen.top() + 8.0,
+                    (screen.bottom() - menu_h - 8.0).max(screen.top() + 8.0),
+                ),
+            );
+            let mut clicked_command = None;
+            let scroll_to_selected = state.slash_scroll_to_selected;
+            let area = egui::Area::new(egui::Id::new(("md_slash_menu", id_salt)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(menu_p.canvas)
+                        .stroke(egui::Stroke::new(1.0_f32, menu_p.hairline))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+                        .inner_margin(egui::Margin::symmetric(8, 8))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 8],
+                            blur: 24,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(64),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w - 16.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("md_slash_scroll", id_salt))
+                                .max_height(8.0 * row_h)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    if filtered.is_empty() {
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            egui::RichText::new(if is_zh {
+                                                "没有匹配的命令"
+                                            } else {
+                                                "No matching commands"
+                                            })
+                                            .size(TEXT_SM)
+                                            .color(menu_p.muted),
+                                        );
+                                        ui.add_space(5.0);
+                                    }
+                                    for (row_index, &command_index) in filtered.iter().enumerate() {
+                                        let command = &SLASH_COMMANDS[command_index];
+                                        let selected = row_index == state.slash_selected;
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), row_h),
+                                            egui::Sense::click(),
+                                        );
+                                        if selected && scroll_to_selected {
+                                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                        }
+                                        if ui.is_rect_visible(rect) {
+                                            if selected || response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    egui::CornerRadius::same(RADIUS_MD),
+                                                    menu_p.primary_tint,
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 8.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                command.icon,
+                                                egui::FontId::proportional(TEXT_XS),
+                                                if selected {
+                                                    menu_p.primary_active
+                                                } else {
+                                                    menu_p.muted
+                                                },
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 34.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                if is_zh { command.zh } else { command.en },
+                                                egui::FontId::proportional(TEXT_SM),
+                                                if selected {
+                                                    menu_p.ink
+                                                } else {
+                                                    menu_p.body
+                                                },
+                                            );
+                                        }
+                                        if response.clicked() {
+                                            clicked_command = Some(command_index);
+                                        }
+                                    }
+                                });
+                        });
+                });
+            let pointer = ctx.pointer_interact_pos();
+            let inside = pointer.is_some_and(|pos| area.response.rect.contains(pos));
+            state.slash_scroll_to_selected = false;
+            if let Some(command_index) = clicked_command {
+                apply_slash_command(
+                    state,
+                    text,
+                    SLASH_COMMANDS[command_index].action,
+                    &mut pending_cursor,
+                    &mut res,
+                );
+            } else if state.slash_start.is_some()
+                && ((ctx.input(|i| i.pointer.any_click()) && !inside)
+                    || (!ctx.memory(|m| m.has_focus(edit_id)) && !inside))
+            {
+                state.close_slash();
+            }
+        } else {
+            state.close_slash();
+        }
+    }
+
     if let Some((start, end)) = pending_cursor {
         set_editor_cursor(ctx, edit_id, start, end);
     }
@@ -789,9 +1189,91 @@ pub(crate) fn show_markdown_editor(
     res
 }
 
+fn apply_slash_command(
+    state: &mut MarkdownEditorState,
+    text: &mut String,
+    action: SlashAction,
+    pending_cursor: &mut Option<(usize, usize)>,
+    res: &mut MarkdownEditorResult,
+) {
+    let Some(start) = state.slash_start.take() else {
+        return;
+    };
+    let total = text.chars().count();
+    let cursor = state.last_cursor.1.min(total);
+    let end = cursor.max(start);
+    let pos = state.replace_char_range(text, start, end, "");
+    *pending_cursor = Some((pos, pos));
+    res.changed = true;
+    match action {
+        SlashAction::Paragraph => {}
+        SlashAction::Heading1 => {
+            let pos = state.insert_line_prefix(text, "# ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Heading2 => {
+            let pos = state.insert_line_prefix(text, "## ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Heading3 => {
+            let pos = state.insert_line_prefix(text, "### ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Bullet => {
+            let pos = state.insert_line_prefix(text, "- ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::TaskList => {
+            let pos = state.insert_line_prefix(text, "- [ ] ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Numbered => {
+            let pos = state.insert_line_prefix(text, "1. ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Quote => {
+            let pos = state.insert_line_prefix(text, "> ");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Code => {
+            let end = state.replace_selection(text, "```\n\n```");
+            let inside = end.saturating_sub(4);
+            state.last_cursor = (inside, inside);
+            *pending_cursor = Some((inside, inside));
+        }
+        SlashAction::Divider => {
+            let pos = state.replace_selection(text, "\n---\n");
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Table => {
+            let pos = state.replace_selection(
+                text,
+                "| 列 1 | 列 2 |\n| --- | --- |\n| 内容 | 内容 |\n",
+            );
+            *pending_cursor = Some((pos, pos));
+        }
+        SlashAction::Link => {
+            let (a, b) = state.wrap_selection(text, "[", "](https://)", "链接文字");
+            *pending_cursor = Some((a, b));
+        }
+        SlashAction::Image => {
+            state.spawn_file_pick(true);
+        }
+        SlashAction::Attachment => {
+            state.spawn_file_pick(false);
+        }
+    }
+    state.slash_start = None;
+    state.slash_selected = 0;
+    state.slash_query_prev.clear();
+    state.slash_scroll_to_selected = false;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MarkdownEditorState;
+    use super::{
+        apply_slash_command, MarkdownEditorResult, MarkdownEditorState, SlashAction, SLASH_COMMANDS,
+    };
     use std::path::Path;
 
     #[test]
@@ -803,7 +1285,7 @@ mod tests {
         // Place cursor right between 你好 and 世界 (char index 2)
         st.last_cursor = (2, 2);
         let pos = st.insert_media_at_cursor(&mut doc, Path::new("C:\\tmp\\demo.gif"));
-        assert!(doc.starts_with("你好\n![demo.gif](C:/tmp/demo.gif)\n世界"));
+        assert!(doc.starts_with("你好\n![demo.gif](community_media/demo.gif)\n世界"));
         assert!(pos > 2);
 
         // Undo restores exact original text
@@ -812,7 +1294,7 @@ mod tests {
 
         // Redo re-applies the GIF insert
         assert!(st.redo(&mut doc).is_some());
-        assert!(doc.contains("![demo.gif](C:/tmp/demo.gif)"));
+        assert!(doc.contains("![demo.gif](community_media/demo.gif)"));
 
         // Wrap selection ("你好") with bold
         st.last_cursor = (0, 2);
@@ -839,4 +1321,201 @@ mod tests {
         assert_eq!(st.apply_tab_indent(&mut doc, true), None);
         assert_eq!(doc, "");
     }
+
+    #[test]
+    fn slash_menu_filters_and_turns_slash_query_into_notion_blocks() {
+        let mut state = MarkdownEditorState::default();
+        let mut doc = "existing\n".to_owned();
+        state.reset(&doc);
+        doc.push('/');
+        state.last_cursor = (10, 10);
+        state.slash_start = Some(9);
+        assert!(state.slash_filtered(&doc, true).len() >= 8);
+        assert!(SLASH_COMMANDS.iter().all(|command| command.zh != "公式"));
+
+        doc.push_str("h1");
+        state.last_cursor = (12, 12);
+        let filtered = state.slash_filtered(&doc, true);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(SLASH_COMMANDS[filtered[0]].action, SlashAction::Heading1);
+        let mut result = MarkdownEditorResult {
+            changed: false,
+            inserted_media: Vec::new(),
+            source_link: None,
+        };
+        let mut pending = None;
+        apply_slash_command(
+            &mut state,
+            &mut doc,
+            SlashAction::Heading1,
+            &mut pending,
+            &mut result,
+        );
+        assert_eq!(doc, "existing\n# ");
+        assert_eq!(pending, Some((11, 11)));
+        assert!(result.changed);
+        assert!(state.slash_start.is_none());
+
+        let mut doc = String::new();
+        state.reset(&doc);
+        doc.push('/');
+        state.last_cursor = (1, 1);
+        state.slash_start = Some(0);
+        let mut pending = None;
+        apply_slash_command(
+            &mut state,
+            &mut doc,
+            SlashAction::Bullet,
+            &mut pending,
+            &mut result,
+        );
+        assert_eq!(doc, "- ");
+        assert_eq!(pending, Some((2, 2)));
+    }
+
+    #[test]
+    fn slash_query_disappears_when_deleted_or_split_across_lines() {
+        let mut state = MarkdownEditorState::default();
+        let mut doc = "/link".to_owned();
+        state.reset(&doc);
+        state.last_cursor = (5, 5);
+        state.slash_start = Some(0);
+        assert_eq!(state.slash_filtered(&doc, true).len(), 1);
+        doc = "x/link".to_owned();
+        assert!(state.slash_query(&doc).is_none());
+        doc = "/link\nmore".to_owned();
+        state.last_cursor = (10, 10);
+        assert!(state.slash_query(&doc).is_none());
+    }
+
+    #[test]
+    fn notes_media_uses_the_papers_note_media_prefix() {
+        let mut state = MarkdownEditorState::default();
+        let mut doc = String::new();
+        state.reset(&doc);
+        let pos = state.insert_media_at_cursor_in(
+            &mut doc,
+            Path::new("C:\\tmp\\note.png"),
+            "papers/note_media",
+        );
+        assert_eq!(pos, doc.chars().count());
+        assert!(doc.contains("![note.png](papers/note_media/note.png)"));
+    }
+}
+
+pub(crate) fn export_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    root: &Path,
+    md: &str,
+    blog: bool,
+) -> Result<(), String> {
+    if crate::icons::icon_button(
+        ui,
+        crate::icons::Icon::Download,
+        p.muted,
+        p.surface_card,
+        None,
+        26.,
+    )
+    .on_hover_text("导出 Markdown 和正文附件")
+    .clicked()
+    {
+        if let Some(dest) = rfd::FileDialog::new()
+            .set_title("选择导出位置，将新建 Markdown 文件夹")
+            .pick_folder()
+        {
+            export_markdown(root, &dest, md, blog)?;
+        }
+    }
+    Ok(())
+}
+
+fn export_markdown(root: &Path, dest: &Path, md: &str, blog: bool) -> Result<(), String> {
+    let folder = if blog {
+        "community_media"
+    } else {
+        "papers/note_media"
+    };
+    let base = root.join(folder);
+    let mut text = md
+        .replace(&base.to_string_lossy().replace('\\', "/"), folder)
+        .replace(base.to_string_lossy().as_ref(), folder);
+    text = text.replace(&format!(r"{folder}\"), &format!("{folder}/"));
+    if text.contains("file://")
+        || text.contains(r"\\")
+        || text
+            .replace("https://", "")
+            .replace("http://", "")
+            .as_bytes()
+            .windows(3)
+            .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'/' | b'\\'))
+    {
+        return Err("检测到本机路径，请先移除或重新插入附件。".into());
+    }
+    let out = dest.join(format!(
+        "FolioLab-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    ));
+    let mut files = std::collections::BTreeSet::new();
+    for part in text.split("](").skip(1) {
+        let Some((link, _)) = part.split_once(')') else {
+            continue;
+        };
+        if link.starts_with("https://") || link.starts_with("http://") || link.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = link.strip_prefix(&format!("{folder}/")) {
+            if name.contains(['/', '\\', ':']) || name == "." || name == ".." {
+                return Err("附件名称无效".into());
+            }
+            let path = base.join(name);
+            if !path.is_file() || path.is_symlink() || base.is_symlink() {
+                return Err(format!("附件不可用：{name}"));
+            }
+            files.insert(name);
+        } else if link.starts_with('/') || link.contains(':') || link.contains('\\') {
+            return Err("请移除本机链接后导出".into());
+        }
+    }
+    std::fs::create_dir(&out).map_err(|e| e.to_string())?;
+    if !files.is_empty() {
+        std::fs::create_dir_all(out.join(folder)).map_err(|e| e.to_string())?;
+        for name in files {
+            std::fs::copy(base.join(name), out.join(folder).join(name))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(out.join("document.md"), text).map_err(|e| e.to_string())
+}
+
+#[test]
+fn portable_export_preserves_resources_and_rejects_external_local_paths() {
+    let dir = std::env::temp_dir().join(format!("folio-export-{}", uuid::Uuid::new_v4()));
+    let media = dir.join("community_media");
+    std::fs::create_dir_all(&media).unwrap();
+    let img = media.join("示例 图.png");
+    std::fs::write(&img, "png").unwrap();
+    let dest = dir.join("out");
+    std::fs::create_dir(&dest).unwrap();
+    export_markdown(
+        &dir,
+        &dest,
+        &format!("![test]({})", img.to_string_lossy().replace('\\', "/")),
+        true,
+    )
+    .unwrap();
+    let out = std::fs::read_dir(&dest)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read_to_string(out.join("document.md")).unwrap(),
+        "![test](community_media/示例 图.png)"
+    );
+    assert!(out.join("community_media/示例 图.png").is_file());
+    assert!(export_markdown(&dir, &dest, "[private](C:/private/foo.pdf)", true).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }

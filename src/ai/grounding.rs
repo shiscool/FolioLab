@@ -33,11 +33,11 @@ impl Stage {
             (Self::Checking, false) => "Checking PDF…".into(),
             (Self::Reading(i, n), true) => format!("正在读取第 {i}/{n} 页…"),
             (Self::Reading(i, n), false) => format!("Reading page {i}/{n}…"),
-            (Self::Selecting(level, i, n), true) => {
-                format!("正在筛选原文 · 第 {level} 轮 {i}/{n} 批…")
+            (Self::Selecting(_, i, n), true) => {
+                format!("正在分段阅读全文并定位关键段落（{i}/{n}）…")
             }
-            (Self::Selecting(level, i, n), false) => {
-                format!("Selecting sources · pass {level}, batch {i}/{n}…")
+            (Self::Selecting(_, i, n), false) => {
+                format!("Reading the full text for source passages (part {i}/{n})…")
             }
             (Self::Answering, true) => "正在根据原文生成回答…".into(),
             (Self::Answering, false) => "Answering from the article…".into(),

@@ -649,6 +649,9 @@ impl ReaderState {
                                     }),
                             )
                             .show_inside(ui, |ui| {
+                                let target=serde_json::json!([data.identity.user_id,data.ai_endpoint]).to_string();
+                                if target!=self.ai_scope_target{self.ai_scope_target=target;self.ai_scope=Default::default();}
+                                self.ai_scope.controls(ui,data.ai_endpoint,is_zh);
                                 let mut clear_quote = false;
                                 let mut composer_send = false;
                                 let card = egui::Frame::NONE
@@ -1116,10 +1119,9 @@ impl ReaderState {
                                         action.send_chat = Some((
                                             self.chat_draft.trim().to_owned(),
                                             self.chat_ref_page,
-                                            self.chat_ref_ann_id.take(),
+                                            self.chat_ref_ann_id.clone(),
                                         ));
-                                        self.chat_draft.clear();
-                                        self.chat_ref_page = None;
+
                                     }
                                 });
                             });
@@ -1182,6 +1184,8 @@ impl ReaderState {
                 "Invite Members to Co-Read"
             })
             .open(&mut open)
+            .frame(crate::theme::styled_dialog_frame(p))
+            .fade_in(false)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {

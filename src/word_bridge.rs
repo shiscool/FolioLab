@@ -616,6 +616,7 @@ pub(crate) fn insert_into_active_ms_word(
          $sel = $word.Selection\n\
          $citeText = [System.IO.File]::ReadAllText('{cite_path_esc}', [System.Text.Encoding]::UTF8)\n\
          $rng = $sel.Range\n\
+         if ($rng.Start -ne $rng.End) {{ Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.MessageBox]::Show('插入引文会替换 Word 中选中的正文。是否继续？','FolioLab','YesNo','Warning','Button2') -ne 'Yes') {{ throw '已取消，选区未修改。' }} }}\n\
          $rng.Text = $citeText\n\
          $rng.Font.Superscript = {super_val}\n\
          $rng.Collapse(0)\n\

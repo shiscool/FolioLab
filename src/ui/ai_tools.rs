@@ -186,9 +186,9 @@ impl PaperApp {
             ui.add_space(4.);
             ui.label(
                 egui::RichText::new(if zh {
-                    "问答会将问题、相关原文、笔记、批注及当前对话最近 10 条消息发给所选模型。长文总结或难以直接定位的问题可能分批发送全文，产生多次请求。"
+                    "问答默认只发送问题和选段。每次可另选全文、笔记、批注及最近 10 条消息。独立总结可能分批发送全文。"
                 } else {
-                    "Questions may include passages, notes, annotations and up to 10 recent messages. Long summaries or questions without a clear match may send the full text to the model in multiple requests."
+                    "Questions send only your prompt and quote by default. Extra context is opt-in per request. Standalone summaries may send the entire paper."
                 })
                 .size(TEXT_XS)
                 .color(p.muted),
@@ -512,6 +512,9 @@ impl PaperApp {
                     }),
             )
             .show_inside(ui, |ui| {
+                let target=serde_json::json!([paper_key,self.identity.user_id,self.ai.client.config.base_url]).to_string();
+                if target!=self.ai.scope_target{self.ai.scope_target=target;self.ai.scope=Default::default();}
+                self.ai.scope.controls(ui,&self.ai.client.config.base_url,zh);
                 let mut composer_send = false;
                 let display_models = self.ai.display_models();
                 let card = egui::Frame::NONE
@@ -825,10 +828,37 @@ impl PaperApp {
             });
 
         if let Some(link) = source_link {
-            self.follow_source(paper_key, link);
+            self.follow_source_detached(paper_key, link);
         }
         if let Some(q) = send_question {
-            self.ask_with_history(paper_key.to_owned(), paper_context.to_owned(), pdf_path, q);
+            let scope = std::mem::take(&mut self.ai.scope);
+            let mut context = if scope.notes {
+                paper_context.to_owned()
+            } else {
+                String::new()
+            };
+            if scope.annotations {
+                if let Some(paper) = &self.selected {
+                    if let Ok(rows) = crate::database::annotations(&self.db, &paper.file_hash, None)
+                    {
+                        for a in rows.into_iter().take(12) {
+                            context.push_str(&format!(
+                                "\n[p.{}] {} {}",
+                                a.page_index + 1,
+                                a.selected_text,
+                                a.comment
+                            ));
+                        }
+                    }
+                }
+            }
+            self.ai.scope.history = scope.history;
+            self.ask_with_history(
+                paper_key.to_owned(),
+                context,
+                pdf_path.filter(|_| scope.pdf),
+                q,
+            );
         }
     }
 
@@ -851,6 +881,8 @@ impl PaperApp {
             let mut open = !esc;
             egui::Window::new(if zh { "AI 一键整理" } else { "AI organize" })
                 .open(&mut open)
+                .frame(crate::theme::styled_dialog_frame(p))
+                .fade_in(false)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -991,6 +1023,8 @@ impl PaperApp {
                 "AI classification preview"
             })
             .open(&mut open)
+            .frame(crate::theme::styled_dialog_frame(p))
+            .fade_in(false)
             .collapsible(false)
             .default_width(610.)
             .min_width(435.)
@@ -1127,6 +1161,8 @@ impl PaperApp {
             let mut open = !esc;
             egui::Window::new(if *translate { "AI 译文" } else { "AI 解释" })
                 .open(&mut open)
+                .frame(crate::theme::styled_dialog_frame(p))
+                .fade_in(false)
                 .default_width(460.)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()

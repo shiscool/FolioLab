@@ -4,8 +4,8 @@
 use crate::collab::community_proto::{
     match_edu_cn_university, BlogComment, BlogPost, BookmarkEntry, DirectMessage,
     DiscussionGroupMeta, DiscussionPaperLink, EndorseCodeRecord, MessageSettings,
-    NotificationItem, PoolComment, PoolFolder, PublicPool, PublicPoolPaper, ThemeVoteProposal,
-    UniversityTheme, VerificationProfile,
+    NotificationItem, PoolComment, PoolFolder, PoolMemberInfo, PublicPool, PublicPoolPaper,
+    ThemeVoteProposal, UniversityMembersSnapshot, UniversityTheme, VerificationProfile,
 };
 use crate::markdown_editor::MarkdownEditorState;
 use crate::models::now;
@@ -286,11 +286,35 @@ impl MediaCache {
         }
     }
 
+    pub fn resolve_media(&self, path: &str) -> String {
+        if let Some(name) = path.strip_prefix("papers/note_media/") {
+            if !name.contains(['/', '\\', ':']) && name != ".." && name != "." {
+                if let Some(dir) = self
+                    .remote_dir
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                {
+                    return dir.join(path).to_string_lossy().to_string();
+                }
+            }
+        }
+        if let Some(name) = path.strip_prefix("community_media/") {
+            if !name.contains(['/', '\\', ':']) && name != ".." && name != "." {
+                if let Some(dir) = self.remote_dir.as_deref().and_then(Path::parent) {
+                    return dir.join(name).to_string_lossy().to_string();
+                }
+            }
+        }
+        path.into()
+    }
     pub fn texture_and_size(
         &mut self,
         ctx: &egui::Context,
         path: &str,
     ) -> Option<(egui::TextureId, egui::Vec2)> {
+        let resolved = self.resolve_media(path);
+        let path = resolved.as_str();
         self.poll_remote();
         if path.starts_with("http://") || path.starts_with("https://") {
             if let Some(local_opt) = self.remote_files.get(path).cloned() {
@@ -1120,10 +1144,12 @@ pub(crate) enum FilePickTarget {
         user_name: String,
     },
     LocalReadme,
-    PoolCommentMedia { pool_id: String },
-    BlogCommentMedia,
+    PoolCommentMedia {
+        pool_id: String,
+    },
+    BlogCommentMedia(String),
     DmMedia,
-    PreviewReplyMedia,
+    PreviewReplyMedia(String),
 }
 
 pub(crate) struct FilePickResult {
@@ -1298,10 +1324,16 @@ pub(crate) struct CommunityState {
     verification_rx: Option<mpsc::Receiver<Result<(VerificationSnapshot,String),String>>>,
     verification_poll: Option<Instant>,
     remote_profile: Option<VerificationProfile>,
-    /// 按高校缓存的云端成员统计：university -> (在线人数, 已认证总人数)
+    /// 按高校缓存的云端成员统计与成员列表
     pub university_member_stats: HashMap<String, (usize, usize)>,
-    uni_stats_rx: Option<mpsc::Receiver<(String, usize, usize)>>,
+    pub university_members: HashMap<String, UniversityMembersSnapshot>,
+    uni_stats_rx: Option<mpsc::Receiver<UniversityMembersSnapshot>>,
     uni_stats_fetched: HashMap<String, Instant>,
+    /// 公开文库在线心跳追踪（仅在打开公开文库窗口时上报在线，本地文库登录不算在线）
+    presence_last_sent: Option<Instant>,
+    presence_was_open: bool,
+    presence_last_stealth: bool,
+    pub dev_bind_uni_draft: String,
     /// 开发者签发邀请码时的目标高校（留空表示不限高校，受邀者兑换时自选）
     pub endorse_target_uni_draft: String,
     /// 兑换通用邀请码时，受邀者自选的高校
@@ -1359,15 +1391,28 @@ pub(crate) struct CommunityState {
     pub file_pick_rx: Option<mpsc::Receiver<FilePickResult>>,
     pub file_picking: bool,
     pub session_epoch: u64,
-    pub preview_media_pending: Vec<String>,
+    pub draft_server: String,
+    pub blog_target: Option<String>,
+    pub blog_key: String,
+    comment_cache: HashMap<String, (String, Vec<String>)>,
+    pub preview_media_pending: HashMap<String, Vec<String>>,
     pub profile_drafts_loaded_for: Option<String>,
 
     pub enrich_rx: Option<mpsc::Receiver<(usize, usize, Vec<PoolEnrichResult>)>>,
     pub enriching_pool_papers: bool,
 
-    // Pool dialogs (subfolder, edit pool, edit paper)
+    // Pool dialogs (subfolder, edit pool, edit paper, announcement)
     pub new_pool_folder_open: bool,
     pub new_pool_folder_name: String,
+    pub new_pool_folder_note: String,
+    pub editing_folder_id: Option<String>,
+    pub edit_folder_name: String,
+    pub edit_folder_note: String,
+    pub show_pool_announcement_modal: bool,
+    pub pool_announcement_pool_id: Option<String>,
+    pub pool_announcement_draft: String,
+    pub pool_member_search_open: bool,
+    pub pool_member_search: String,
     pub editing_pool_id: Option<String>,
     pub edit_pool_title: String,
     pub edit_pool_desc: String,
@@ -1433,6 +1478,8 @@ pub(crate) struct CommunityState {
     // Draggable resizable pane widths/heights (persisted in SQLite community_prefs)
     pub rail_width: f32,
     pub pools_left_width: f32,
+    pub pools_right_width: f32,
+    pub pools_right_panel_open: bool,
     pub pools_comments_height: f32,
     pub pools_comments_collapsed: bool,
     pub blog_list_width: f32,
@@ -1446,6 +1493,8 @@ pub(crate) struct CommunityState {
     pub pref_show_profile_bookmarks: bool,
     pub pref_show_profile_comments: bool,
     pub pref_notify_in_main_window: bool,
+    /// 隐身模式（潜水）：开启后不出现在公开文库成员列表中，但仍计入总人数和在线人数
+    pub pref_stealth_mode: bool,
     pub pref_followed_disciplines: Vec<String>,
     pub pref_discipline_search: String,
     pub pref_default_import_collection_id: Option<i64>,
@@ -1594,8 +1643,13 @@ impl CommunityState {
             verification_poll: None,
             remote_profile: None,
             university_member_stats: HashMap::new(),
+            university_members: HashMap::new(),
             uni_stats_rx: None,
             uni_stats_fetched: HashMap::new(),
+            presence_last_sent: None,
+            presence_was_open: false,
+            presence_last_stealth: false,
+            dev_bind_uni_draft: String::new(),
             endorse_target_uni_draft: String::new(),
             redeem_uni_draft: String::new(),
             verification_requests: Vec::new(),
@@ -1643,12 +1697,25 @@ impl CommunityState {
             file_pick_rx: None,
             file_picking: false,
             session_epoch: 0,
-            preview_media_pending: Vec::new(),
+            draft_server: String::new(),
+            blog_key: String::new(),
+            blog_target: None,
+            comment_cache: HashMap::new(),
+            preview_media_pending: HashMap::new(),
             profile_drafts_loaded_for: None,
             enrich_rx: None,
             enriching_pool_papers: false,
             new_pool_folder_open: false,
             new_pool_folder_name: String::new(),
+            new_pool_folder_note: String::new(),
+            editing_folder_id: None,
+            edit_folder_name: String::new(),
+            edit_folder_note: String::new(),
+            show_pool_announcement_modal: false,
+            pool_announcement_pool_id: None,
+            pool_announcement_draft: String::new(),
+            pool_member_search_open: false,
+            pool_member_search: String::new(),
             editing_pool_id: None,
             edit_pool_title: String::new(),
             edit_pool_desc: String::new(),
@@ -1709,6 +1776,8 @@ impl CommunityState {
             profile_preview_mode: false,
             rail_width: 210.0,
             pools_left_width: 236.0,
+            pools_right_width: 220.0,
+            pools_right_panel_open: true,
             pools_comments_height: 185.0,
             pools_comments_collapsed: true,
             blog_list_width: 260.0,
@@ -1721,6 +1790,7 @@ impl CommunityState {
             pref_show_profile_bookmarks: true,
             pref_show_profile_comments: true,
             pref_notify_in_main_window: false,
+            pref_stealth_mode: false,
             pref_followed_disciplines: Vec::new(),
             pref_discipline_search: String::new(),
             pref_default_import_collection_id: None,
@@ -2224,6 +2294,8 @@ impl CommunityState {
         let pairs = [
             ("rail_width", self.rail_width.to_string()),
             ("pools_left_width", self.pools_left_width.to_string()),
+            ("pools_right_width", self.pools_right_width.to_string()),
+            ("pools_right_panel_open", if self.pools_right_panel_open { "1" } else { "0" }.to_owned()),
             ("pools_comments_height", self.pools_comments_height.to_string()),
             ("blog_list_width", self.blog_list_width.to_string()),
             ("blog_editor_ratio", self.blog_editor_ratio.to_string()),
@@ -2235,6 +2307,7 @@ impl CommunityState {
             ("pref_show_profile_bookmarks", if self.pref_show_profile_bookmarks { "1" } else { "0" }.to_owned()),
             ("pref_show_profile_comments", if self.pref_show_profile_comments { "1" } else { "0" }.to_owned()),
             ("pref_notify_in_main_window", if self.pref_notify_in_main_window { "1" } else { "0" }.to_owned()),
+            ("pref_stealth_mode", if self.pref_stealth_mode { "1" } else { "0" }.to_owned()),
             ("pref_followed_disciplines", self.pref_followed_disciplines.join("|")),
         ];
         for (k, v) in pairs {
@@ -2364,6 +2437,10 @@ impl CommunityState {
             self.pool_comment_draft.clear();
             self.pool_comment_media.clear();
         }
+        self.blog_target = None;
+        self.blog_key.clear();
+        self.reply_to_author = None;
+        self.reply_to_comment_id = None;
         self.new_comment_draft.clear();
         self.new_comment_media.clear();
         self.dm_input_draft.clear();
@@ -2427,9 +2504,9 @@ impl CommunityState {
                     .into_iter()
                     .collect(),
                 FilePickTarget::PoolCommentMedia { .. }
-                | FilePickTarget::BlogCommentMedia
+                | FilePickTarget::BlogCommentMedia(_)
                 | FilePickTarget::DmMedia
-                | FilePickTarget::PreviewReplyMedia => rfd::FileDialog::new()
+                | FilePickTarget::PreviewReplyMedia(_) => rfd::FileDialog::new()
                     .set_title("选择图片 / GIF")
                     .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp", "svg"])
                     .pick_files()
@@ -2520,7 +2597,7 @@ impl CommunityState {
                             .filter_map(|p| copy_attachment(p, &dir))
                             .collect();
                         if !added.is_empty() {
-                            let target_key = (current_user_id.to_owned(), pool_id);
+                            let target_key = self.pool_key(current_user_id, &pool_id);
                             if self.active_pool_comment_draft_key.as_ref() == Some(&target_key) {
                                 self.pool_comment_media.extend(added);
                             } else {
@@ -2532,13 +2609,16 @@ impl CommunityState {
                             }
                         }
                     }
-                    FilePickTarget::BlogCommentMedia => {
+                    FilePickTarget::BlogCommentMedia(key) => {
                         let dir = self.media_dir();
-                        self.new_comment_media.extend(
-                            res.paths
-                                .iter()
-                                .filter_map(|p| copy_attachment(p, &dir)),
-                        );
+                        let added = res.paths.iter().filter_map(|p| copy_attachment(p, &dir));
+                        if key == self.blog_key {
+                            self.new_comment_media.extend(added);
+                        } else {
+                            let (text, mut media) = self.read_comment(&key);
+                            media.extend(added);
+                            self.write_comment(&key, &text, &media);
+                        }
                     }
                     FilePickTarget::DmMedia => {
                         let dir = self.media_dir();
@@ -2548,13 +2628,12 @@ impl CommunityState {
                                 .filter_map(|p| copy_attachment(p, &dir)),
                         );
                     }
-                    FilePickTarget::PreviewReplyMedia => {
+                    FilePickTarget::PreviewReplyMedia(key) => {
                         let dir = self.media_dir();
-                        self.preview_media_pending.extend(
-                            res.paths
-                                .iter()
-                                .filter_map(|p| copy_attachment(p, &dir)),
-                        );
+                        self.preview_media_pending
+                            .entry(key)
+                            .or_default()
+                            .extend(res.paths.iter().filter_map(|p| copy_attachment(p, &dir)));
                     }
                 }
             }
@@ -3029,13 +3108,17 @@ impl CommunityState {
         }
 
         } else {
-            Self::apply_remote_profile(&mut self.profile,self.remote_profile.as_ref());
+            Self::apply_remote_profile(
+                &mut self.profile,
+                self.remote_profile.as_ref(),
+                self.is_dev_admin,
+            );
         }
 
         if let Ok(mut stmt) = db.prepare(
             "SELECT p.id, p.title, p.description, p.university, p.department, p.discipline,
                     COALESCE(p.tags, ''), p.visibility, p.owner_id, p.owner_name, p.owner_edu_verified,
-                    COALESCE(p.bg_image_path, ''), p.created_at,
+                    COALESCE(p.bg_image_path, ''), COALESCE(p.announcement, ''), p.created_at,
                     (SELECT COUNT(*) FROM public_pool_papers pp WHERE pp.pool_id = p.id)
              FROM public_pools p ORDER BY p.created_at DESC",
         ) {
@@ -3054,8 +3137,9 @@ impl CommunityState {
                         owner_name: r.get(9)?,
                         owner_edu_verified: r.get::<_, i64>(10)? != 0,
                         bg_image_path: r.get(11)?,
-                        created_at: r.get(12)?,
-                        paper_count: r.get::<_, i64>(13)?.max(0) as usize,
+                        announcement: r.get(12)?,
+                        created_at: r.get(13)?,
+                        paper_count: r.get::<_, i64>(14)?.max(0) as usize,
                     })
                 })
                 .ok()
@@ -3155,7 +3239,7 @@ impl CommunityState {
         }
 
         if let Ok(mut stmt) = db.prepare(
-            "SELECT id, pool_id, parent_id, name, created_at FROM pool_folders ORDER BY name COLLATE NOCASE",
+            "SELECT id, pool_id, parent_id, name, COALESCE(note, ''), created_at FROM pool_folders ORDER BY name COLLATE NOCASE",
         ) {
             self.all_pool_folders = stmt
                 .query_map([], |r| {
@@ -3164,7 +3248,8 @@ impl CommunityState {
                         pool_id: r.get(1)?,
                         parent_id: r.get(2)?,
                         name: r.get(3)?,
-                        created_at: r.get(4)?,
+                        note: r.get(4)?,
+                        created_at: r.get(5)?,
                     })
                 })
                 .ok()
@@ -3292,6 +3377,10 @@ impl CommunityState {
         };
         self.rail_width = load_f32("rail_width", 210.0, 168.0, 320.0);
         self.pools_left_width = load_f32("pools_left_width", 236.0, 196.0, 280.0);
+        self.pools_right_width = load_f32("pools_right_width", 220.0, 180.0, 300.0);
+        if let Some(v) = load_bool("pools_right_panel_open") {
+            self.pools_right_panel_open = v;
+        }
         self.pools_comments_height = load_f32("pools_comments_height", 185.0, 96.0, 420.0);
         self.blog_list_width = load_f32("blog_list_width", 260.0, 185.0, 440.0);
         self.blog_editor_ratio = load_f32("blog_editor_ratio", 0.5, 0.25, 0.78);
@@ -3306,6 +3395,9 @@ impl CommunityState {
         }
         if let Some(v) = load_bool("pref_notify_in_main_window") {
             self.pref_notify_in_main_window = v;
+        }
+        if let Some(v) = load_bool("pref_stealth_mode") {
+            self.pref_stealth_mode = v;
         }
         let load_str = |key: &str| -> Option<String> {
             db.query_row("SELECT value FROM community_prefs WHERE key = ?1", [key], |r| r.get::<_, String>(0))
@@ -3521,7 +3613,7 @@ impl CommunityState {
     pub fn load_pool_folders(&mut self, pool_id: &str) {
         let Some(db) = &self.db else { return };
         if let Ok(mut stmt) = db.prepare(
-            "SELECT id, pool_id, parent_id, name, created_at FROM pool_folders WHERE pool_id = ?1 ORDER BY name COLLATE NOCASE",
+            "SELECT id, pool_id, parent_id, name, COALESCE(note, ''), created_at FROM pool_folders WHERE pool_id = ?1 ORDER BY name COLLATE NOCASE",
         ) {
             self.pool_folders = stmt
                 .query_map([pool_id], |r| {
@@ -3530,7 +3622,8 @@ impl CommunityState {
                         pool_id: r.get(1)?,
                         parent_id: r.get(2)?,
                         name: r.get(3)?,
-                        created_at: r.get(4)?,
+                        note: r.get(4)?,
+                        created_at: r.get(5)?,
                     })
                 })
                 .ok()
@@ -3579,10 +3672,96 @@ impl CommunityState {
         Vec::new()
     }
 
+    fn pool_key(&self, user: &str, pool: &str) -> (String, String) {
+        (
+            serde_json::json!([self.draft_server, user]).to_string(),
+            pool.to_owned(),
+        )
+    }
+    pub fn read_comment(&mut self, key: &str) -> (String, Vec<String>) {
+        if let Some(saved) = self.comment_cache.get(key) {
+            return saved.clone();
+        }
+        let saved = self
+            .db
+            .as_ref()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT content,media_json FROM comment_drafts WHERE target=?1",
+                    [key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok()
+            })
+            .map(|(text, m)| (text, serde_json::from_str(&m).unwrap_or_default()))
+            .unwrap_or_default();
+        self.comment_cache.insert(key.into(), saved.clone());
+        saved
+    }
+    pub fn write_comment(&mut self, key: &str, text: &str, media: &[String]) {
+        if key.is_empty()
+            || self
+                .comment_cache
+                .get(key)
+                .is_some_and(|(t, m)| t == text && m == media)
+        {
+            return;
+        }
+        let Some(db) = &self.db else {
+            return;
+        };
+        let result = if text.is_empty() && media.is_empty() {
+            db.execute("DELETE FROM comment_drafts WHERE target=?1", [key])
+        } else {
+            db.execute(
+                "INSERT OR REPLACE INTO comment_drafts VALUES(?1,?2,?3)",
+                params![key, text, serde_json::json!(media).to_string()],
+            )
+        };
+        match result {
+            Ok(_) => {
+                self.comment_cache
+                    .insert(key.into(), (text.into(), media.to_vec()));
+            }
+            Err(e) => self.set_feedback(false, format!("草稿未保存：{e}")),
+        }
+    }
+    pub fn save_comments(&mut self) {
+        if let Some(target) = &self.active_pool_comment_draft_key {
+            let key = serde_json::json!(target).to_string();
+            self.write_comment(
+                &key,
+                &self.pool_comment_draft.clone(),
+                &self.pool_comment_media.clone(),
+            );
+        }
+        if !self.blog_key.is_empty() {
+            self.write_comment(
+                &self.blog_key.clone(),
+                &self.new_comment_draft.clone(),
+                &self.new_comment_media.clone(),
+            );
+        }
+    }
+    pub fn switch_blog(&mut self, uid: &str, id: &str, version: i64) {
+        let target = serde_json::json!([self.draft_server, uid, id, version]).to_string();
+        if self.blog_target.as_ref() != Some(&target) {
+            self.reply_to_author = None;
+            self.reply_to_comment_id = None;
+            self.blog_target = Some(target.clone());
+        }
+        let key = serde_json::json!(["blog", target, self.reply_to_comment_id]).to_string();
+        if self.blog_key != key {
+            self.save_comments();
+            (self.new_comment_draft, self.new_comment_media) = self.read_comment(&key);
+            self.blog_key = key;
+        }
+    }
+
     /// Isolate pool comment text & media drafts per `(user_id, pool_id)` so switching libraries
     /// or accounts never leaks one library's draft/attachments into another (fixes D30!).
     pub fn switch_pool_comment_draft(&mut self, user_id: &str, pool_id: &str) {
-        let next_key = (user_id.to_owned(), pool_id.to_owned());
+        let next_key = self.pool_key(user_id, pool_id);
         if self.active_pool_comment_draft_key.as_ref() == Some(&next_key) {
             return;
         }
@@ -3599,6 +3778,9 @@ impl CommunityState {
         if let Some((saved_text, saved_media)) = self.pool_comment_drafts_by_key.remove(&next_key) {
             self.pool_comment_draft = saved_text;
             self.pool_comment_media = saved_media;
+        } else {
+            (self.pool_comment_draft, self.pool_comment_media) =
+                self.read_comment(&serde_json::json!(next_key).to_string());
         }
         self.active_pool_comment_draft_key = Some(next_key);
     }
@@ -3881,16 +4063,27 @@ impl CommunityState {
         !self.is_dev_admin && !self.profile.edu_verified && !self.profile.endorsed
     }
 
-    fn apply_remote_profile(local:&mut VerificationProfile,remote:Option<&VerificationProfile>){
-        let empty=VerificationProfile::default();
-        let remote=remote.unwrap_or(&empty);
-        local.edu_verified=remote.edu_verified;
-        local.edu_email=remote.edu_email.clone();
-        local.edu_university=remote.edu_university.clone();
-        local.endorsed=remote.endorsed;
-        local.endorsed_university=remote.endorsed_university.clone();
-        local.endorsed_by=remote.endorsed_by.clone();
-        local.endorsed_lab=remote.endorsed_lab.clone();
+    fn apply_remote_profile(
+        local: &mut VerificationProfile,
+        remote: Option<&VerificationProfile>,
+        preserve_dev_local: bool,
+    ) {
+        let empty = VerificationProfile::default();
+        let remote = remote.unwrap_or(&empty);
+        if preserve_dev_local
+            && !remote.edu_verified
+            && !remote.endorsed
+            && (local.edu_verified || local.endorsed)
+        {
+            return;
+        }
+        local.edu_verified = remote.edu_verified;
+        local.edu_email = remote.edu_email.clone();
+        local.edu_university = remote.edu_university.clone();
+        local.endorsed = remote.endorsed;
+        local.endorsed_university = remote.endorsed_university.clone();
+        local.endorsed_by = remote.endorsed_by.clone();
+        local.endorsed_lab = remote.endorsed_lab.clone();
     }
 
     pub fn sync_verification(&mut self,ctx:&egui::Context,addr:&str,token:&str,uid:&str){
@@ -3905,7 +4098,11 @@ impl CommunityState {
                 Ok(Ok((snap,msg))) if snap.profile.user_id==uid=>{
                     self.is_dev_admin=snap.admin;
                     self.remote_profile=Some(snap.profile);
-                    Self::apply_remote_profile(&mut self.profile,self.remote_profile.as_ref());
+                    Self::apply_remote_profile(
+                        &mut self.profile,
+                        self.remote_profile.as_ref(),
+                        self.is_dev_admin,
+                    );
                     self.endorse_codes=snap.codes;
                     self.verification_requests=snap.requests;
                     if !msg.is_empty(){self.set_feedback(true,msg);}
@@ -3921,16 +4118,47 @@ impl CommunityState {
         }
     }
 
-    /// 查询或异步刷新某高校的「在线 / 已认证总人数」；离线或旧服务端时回退为本地已知成员数。
-    pub fn poll_university_member_stats(&mut self, ctx: &egui::Context, uni: &str) -> (usize, usize) {
-        let u = uni.trim();
-        if u.is_empty() {
-            return (0, 0);
+    /// 仅在打开公开文库窗口时上报在线心跳，关闭窗口立即下线；本地文库登录不算在线。
+    pub fn poll_community_presence(&mut self) {
+        let is_open = self.open;
+        let stealth = self.pref_stealth_mode;
+        let (addr, token, _) = self.verification_session.clone();
+        let state_changed =
+            is_open != self.presence_was_open || (is_open && stealth != self.presence_last_stealth);
+        let heartbeat_due = is_open
+            && self
+                .presence_last_sent
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(20));
+        if !state_changed && !heartbeat_due {
+            return;
         }
+        self.presence_was_open = is_open;
+        self.presence_last_stealth = stealth;
+        self.presence_last_sent = Some(Instant::now());
+        if state_changed {
+            self.uni_stats_fetched.clear();
+        }
+        if addr.trim().is_empty() || token.trim().is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let _ = crate::collab::client::verification_call(
+                &addr,
+                &token,
+                "/api/community/presence",
+                &serde_json::json!({ "online": is_open, "stealth": stealth }),
+            );
+        });
+    }
+
+    fn drain_uni_stats_rx(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.uni_stats_rx {
             match rx.try_recv() {
-                Ok((name, online, total)) => {
-                    self.university_member_stats.insert(name, (online, total));
+                Ok(snap) => {
+                    self.university_member_stats
+                        .insert(snap.university.clone(), (snap.online, snap.total));
+                    self.university_members
+                        .insert(snap.university.clone(), snap);
                     self.uni_stats_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -3941,12 +4169,15 @@ impl CommunityState {
                 }
             }
         }
+    }
+
+    fn trigger_uni_stats_fetch(&mut self, u: &str) {
         let addr = self.verification_session.0.clone();
         let token = self.verification_session.1.clone();
         let stale = self
             .uni_stats_fetched
             .get(u)
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(20));
         if stale && self.uni_stats_rx.is_none() && !addr.trim().is_empty() {
             self.uni_stats_fetched.insert(u.to_owned(), Instant::now());
             let uni_owned = u.to_owned();
@@ -3961,14 +4192,112 @@ impl CommunityState {
                 ) {
                     let online = v["online"].as_u64().unwrap_or(0) as usize;
                     let total = v["total"].as_u64().unwrap_or(0) as usize;
-                    let _ = tx.send((uni_owned, online, total));
+                    let has_member_list = v.get("members").is_some_and(|m| m.is_array());
+                    let members: Vec<PoolMemberInfo> = v
+                        .get("members")
+                        .and_then(|m| serde_json::from_value(m.clone()).ok())
+                        .unwrap_or_default();
+                    let _ = tx.send(UniversityMembersSnapshot {
+                        university: uni_owned,
+                        online,
+                        total,
+                        members,
+                        has_member_list,
+                    });
                 }
             });
         }
-        if let Some(&(online, total)) = self.university_member_stats.get(u) {
+    }
+
+    fn is_self_member_of_university(&self, u: &str) -> bool {
+        if (self.profile.edu_verified && self.profile.edu_university.trim() == u)
+            || (self.profile.endorsed && self.profile.endorsed_university.trim() == u)
+        {
+            return true;
+        }
+        let uid = self.profile.user_id.as_str();
+        if uid.is_empty() {
+            return false;
+        }
+        self.db
+            .as_ref()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM user_verification
+                        WHERE user_id = ?1
+                          AND ((edu_verified != 0 AND edu_university = ?2)
+                            OR (endorsed != 0 AND endorsed_university = ?2))
+                    )",
+                    params![uid, u],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+            != 0
+    }
+
+    /// 查询或异步刷新某高校的「在线 / 已认证总人数」（本地文库登录不算在线，仅打开公开文库才在线）。
+    pub fn poll_university_member_stats(&mut self, ctx: &egui::Context, uni: &str) -> (usize, usize) {
+        let u = uni.trim();
+        if u.is_empty() {
+            return (0, 0);
+        }
+        self.drain_uni_stats_rx(ctx);
+        self.trigger_uni_stats_fetch(u);
+        let self_member = self.is_self_member_of_university(u);
+        let self_online = usize::from(self.open && self_member);
+        if let Some(snap) = self.university_members.get(u) {
+            if snap.has_member_list {
+                let self_is_online = self.open && self_member;
+                let self_id = self.profile.user_id.as_str();
+                let listed = snap
+                    .members
+                    .iter()
+                    .find(|m| !self_id.is_empty() && m.user_id == self_id);
+                let mut total = snap.total.max(snap.members.len());
+                let mut online = snap
+                    .online
+                    .max(snap.members.iter().filter(|m| m.online).count());
+                if self_member {
+                    match listed {
+                        Some(member) => {
+                            if member.online != self_is_online {
+                                if self_is_online {
+                                    online = online.saturating_add(1);
+                                } else {
+                                    online = online.saturating_sub(1);
+                                }
+                            }
+                        }
+                        None => {
+                            if !self.pref_stealth_mode {
+                                total = total.saturating_add(1);
+                                if self_is_online {
+                                    online = online.saturating_add(1);
+                                }
+                            } else if snap.total == 0 {
+                                total = 1;
+                                if self_is_online {
+                                    online = online.max(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                online = online.min(total);
+                return (online, total);
+            }
+            // Compatibility with older servers that lack presence/members endpoint
+            let total = snap.total.max(usize::from(self_member));
+            let online = if self_online > 0 {
+                snap.online.max(1).min(total)
+            } else {
+                snap.online.min(total)
+            };
             return (online, total);
         }
-        // Fallback: count known local verified users or contributors for this university
         let local_total = self
             .db
             .as_ref()
@@ -3984,11 +4313,303 @@ impl CommunityState {
             })
             .unwrap_or(0)
             .max(0) as usize;
-        let self_online = usize::from(
-            (self.profile.edu_verified && self.profile.edu_university == u)
-                || (self.profile.endorsed && self.profile.endorsed_university == u),
-        );
-        (self_online, local_total.max(self_online))
+        (self_online, local_total.max(usize::from(self_member)))
+    }
+
+    /// 获取某个文库（高校文库或普通文库）的「在线 / 总人数」与可见成员列表。
+    /// 隐身用户不会出现在 `members` 中，但仍计入 `online` 与 `total`。
+    pub fn poll_pool_members(
+        &mut self,
+        ctx: &egui::Context,
+        pool: &PublicPool,
+        my_user_id: &str,
+        my_user_name: &str,
+        my_user_color: &str,
+    ) -> UniversityMembersSnapshot {
+        let uni = pool.university.trim();
+        if !uni.is_empty() {
+            self.drain_uni_stats_rx(ctx);
+            self.trigger_uni_stats_fetch(uni);
+            if let Some(snap) = self.university_members.get(uni).cloned() {
+                if snap.has_member_list {
+                    let mut out = snap;
+                    for m in &mut out.members {
+                        if m.user_id == pool.owner_id {
+                            m.is_owner = true;
+                        }
+                    }
+                    let self_member = self.is_self_member_of_university(uni);
+                    let self_listed = out.members.iter().any(|m| m.user_id == my_user_id);
+                    if self_member && !self_listed {
+                        if !self.pref_stealth_mode {
+                            out.members.push(PoolMemberInfo {
+                                user_id: my_user_id.to_owned(),
+                                display_name: my_user_name.to_owned(),
+                                user_color: my_user_color.to_owned(),
+                                academic_role: self.profile.academic_role.clone(),
+                                is_owner: pool.owner_id == my_user_id,
+                                is_admin: self.is_dev_admin,
+                                online: self.open,
+                            });
+                            out.total = out.total.saturating_add(1);
+                            if self.open {
+                                out.online = out.online.saturating_add(1);
+                            }
+                        } else if out.total == 0 {
+                            out.total = 1;
+                            if self.open {
+                                out.online = out.online.max(1);
+                            }
+                        }
+                    } else if self_member {
+                        let was_online = out
+                            .members
+                            .iter()
+                            .find(|m| m.user_id == my_user_id)
+                            .is_some_and(|m| m.online);
+                        if let Some(member) =
+                            out.members.iter_mut().find(|m| m.user_id == my_user_id)
+                        {
+                            member.online = self.open;
+                        }
+                        if self.open != was_online {
+                            if self.open {
+                                out.online = out.online.saturating_add(1);
+                            } else {
+                                out.online = out.online.saturating_sub(1);
+                            }
+                        }
+                    }
+                    out.total = out.total.max(out.members.len());
+                    out.online = out.online.min(out.total);
+                    out.members.sort_by(|a, b| {
+                        b.online
+                            .cmp(&a.online)
+                            .then_with(|| b.is_owner.cmp(&a.is_owner))
+                            .then_with(|| b.is_admin.cmp(&a.is_admin))
+                            .then_with(|| {
+                                a.display_name
+                                    .to_lowercase()
+                                    .cmp(&b.display_name.to_lowercase())
+                            })
+                    });
+                    return out;
+                }
+            }
+            // Fallback for offline mode or older server without `members` array
+            let mut by_id: HashMap<String, PoolMemberInfo> = HashMap::new();
+            let self_member = self.is_self_member_of_university(uni);
+            if self_member {
+                by_id.insert(
+                    my_user_id.to_owned(),
+                    PoolMemberInfo {
+                        user_id: my_user_id.to_owned(),
+                        display_name: my_user_name.to_owned(),
+                        user_color: my_user_color.to_owned(),
+                        academic_role: self.profile.academic_role.clone(),
+                        is_owner: pool.owner_id == my_user_id,
+                        is_admin: self.is_dev_admin,
+                        online: self.open,
+                    },
+                );
+            }
+            if let Some(db) = &self.db {
+                if let Ok(mut stmt) = db.prepare(
+                    "SELECT user_id, COALESCE(academic_role, '') FROM user_verification
+                     WHERE (edu_verified != 0 AND edu_university = ?1)
+                        OR (endorsed != 0 AND endorsed_university = ?1)",
+                ) {
+                    if let Ok(rows) = stmt.query_map([uni], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for (uid, role) in rows.flatten() {
+                            if uid == my_user_id {
+                                continue;
+                            }
+                            let name = self
+                                .pool_papers
+                                .iter()
+                                .find(|p| p.contributor_id == uid)
+                                .map(|p| p.contributor_name.clone())
+                                .or_else(|| {
+                                    self.pool_comments
+                                        .iter()
+                                        .find(|c| c.author_id == uid)
+                                        .map(|c| c.author_name.clone())
+                                })
+                                .unwrap_or_else(|| {
+                                    if uid == pool.owner_id {
+                                        pool.owner_name.clone()
+                                    } else {
+                                        format!("成员 {}", &uid[..uid.len().min(6)])
+                                    }
+                                });
+                            by_id.entry(uid.clone()).or_insert(PoolMemberInfo {
+                                user_id: uid.clone(),
+                                display_name: name,
+                                user_color: String::new(),
+                                academic_role: role,
+                                is_owner: uid == pool.owner_id,
+                                is_admin: false,
+                                online: false,
+                            });
+                        }
+                    }
+                }
+            }
+            let (remote_online, remote_total) = self
+                .university_members
+                .get(uni)
+                .map(|s| (s.online, s.total))
+                .unwrap_or((0, 0));
+            let total = by_id.len().max(remote_total);
+            let local_online = usize::from(self.open && self_member);
+            let online = local_online.max(remote_online).min(total);
+            let mut members: Vec<PoolMemberInfo> = by_id
+                .into_values()
+                .filter(|m| !(self.pref_stealth_mode && m.user_id == my_user_id))
+                .collect();
+            members.sort_by(|a, b| {
+                b.online
+                    .cmp(&a.online)
+                    .then_with(|| b.is_owner.cmp(&a.is_owner))
+                    .then_with(|| b.is_admin.cmp(&a.is_admin))
+                    .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            });
+            return UniversityMembersSnapshot {
+                university: uni.to_owned(),
+                online,
+                total,
+                members,
+                has_member_list: true,
+            };
+        }
+
+        // Ordinary (non-university) library pool: owner + contributors + commenters
+        let mut by_id: HashMap<String, PoolMemberInfo> = HashMap::new();
+        if !pool.owner_id.trim().is_empty() {
+            by_id.insert(
+                pool.owner_id.clone(),
+                PoolMemberInfo {
+                    user_id: pool.owner_id.clone(),
+                    display_name: pool.owner_name.clone(),
+                    user_color: if pool.owner_id == my_user_id {
+                        my_user_color.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    academic_role: if pool.owner_id == my_user_id {
+                        self.profile.academic_role.clone()
+                    } else {
+                        String::new()
+                    },
+                    is_owner: true,
+                    is_admin: pool.owner_id == my_user_id && self.is_dev_admin,
+                    online: self.open && pool.owner_id == my_user_id,
+                },
+            );
+        }
+        if let Some(db) = &self.db {
+            if let Ok(mut stmt) = db.prepare(
+                "SELECT DISTINCT contributor_id, contributor_name, COALESCE(contributor_role, '')
+                 FROM public_pool_papers WHERE pool_id = ?1",
+            ) {
+                if let Ok(rows) = stmt.query_map([&pool.id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (uid, name, role) in rows.flatten() {
+                        if uid.trim().is_empty() {
+                            continue;
+                        }
+                        by_id.entry(uid.clone()).or_insert(PoolMemberInfo {
+                            user_id: uid.clone(),
+                            display_name: name,
+                            user_color: if uid == my_user_id {
+                                my_user_color.to_owned()
+                            } else {
+                                String::new()
+                            },
+                            academic_role: role,
+                            is_owner: uid == pool.owner_id,
+                            is_admin: uid == my_user_id && self.is_dev_admin,
+                            online: self.open && uid == my_user_id,
+                        });
+                    }
+                }
+            }
+            if let Ok(mut stmt) = db.prepare(
+                "SELECT DISTINCT author_id, author_name, COALESCE(author_role, '')
+                 FROM pool_comments WHERE pool_id = ?1",
+            ) {
+                if let Ok(rows) = stmt.query_map([&pool.id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (uid, name, role) in rows.flatten() {
+                        if uid.trim().is_empty() {
+                            continue;
+                        }
+                        by_id.entry(uid.clone()).or_insert(PoolMemberInfo {
+                            user_id: uid.clone(),
+                            display_name: name,
+                            user_color: if uid == my_user_id {
+                                my_user_color.to_owned()
+                            } else {
+                                String::new()
+                            },
+                            academic_role: role,
+                            is_owner: uid == pool.owner_id,
+                            is_admin: uid == my_user_id && self.is_dev_admin,
+                            online: self.open && uid == my_user_id,
+                        });
+                    }
+                }
+            }
+        }
+        let total = by_id.len();
+        let online = by_id.values().filter(|m| m.online).count();
+        let mut members: Vec<PoolMemberInfo> = by_id
+            .into_values()
+            .filter(|m| !(self.pref_stealth_mode && m.user_id == my_user_id))
+            .collect();
+        members.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.is_owner.cmp(&a.is_owner))
+                .then_with(|| b.is_admin.cmp(&a.is_admin))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+        UniversityMembersSnapshot {
+            university: String::new(),
+            online,
+            total,
+            members,
+            has_member_list: true,
+        }
+    }
+
+    pub fn pool_member_counts(
+        &mut self,
+        ctx: &egui::Context,
+        pool: &PublicPool,
+        my_user_id: &str,
+        my_user_name: &str,
+        my_user_color: &str,
+    ) -> (usize, usize) {
+        let uni = pool.university.trim();
+        if !uni.is_empty() {
+            self.poll_university_member_stats(ctx, uni)
+        } else {
+            let snap = self.poll_pool_members(ctx, pool, my_user_id, my_user_name, my_user_color);
+            (snap.online, snap.total)
+        }
     }
 
     pub fn request_verification(&mut self,action:&str){
@@ -4017,6 +4638,32 @@ impl CommunityState {
             "send"=>("/api/auth/edu/send-code",json!({"edu_email":self.edu_email_draft}),""),
             "verify"=>("/api/auth/edu/verify",json!({"edu_email":self.edu_email_draft,"code":self.edu_code_draft}),"认证成功"),
             "apply"=>(endpoint,json!({"action":"apply","university":self.apply_uni_draft,"note":self.apply_note_draft}),"已提交申请"),
+            "dev_bind"=>{
+                let uni = self.dev_bind_uni_draft.trim().to_owned();
+                if uni.is_empty() {
+                    self.set_feedback(false, "请先选择或填写目标高校");
+                    return;
+                }
+                let uid_local = self.verification_session.2.clone();
+                if let Some(db) = &self.db {
+                    let _ = db.execute(
+                        "INSERT INTO user_verification(user_id, endorsed, endorsed_university, endorsed_by, self_university, updated_at)
+                         VALUES(?1, 1, ?2, '开发者认证', ?2, ?3)
+                         ON CONFLICT(user_id) DO UPDATE SET
+                           endorsed = 1,
+                           endorsed_university = excluded.endorsed_university,
+                           endorsed_by = '开发者认证',
+                           self_university = CASE WHEN self_university = '' THEN excluded.self_university ELSE self_university END,
+                           updated_at = excluded.updated_at",
+                        params![uid_local, uni, now()],
+                    );
+                }
+                self.profile.endorsed = true;
+                self.profile.endorsed_university = uni.clone();
+                self.profile.endorsed_by = "开发者认证".into();
+                self.uni_stats_fetched.clear();
+                (endpoint, json!({"action": "dev_bind", "university": uni}), "已绑定高校认证")
+            }
             "clear"=>(endpoint,json!({"action":"clear"}),"已解除认证"),
             "status"=>(endpoint,json!({"action":"status"}),""),
             _=>{
@@ -4526,6 +5173,17 @@ impl CommunityState {
         name: &str,
         user_id: &str,
     ) {
+        self.create_pool_folder_with_note(pool_id, parent_id, name, "", user_id);
+    }
+
+    pub fn create_pool_folder_with_note(
+        &mut self,
+        pool_id: &str,
+        parent_id: Option<String>,
+        name: &str,
+        note: &str,
+        user_id: &str,
+    ) {
         if !self.require_pool_contribute(pool_id) {
             return;
         }
@@ -4533,16 +5191,93 @@ impl CommunityState {
         if name.is_empty() {
             return;
         }
+        let note = note.trim();
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "INSERT INTO pool_folders(id, pool_id, parent_id, name, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![Uuid::new_v4().to_string(), pool_id, parent_id, name, now()],
+                "INSERT INTO pool_folders(id, pool_id, parent_id, name, note, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), pool_id, parent_id, name, note, now()],
             );
         }
         self.new_pool_folder_open = false;
         self.new_pool_folder_name.clear();
+        self.new_pool_folder_note.clear();
         self.reload_local(user_id);
         self.set_feedback(true, format!("已新建子目录「{name}」"));
+    }
+
+    pub fn update_pool_folder(
+        &mut self,
+        folder_id: &str,
+        name: &str,
+        note: &str,
+        user_id: &str,
+    ) {
+        let Some(pool_id) = self
+            .pool_folders
+            .iter()
+            .chain(&self.all_pool_folders)
+            .find(|f| f.id == folder_id)
+            .map(|f| f.pool_id.clone())
+        else {
+            return;
+        };
+        if !self.require_pool_contribute(&pool_id) {
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_feedback(false, "子目录名称不能为空");
+            return;
+        }
+        let note = note.trim();
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "UPDATE pool_folders SET name = ?1, note = ?2 WHERE id = ?3",
+                params![name, note, folder_id],
+            );
+        }
+        self.editing_folder_id = None;
+        self.edit_folder_name.clear();
+        self.edit_folder_note.clear();
+        self.reload_local(user_id);
+        self.set_feedback(true, format!("已更新子目录「{name}」"));
+    }
+
+    pub fn can_edit_pool_announcement(&self, pool: &PublicPool, user_id: &str) -> bool {
+        if self.is_guest_readonly() {
+            return false;
+        }
+        if self.dev_admin_active() || pool.owner_id == user_id {
+            return true;
+        }
+        let uni = pool.university.trim();
+        !uni.is_empty() && self.can_vote_university_theme(uni)
+    }
+
+    pub fn update_pool_announcement(
+        &mut self,
+        pool_id: &str,
+        announcement: &str,
+        user_id: &str,
+    ) {
+        let Some(pool) = self.pools.iter().find(|p| p.id == pool_id).cloned() else {
+            return;
+        };
+        if !self.can_edit_pool_announcement(&pool, user_id) {
+            self.set_feedback(false, "无权编辑该文库公告");
+            return;
+        }
+        let text = announcement.trim().to_owned();
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "UPDATE public_pools SET announcement = ?1 WHERE id = ?2",
+                params![text, pool_id],
+            );
+        }
+        self.show_pool_announcement_modal = false;
+        self.pool_announcement_pool_id = None;
+        self.reload_local(user_id);
+        self.set_feedback(true, "已更新文库公告");
     }
 
     /// Atomically delete `folder_id` and any descendant subfolders, migrating their papers AND
@@ -4775,23 +5510,28 @@ impl CommunityState {
         self.set_feedback(true, msg);
     }
 
-    fn store_community_pdf(&self, src: &Path) -> (String, String) {
-        if !src.is_file() {
-            return (String::new(), String::new());
-        }
-        let hash = crate::pdf_tools::file_hash(src).unwrap_or_default();
+    fn store_community_pdf(&self, src: &Path) -> Result<(String, String), String> {
+        let hash = crate::pdf_tools::file_hash(src)?;
         let dir = self.data_dir.join("community_pdfs");
-        let _ = std::fs::create_dir_all(&dir);
-        let file_name = if hash.len() == 64 {
-            format!("{hash}.pdf")
-        } else {
-            format!("{}.pdf", Uuid::new_v4().simple())
-        };
-        let dst = dir.join(file_name);
-        if !dst.exists() {
-            let _ = std::fs::copy(src, &dst);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dst = dir.join(format!("{hash}.pdf"));
+        if !dst.try_exists().map_err(|e| e.to_string())? {
+            let tmp = dir.join(format!("{}.partial", Uuid::new_v4()));
+            let result = (|| {
+                std::fs::copy(src, &tmp).map_err(|e| e.to_string())?;
+                if crate::pdf_tools::file_hash(&tmp)? != hash {
+                    return Err("PDF 复制校验失败".to_string());
+                }
+                std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(tmp);
+            }
+            result?;
+        } else if crate::pdf_tools::file_hash(&dst)? != hash {
+            return Err("本地社区副本损坏".into());
         }
-        (hash, dst.to_string_lossy().into_owned())
+        Ok((hash, dst.to_string_lossy().into_owned()))
     }
 
     /// Return `(distinct_university_count, holdings)` across all pools containing this paper
@@ -4910,6 +5650,83 @@ impl CommunityState {
         let _ = self.contribute_paper_to_pool_checked(pool_id, paper, user_id, user_name);
     }
 
+    /// Upload several local papers in one user action. Each row is still validated
+    /// independently (duplicates and write failures are reported) and the local
+    /// view reloads once at the end.
+    pub fn contribute_papers_to_pool(
+        &mut self,
+        pool_id: &str,
+        papers: &[crate::models::Paper],
+        user_id: &str,
+        user_name: &str,
+    ) {
+        if papers.is_empty() {
+            return;
+        }
+        if papers.len() == 1 {
+            let _ = self.contribute_paper_to_pool_checked(pool_id, &papers[0], user_id, user_name);
+            return;
+        }
+        if self.is_guest_readonly() {
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        if let Some(pool) = self.pools.iter().find(|pool| pool.id == pool_id) {
+            if !self.can_access_pool(pool) {
+                self.set_feedback(false, "需通过教育邮箱认证后方可上传到该校内私密池");
+                return;
+            }
+        }
+        let mut uploaded = 0usize;
+        let mut skipped = 0usize;
+        let mut failures = Vec::new();
+        for paper in papers {
+            match self.contribute_paper_to_pool_inner(pool_id, paper, user_id, user_name) {
+                Ok(None) => uploaded += 1,
+                Ok(Some(_)) => skipped += 1,
+                Err(reason) => failures.push(reason),
+            }
+        }
+        if uploaded > 0 {
+            self.reload_local(user_id);
+        }
+        let first_error = failures.first().cloned().unwrap_or_default();
+        let failed = failures.len();
+        let (ok, message) = if failed == 0 {
+            if uploaded == 0 {
+                (
+                    false,
+                    format!("所选 {skipped} 篇文献均已存在于该文库中，已自动跳过重复上传"),
+                )
+            } else if skipped == 0 {
+                (
+                    true,
+                    format!("已保存到本机 {uploaded} 篇文献（尚未确认同步）"),
+                )
+            } else {
+                (
+                    true,
+                    format!("已保存到本机 {uploaded} 篇文献，自动跳过 {skipped} 篇重复文献（尚未确认同步）"),
+                )
+            }
+        } else if uploaded > 0 {
+            (
+                false,
+                format!(
+                    "已保存到本机 {uploaded} 篇，跳过 {skipped} 篇重复文献，{failed} 篇失败：{first_error}"
+                ),
+            )
+        } else if skipped > 0 {
+            (
+                false,
+                format!("跳过 {skipped} 篇重复文献，{failed} 篇上传失败：{first_error}"),
+            )
+        } else {
+            (false, first_error)
+        };
+        self.set_feedback(ok, message);
+    }
+
     /// Returns `Ok(true)` if inserted, `Ok(false)` if skipped as duplicate in the same pool,
     /// `Err(())` if rejected by permissions.
     fn contribute_paper_to_pool_checked(
@@ -4919,32 +5736,61 @@ impl CommunityState {
         user_id: &str,
         user_name: &str,
     ) -> Result<bool, ()> {
+        match self.contribute_paper_to_pool_inner(pool_id, paper, user_id, user_name) {
+            Ok(None) => {
+                self.reload_local(user_id);
+                self.set_feedback(
+                    true,
+                    format!("已保存到本机「{}」，尚未确认同步", paper.title),
+                );
+                Ok(true)
+            }
+            Ok(Some((existing_title, existing_uploader))) => {
+                self.set_feedback(
+                    false,
+                    format!(
+                        "该文库已存在相同文献「{}」（由 {} 上传），已自动跳过重复上传",
+                        existing_title, existing_uploader
+                    ),
+                );
+                Ok(false)
+            }
+            Err(reason) => {
+                self.set_feedback(false, reason);
+                Err(())
+            }
+        }
+    }
+
+    /// Returns `Ok(None)` when inserted or `Ok(Some((title, uploader)))` when the
+    /// same pool already holds the paper. Does not touch UI feedback or reload.
+    fn contribute_paper_to_pool_inner(
+        &mut self,
+        pool_id: &str,
+        paper: &crate::models::Paper,
+        user_id: &str,
+        user_name: &str,
+    ) -> Result<Option<(String, String)>, String> {
         if self.is_guest_readonly() {
-            self.set_feedback(false, "游客仅可浏览，请先申请认证");
-            return Err(());
+            return Err("游客仅可浏览，请先申请认证".into());
         }
         if let Some(pool) = self.pools.iter().find(|p| p.id == pool_id) {
             if !self.can_access_pool(pool) {
-                self.set_feedback(false, "需通过教育邮箱认证后方可上传到该校内私密池");
-                return Err(());
+                return Err("需通过教育邮箱认证后方可上传到该校内私密池".into());
             }
         }
         let (sha256, pdf_path) = if !paper.pdf_path.trim().is_empty() {
-            self.store_community_pdf(Path::new(&paper.pdf_path))
+            match self.store_community_pdf(Path::new(&paper.pdf_path)) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return Err(format!("PDF 保存失败：{e}"));
+                }
+            }
         } else {
             (paper.file_hash.clone(), String::new())
         };
-        if let Some((existing_title, existing_uploader)) =
-            self.find_duplicate_paper_in_pool(pool_id, &sha256, &paper.doi)
-        {
-            self.set_feedback(
-                false,
-                format!(
-                    "该文库已存在相同文献「{}」（由 {} 上传），已自动跳过重复上传",
-                    existing_title, existing_uploader
-                ),
-            );
-            return Ok(false);
+        if let Some(found) = self.find_duplicate_paper_in_pool(pool_id, &sha256, &paper.doi) {
+            return Ok(Some(found));
         }
         let ts = now();
         let folder_id = if self.selected_pool_id.as_deref() == Some(pool_id) {
@@ -4952,8 +5798,10 @@ impl CommunityState {
         } else {
             None
         };
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        let Some(db) = &self.db else {
+            return Err("社区数据库不可用".into());
+        };
+        let result = db.execute(
                 "INSERT INTO public_pool_papers(id, pool_id, folder_id, sha256, pdf_path, title, authors, year, journal, doi, abstract_text, contributor_id, contributor_name, contributor_role, created_at, updated_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
@@ -4975,10 +5823,11 @@ impl CommunityState {
                     ts
                 ],
             );
+        match result {
+            Ok(1) => Ok(None),
+            Ok(_) => Err("本地保存失败：未写入记录".into()),
+            Err(e) => Err(format!("本地保存失败：{e}")),
         }
-        self.reload_local(user_id);
-        self.set_feedback(true, format!("已上传「{}」", paper.title));
-        Ok(true)
     }
 
     pub fn upload_pdf_paths_to_pool(
@@ -4995,7 +5844,8 @@ impl CommunityState {
         let mut skipped_dups = 0usize;
         for file in files {
             if !file.is_file() {
-                continue;
+                self.set_feedback(false, format!("文件不可用：{}", file.display()));
+                return;
             }
             let extracted = crate::pdf_tools::extract_text(&file, 400_000);
             let scanned = crate::pdf_tools::scan_pdf_metadata(&file, extracted.as_deref());
@@ -5024,10 +5874,10 @@ impl CommunityState {
         if uploaded > 0 && skipped_dups > 0 {
             self.set_feedback(
                 true,
-                format!("已上传 {uploaded} 篇文献，自动跳过 {skipped_dups} 篇重复文献"),
+                format!("已保存到本机 {uploaded} 篇文献，自动跳过 {skipped_dups} 篇重复文献"),
             );
         } else if uploaded > 0 {
-            self.set_feedback(true, format!("已上传 {uploaded} 篇文献"));
+            self.set_feedback(true, format!("已保存到本机 {uploaded} 篇文献"));
         } else if skipped_dups > 0 {
             self.set_feedback(
                 false,
@@ -5088,15 +5938,22 @@ impl CommunityState {
         src: &Path,
         user_id: &str,
     ) -> Result<(String, String), String> {
-        let (sha256, pdf_path) = self.store_community_pdf(src);
+        let (sha256, pdf_path) = self.store_community_pdf(src)?;
         if pdf_path.is_empty() {
             return Err("无法复制 PDF 到公共文库缓存目录".into());
         }
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        if self
+            .db
+            .as_ref()
+            .ok_or("社区数据库不可用")?
+            .execute(
                 "UPDATE public_pool_papers SET sha256 = ?1, pdf_path = ?2 WHERE id = ?3",
                 params![sha256, pdf_path, paper_id],
-            );
+            )
+            .map_err(|e| e.to_string())?
+            != 1
+        {
+            return Err("未找到要更新的记录".into());
         }
         self.reload_local(user_id);
         Ok((sha256, pdf_path))
@@ -5646,7 +6503,7 @@ impl CommunityState {
     }
 
     pub fn add_pool_comment(&mut self, pool_id: &str, user_id: &str, author_name: &str) {
-        let submit_key = (user_id.to_owned(), pool_id.to_owned());
+        let submit_key = self.pool_key(user_id, pool_id);
         if let Some(active_key) = &self.active_pool_comment_draft_key {
             if active_key != &submit_key {
                 self.set_feedback(false, "当前草稿属于其他文库或账号，请先切换后再发送");
@@ -6311,7 +7168,7 @@ impl CommunityState {
             db.execute(
                 "INSERT INTO blog_comments(id, post_id, parent_comment_id, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, content, media_json, created_at)
                  SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM blog_posts
-                 WHERE id=?2 AND visibility <> 'draft'",
+                 WHERE id=?2 AND visibility <> 'draft' AND (?3 IS NULL OR EXISTS(SELECT 1 FROM blog_comments WHERE id=?3 AND post_id=?2))",
                 params![
                     Uuid::new_v4().to_string(),
                     post_id,
@@ -6516,6 +7373,96 @@ impl CommunityState {
         self.reload_local(user_id);
     }
 
+    /// Send a lightweight QQ-style "poke" as a direct message to the peer.
+    pub fn poke_user(&mut self, peer_name: &str, from_name: &str, user_id: &str) {
+        let peer = peer_name.trim();
+        if self.is_guest_readonly() {
+            self.set_feedback(false, "游客仅可浏览，请先申请认证");
+            return;
+        }
+        if peer.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT INTO direct_messages(id, peer_name, from_name, to_name, content, media_json, is_read, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, '[]', 1, ?6)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    peer,
+                    from_name,
+                    peer,
+                    format!("👋 {from_name} 戳了戳你"),
+                    now()
+                ],
+            );
+        }
+        self.pin_dm_peer(peer);
+        self.reload_local(user_id);
+        self.set_feedback(true, format!("已戳了戳「{peer}」"));
+    }
+
+    pub fn is_following(&self, follower_id: &str, target_id: &str) -> bool {
+        if follower_id.is_empty() || target_id.is_empty() || follower_id == target_id {
+            return false;
+        }
+        self.db
+            .as_ref()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM community_follows WHERE follower_id = ?1 AND target_id = ?2)",
+                    params![follower_id, target_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+            != 0
+    }
+
+    pub fn toggle_follow(
+        &mut self,
+        follower_id: &str,
+        target_id: &str,
+        target_name: &str,
+    ) -> bool {
+        if follower_id.trim().is_empty()
+            || target_id.trim().is_empty()
+            || follower_id == target_id
+        {
+            return false;
+        }
+        let was_following = self.is_following(follower_id, target_id);
+        if let Some(db) = &self.db {
+            let result = if was_following {
+                db.execute(
+                    "DELETE FROM community_follows WHERE follower_id = ?1 AND target_id = ?2",
+                    params![follower_id, target_id],
+                )
+            } else {
+                db.execute(
+                    "INSERT OR REPLACE INTO community_follows(follower_id, target_id, target_name, created_at)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![follower_id, target_id, target_name.trim(), now()],
+                )
+            };
+            if let Err(err) = result {
+                self.set_feedback(false, format!("关注操作失败：{err}"));
+                return was_following;
+            }
+        }
+        let now_following = !was_following;
+        self.set_feedback(
+            true,
+            if now_following {
+                format!("已关注「{}」", target_name.trim())
+            } else {
+                format!("已取消关注「{}」", target_name.trim())
+            },
+        );
+        now_following
+    }
+
     pub fn mark_dm_peer_read(&mut self, peer_name: &str, user_id: &str) {
         if let Some(db) = &self.db {
             let _ = db.execute(
@@ -6680,6 +7627,14 @@ fn base64_encode(input: &[u8]) -> String {
 fn init_local_community_db(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS comment_drafts(target TEXT PRIMARY KEY,content TEXT NOT NULL,media_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS community_follows (
+             follower_id TEXT NOT NULL,
+             target_id TEXT NOT NULL,
+             target_name TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             PRIMARY KEY(follower_id, target_id)
+         );
          CREATE TABLE IF NOT EXISTS verification_requests (
              id TEXT PRIMARY KEY,
              user_id TEXT NOT NULL,
@@ -6924,6 +7879,8 @@ fn init_local_community_db(db: &Connection) -> Result<(), String> {
         "ALTER TABLE user_verification ADD COLUMN profile_readme TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pools ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pools ADD COLUMN bg_image_path TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE public_pools ADD COLUMN announcement TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE pool_folders ADD COLUMN note TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN folder_id TEXT",
         "ALTER TABLE public_pool_papers ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN pdf_path TEXT NOT NULL DEFAULT ''",
@@ -8383,6 +9340,20 @@ mod tests {
             file_hash: "a".repeat(64),
             ..Default::default()
         };
+        let missing = crate::models::Paper {
+            pdf_path: dir.join("missing.pdf").display().to_string(),
+            ..paper.clone()
+        };
+        st.contribute_paper_to_pool(&pool_xidian, &missing, "u1", "Alice");
+        assert!(matches!(st.feedback, Some((false, _))));
+        st.db.as_ref().unwrap().execute_batch("CREATE TRIGGER block_upload BEFORE INSERT ON public_pool_papers BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        st.contribute_paper_to_pool(&pool_xidian, &paper, "u1", "Alice");
+        assert!(matches!(st.feedback, Some((false, _))));
+        st.db
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TRIGGER block_upload")
+            .unwrap();
         // First upload into 西电文库 succeeds
         st.contribute_paper_to_pool(&pool_xidian, &paper, "u1", "Alice");
         st.load_pool_papers(&pool_xidian);
@@ -8414,6 +9385,140 @@ mod tests {
         let blogs = st.linked_blogs_for_paper(&st.pool_papers[0]);
         assert_eq!(blogs.len(), 1);
         assert_eq!(blogs[0].0, "b1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_contribution_saves_all_selected_and_aggregates_duplicates_and_failures() {
+        let dir = std::env::temp_dir().join(format!("foliolab_batch_upload_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+        st.db
+            .as_ref()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO user_verification(user_id, edu_verified, edu_university) VALUES('u1', 1, '西安电子科技大学')",
+                [],
+            )
+            .unwrap();
+        st.reload_local("u1");
+        st.new_pool_title = "西电文库".into();
+        st.new_pool_bind_uni = true;
+        st.create_pool("u1", "Alice");
+        let pool_id = st.selected_pool_id.clone().unwrap();
+        let paper = |id: &str| crate::models::Paper {
+            title: format!("Paper {id}"),
+            doi: format!("10.1000/{id}"),
+            file_hash: id.repeat(32),
+            ..Default::default()
+        };
+        let papers = vec![paper("a"), paper("b")];
+        st.contribute_papers_to_pool(&pool_id, &papers, "u1", "Alice");
+        assert_eq!(st.feedback.as_ref().map(|(ok, _)| *ok), Some(true));
+        st.load_pool_papers(&pool_id);
+        assert_eq!(st.pool_papers.len(), 2);
+
+        st.contribute_papers_to_pool(&pool_id, &papers, "u1", "Alice");
+        assert_eq!(st.feedback.as_ref().map(|(ok, _)| *ok), Some(false));
+        assert!(st.feedback.as_ref().unwrap().1.contains("跳过重复上传"));
+        st.load_pool_papers(&pool_id);
+        assert_eq!(st.pool_papers.len(), 2);
+
+        let mut mixed = vec![paper("c")];
+        mixed.push(crate::models::Paper {
+            title: "Missing PDF".into(),
+            pdf_path: dir.join("missing.pdf").display().to_string(),
+            ..Default::default()
+        });
+        st.contribute_papers_to_pool(&pool_id, &mixed, "u1", "Alice");
+        assert_eq!(st.feedback.as_ref().map(|(ok, _)| *ok), Some(false));
+        let message = &st.feedback.as_ref().unwrap().1;
+        assert!(message.contains("已保存到本机 1 篇"), "{message}");
+        assert!(message.contains("1 篇失败"), "{message}");
+        st.load_pool_papers(&pool_id);
+        assert_eq!(st.pool_papers.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_folder_notes_announcements_and_stealth_presence() {
+        let dir = std::env::temp_dir().join(format!("foliolab_pool_ext_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+        st.db.as_ref().unwrap().execute(
+            "INSERT OR REPLACE INTO user_verification(user_id, endorsed, endorsed_university, endorsed_by)
+             VALUES('u1', 1, '西安电子科技大学', '开发者认证')",
+            [],
+        ).unwrap();
+        st.reload_local("u1");
+
+        st.new_pool_title = "西安电子科技大学".into();
+        st.new_pool_bind_uni = true;
+        st.create_pool("u1", "shiscool");
+        let pid = st.selected_pool_id.clone().unwrap();
+
+        // Subfolder note creation & editing persists across reload
+        st.create_pool_folder_with_note(&pid, None, "测试", "信号处理与人工智能方向", "u1");
+        st.load_pool_folders(&pid);
+        assert_eq!(st.pool_folders.len(), 1);
+        assert_eq!(st.pool_folders[0].note, "信号处理与人工智能方向");
+        let fid = st.pool_folders[0].id.clone();
+
+        st.update_pool_folder(&fid, "测试", "最新备注内容", "u1");
+        st.load_pool_folders(&pid);
+        assert_eq!(st.pool_folders[0].note, "最新备注内容");
+
+        // Announcement update persists across reload
+        st.update_pool_announcement(&pid, "欢迎加入西电公开文库！", "u1");
+        let pool = st.pools.iter().find(|p| p.id == pid).unwrap().clone();
+        assert_eq!(pool.announcement, "欢迎加入西电公开文库！");
+
+        // Local library login (open == false) does NOT count as online
+        let ctx = egui::Context::default();
+        st.open = false;
+        st.pref_stealth_mode = false;
+        let snap_closed = st.poll_pool_members(&ctx, &pool, "u1", "shiscool", "#4B575B");
+        assert_eq!(snap_closed.online, 0);
+        assert_eq!(snap_closed.total, 1);
+        assert_eq!(snap_closed.members.len(), 1);
+
+        // Opening public library marks user online & visible
+        st.open = true;
+        let snap_open = st.poll_pool_members(&ctx, &pool, "u1", "shiscool", "#4B575B");
+        assert_eq!(snap_open.online, 1);
+        assert_eq!(snap_open.total, 1);
+        assert_eq!(snap_open.members.len(), 1);
+        assert!(snap_open.members[0].online);
+
+        // A remote snapshot that missed the locally verified user must still merge self in
+        st.university_members.insert(
+            "西安电子科技大学".into(),
+            UniversityMembersSnapshot {
+                university: "西安电子科技大学".into(),
+                online: 0,
+                total: 0,
+                members: Vec::new(),
+                has_member_list: true,
+            },
+        );
+        let merged = st.poll_pool_members(&ctx, &pool, "u1", "shiscool", "#4B575B");
+        assert_eq!(merged.total, 1);
+        assert_eq!(merged.online, 1);
+        assert_eq!(merged.members.len(), 1);
+        assert_eq!(merged.members[0].user_id, "u1");
+        assert_eq!(
+            st.poll_university_member_stats(&ctx, "西安电子科技大学"),
+            (1, 1)
+        );
+
+        // Enabling stealth hides user from member list while keeping online & total unchanged
+        st.pref_stealth_mode = true;
+        st.save_layout_prefs();
+        let snap_stealth = st.poll_pool_members(&ctx, &pool, "u1", "shiscool", "#4B575B");
+        assert_eq!(snap_stealth.online, 1);
+        assert_eq!(snap_stealth.total, 1);
+        assert!(snap_stealth.members.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

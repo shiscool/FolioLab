@@ -1030,3 +1030,134 @@ fn account_deletion_verifies_password_and_purges_account_data() {
     assert!(fetch_sync_events(&room_url2, &bob_join.token, 0).is_ok());
     drop(srv2);
 }
+
+#[test]
+fn cloud_presence_stealth_and_dev_bind_university() {
+    use super::cloud_server::start_test_cloud_server;
+    use serde_json::json;
+
+    let dir = std::env::temp_dir().join(format!("foliolab_presence_{}", Uuid::new_v4()));
+    let srv = start_test_cloud_server(&dir, None).unwrap();
+    let register = |name: &str| {
+        auth_register(
+            &srv.addr,
+            &AuthRegisterRequest {
+                username: name.into(),
+                password: "secretPass123".into(),
+                display_name: name.into(),
+                user_color: "#4B575B".into(),
+                existing_user_id: None,
+                claim_proofs: vec![],
+            },
+        )
+        .unwrap()
+        .1
+    };
+    let dev = register("dev_xidian");
+    let student = register("stu_xidian");
+
+    // Non-developer cannot call dev_bind
+    assert!(verification_call(
+        &srv.addr,
+        &student.auth_token,
+        "/api/community/verification",
+        &json!({"action": "dev_bind", "university": "西安电子科技大学"}),
+    )
+    .is_err());
+
+    // Bind dev_xidian as developer in accounts DB
+    let accounts_db = rusqlite::Connection::open(dir.join("accounts.sqlite3")).unwrap();
+    accounts_db
+        .execute(
+            "INSERT OR REPLACE INTO developer_binding(singleton, user_id)
+             SELECT 1, user_id FROM accounts WHERE username = 'dev_xidian'",
+            [],
+        )
+        .unwrap();
+
+    // Developer binds self into 西安电子科技大学
+    let bound = verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/verification",
+        &json!({"action": "dev_bind", "university": "西安电子科技大学"}),
+    )
+    .unwrap();
+    assert_eq!(bound["profile"]["endorsed"], json!(true));
+    assert_eq!(
+        bound["profile"]["endorsed_university"],
+        json!("西安电子科技大学")
+    );
+
+    // Merely being logged into the local library does NOT count as online in Public Library
+    let stats_idle = verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/university-stats",
+        &json!({"university": "西安电子科技大学"}),
+    )
+    .unwrap();
+    assert_eq!(stats_idle["online"], json!(0));
+    assert_eq!(stats_idle["total"], json!(1));
+    assert_eq!(stats_idle["members"].as_array().unwrap().len(), 1);
+
+    // Opening Public Library (non-stealth) marks user online and visible
+    verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/presence",
+        &json!({"online": true, "stealth": false}),
+    )
+    .unwrap();
+    let stats_online = verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/university-stats",
+        &json!({"university": "西安电子科技大学"}),
+    )
+    .unwrap();
+    assert_eq!(stats_online["online"], json!(1));
+    assert_eq!(stats_online["total"], json!(1));
+    assert_eq!(stats_online["members"].as_array().unwrap().len(), 1);
+    assert_eq!(stats_online["members"][0]["online"], json!(true));
+
+    // Enabling stealth hides user from members list while keeping online=1 and total=1
+    verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/presence",
+        &json!({"online": true, "stealth": true}),
+    )
+    .unwrap();
+    let stats_stealth = verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/university-stats",
+        &json!({"university": "西安电子科技大学"}),
+    )
+    .unwrap();
+    assert_eq!(stats_stealth["online"], json!(1));
+    assert_eq!(stats_stealth["total"], json!(1));
+    assert_eq!(stats_stealth["members"].as_array().unwrap().len(), 0);
+
+    // Closing Public Library marks user offline immediately
+    verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/presence",
+        &json!({"online": false, "stealth": true}),
+    )
+    .unwrap();
+    let stats_off = verification_call(
+        &srv.addr,
+        &dev.auth_token,
+        "/api/community/university-stats",
+        &json!({"university": "西安电子科技大学"}),
+    )
+    .unwrap();
+    assert_eq!(stats_off["online"], json!(0));
+    assert_eq!(stats_off["total"], json!(1));
+
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}

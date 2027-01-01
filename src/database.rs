@@ -153,6 +153,7 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
              collection_id INTEGER PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,
              name TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS reading_drafts(target TEXT PRIMARY KEY, draft TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS group_outbox (
             request_id TEXT PRIMARY KEY,
             group_id TEXT NOT NULL,

@@ -44,17 +44,13 @@ pub(in crate::app) enum Dialog {
         parent: Option<String>,
         name: String,
     },
-    Share {
-        papers: Vec<Paper>,
-        group: String,
-        folder: Option<String>,
-    },
     Purge(Box<GroupPaper>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Download {
     Read,
+    ReadDetached,
     JoinRoom,
     External,
     Cache,

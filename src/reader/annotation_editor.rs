@@ -23,6 +23,8 @@ impl ReaderState {
                 "Add Sticky Note"
             })
             .open(&mut open)
+            .frame(crate::theme::styled_dialog_frame(p))
+            .fade_in(false)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
@@ -99,6 +101,8 @@ impl ReaderState {
             let can_save = own && (ann.kind != "note" || !ann.comment.trim().is_empty());
             egui::Window::new(if is_zh { "批注详情" } else { "Annotation" })
                 .open(&mut open)
+                .frame(crate::theme::styled_dialog_frame(p))
+                .fade_in(false)
                 .collapsible(false)
                 .default_width(360.)
                 .show(ctx, |ui| {

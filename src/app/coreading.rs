@@ -223,6 +223,7 @@ impl PaperApp {
         };
         let hash = r.paper_sha256.clone();
         let title = r.paper_title.clone();
+        let draft_target = r.draft_target.clone();
         let me = self.identity_for_group(&group);
         if let Some(annotation) = action.new_annotation {
             if annotation.group_id.as_ref() != Some(&group)
@@ -238,7 +239,7 @@ impl PaperApp {
                 &group,
                 SyncPayload::AnnotationDelete {
                     annotation_id,
-                    paper_sha256: hash,
+                    paper_sha256: hash.clone(),
                     deleted_at: now(),
                 },
             )?;
@@ -257,7 +258,28 @@ impl PaperApp {
                 ref_annotation_id,
                 created_at: now(),
             };
-            self.submit_group(&group, SyncPayload::ChatMessage { message })?;
+            let target = serde_json::json!([self.cloud_server_addr, me.user_id, group, room, hash])
+                .to_string();
+            if draft_target.as_ref().is_some_and(|k| k != &target) {
+                return Err("讨论目标已变更，未发送".into());
+            }
+            let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+            let packet = crate::database::shared::enqueue(
+                &tx,
+                &group,
+                SyncPayload::ChatMessage { message },
+            )?;
+            tx.execute("DELETE FROM reading_drafts WHERE target=?1", [target])
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            if let Some(reader) = self.reader.as_mut() {
+                reader.view.chat_draft.clear();
+                reader.view.chat_ref_ann_id = None;
+                reader.view.chat_ref_page = None;
+            }
+            if !self.lan.online.contains(&group) || self.lan.send(&group, &packet).is_err() {
+                self.set_notice(NoticeKind::Info, "已保存到本机队列，等待重连同步。");
+            }
         }
         if action.page_changed.is_some() {
             self.report_reading(&group);

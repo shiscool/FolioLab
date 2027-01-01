@@ -225,7 +225,8 @@ fn edit_save_reopen_keeps_details_collections_and_citations() {
         paper.collection_ids = vec![app.collections[0].id];
         let id = paper.id;
         app.save_selected().unwrap();
-        app.save_doc_registry("test.docx", &HashMap::from([(id, 3)]), false);
+        app.save_doc_registry("test.docx", &HashMap::from([(id, 3)]), false)
+            .unwrap();
         app.target_engine = TargetEngine::MsWord;
         app.save_prefs();
     }
@@ -366,7 +367,15 @@ fn import_double_click_annotate_and_reopen_preserve_page_and_author() {
         frame(&mut app, &ctx, pointer(point, true));
         frame(&mut app, &ctx, pointer(point, false));
     }
-    assert!(app.reader.is_some(), "double click must open reader");
+    assert!(
+        app.reader.is_none() && app.detached.len() == 1,
+        "double click must open a standalone reader window"
+    );
+    app.detached.clear();
+    app.focus_viewport = None;
+    // Keep exercising annotation persistence through the in-window reader API.
+    app.open_paper(&app.papers[0].clone()).unwrap();
+    assert!(app.reader.is_some());
     let hash = app.reader.as_ref().unwrap().view.paper_sha256.clone();
     assert_eq!(hash, pdf_tools::file_hash(&fixture()).unwrap());
     if cfg!(all(windows, target_arch = "x86_64")) || std::env::var_os("LPV_TEST_PDFIUM").is_some() {
@@ -610,16 +619,12 @@ fn batch_enrich_scopes_and_legacy_summary_migration() {
         .unwrap();
     drop(app);
 
-    // Reopen triggers legacy AI summary migration automatically
     let mut app = profile.open();
-    assert!(app.ai.summary_paper_ids.contains(&1));
-    assert_eq!(
-        app.read_paper_summary(1).as_deref(),
-        Some("【AI 论文总结】\n## 1. Summary")
-    );
+    assert!(!app.ai.summary_paper_ids.contains(&1));
+    assert!(app.read_paper_summary(1).is_none());
     assert_eq!(
         app.papers.iter().find(|p| p.id == 1).unwrap().notes,
-        "my note"
+        "my note\n\n【AI 论文总结】\n## 1. Summary"
     );
 
     // Default skip_complete = true skips paper 1 (complete) and keeps paper 2 (incomplete)
@@ -679,7 +684,7 @@ fn collection_transfer_and_paste_preserve_unrelated_links() {
 }
 
 #[test]
-fn scoped_dedup_merges_transitive_links_and_skips_deleted_and_outside() {
+fn scoped_dedup_requires_direct_manual_choices_and_skips_deleted_and_outside() {
     let profile = TestProfile::create();
     let mut app = profile.open();
     app.db.execute_batch("INSERT INTO collections(id,name,parent_id) VALUES (1,'A',NULL),(2,'B',1),(3,'C',2),(4,'D',NULL);
@@ -691,11 +696,21 @@ fn scoped_dedup_merges_transitive_links_and_skips_deleted_and_outside() {
     app.selected_collection = Some(1);
     app.reload().unwrap();
     app.scan_duplicates().unwrap();
-    assert_eq!(app.dedup_plan.as_ref().unwrap().groups.len(), 2);
+    let plan = app.dedup_plan.as_mut().unwrap();
+    assert_eq!(plan.groups.len(), 3);
+    assert!(plan
+        .groups
+        .iter()
+        .all(|g| g.recycle.is_empty() && g.ids.len() == 2));
+    for g in &mut plan.groups {
+        if g.keep == 1 || g.keep == 9 {
+            g.recycle.insert(g.ids[1]);
+        }
+    }
     assert_eq!(app.papers.len(), 7);
     app.confirm_dedup().unwrap();
     let ids: HashSet<_> = app.papers.iter().map(|p| p.id).collect();
-    assert_eq!(ids, HashSet::from([1, 6, 7, 9]));
+    assert_eq!(ids, HashSet::from([1, 3, 6, 7, 9]));
     assert_eq!(
         app.papers
             .iter()
@@ -703,7 +718,7 @@ fn scoped_dedup_merges_transitive_links_and_skips_deleted_and_outside() {
             .unwrap()
             .collection_ids
             .len(),
-        4
+        2
     );
     assert_eq!(
         app.db
@@ -713,7 +728,7 @@ fn scoped_dedup_merges_transitive_links_and_skips_deleted_and_outside() {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        3
+        2
     );
     assert_eq!(
         app.db
@@ -953,13 +968,11 @@ fn double_click_reopens_the_existing_reader_after_library_switch() {
         for pressed in [true, false, true, false] {
             frame(&mut app, &ctx, pointer(pos, pressed));
         }
-        assert!(app.reader.is_some() && !app.reader_hidden, "pass {pass}: {}",app.notice);
-        assert_eq!(app.reader_tab_count(), 1);
+        assert!(app.reader.is_none(), "pass {pass}: {}", app.notice);
+        assert_eq!(app.detached.len(), 1, "pass {pass}: {}", app.notice);
+        assert_eq!(app.detached[0].1.personal_id, Some(1));
         frame(&mut app, &ctx, vec![]);
-        for pressed in [true, false] {
-            frame(&mut app, &ctx, pointer(egui::pos2(26., 21.), pressed));
-        }
-        assert!(app.reader_hidden);
+        assert!(!app.reader_hidden);
     }
 }
 
@@ -1591,4 +1604,232 @@ fn f2_uses_last_selection_and_backspace_stops_at_root() {
     assert!(app.rename_paper(999, "Missing").is_err());
     app.rename_paper(1, "Renamed").unwrap();
     assert_eq!(app.db.query_row("SELECT title FROM papers WHERE id=1", [], |r|r.get::<_,String>(0)).unwrap(), "Renamed");
+}
+
+#[test]
+fn backup_manifest_checks_optional_data_and_rebases_community() {
+    let source = TestProfile::create();
+    let dest = TestProfile::create();
+    let app = source.open();
+    drop(dest.open());
+    fs::create_dir_all(source.0.join("summaries")).unwrap();
+    fs::write(source.0.join("summaries/paper-1.md"), "summary").unwrap();
+    fs::write(source.0.join("community_media/test.png"), "image").unwrap();
+    let old = source
+        .0
+        .join("community_media/test.png")
+        .to_string_lossy()
+        .to_string();
+    app.community
+        .db
+        .as_ref()
+        .unwrap()
+        .execute(
+            "INSERT INTO comment_drafts VALUES('test','text',?1)",
+            [serde_json::json!([old]).to_string()],
+        )
+        .unwrap();
+    let private = crate::backup::snapshot(&source.0, &source.0, false).unwrap();
+    assert!(!private.join("community.sqlite3").exists());
+    assert!(!private.join("community_media").exists());
+    let full = crate::backup::snapshot(&source.0, &source.0, true).unwrap();
+    let stage = crate::backup::stage_restore(&dest.0, &full).unwrap();
+    crate::backup::install_restore(&dest.0, &stage).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.0.join("summaries/paper-1.md")).unwrap(),
+        "summary"
+    );
+    let app = dest.open();
+    let media: String = app
+        .community
+        .db
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT media_json FROM comment_drafts WHERE target='test'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<PathBuf>>(&media).unwrap(),
+        vec![dest.0.join("community_media/test.png")]
+    );
+    fs::write(full.join("community_media/test.png"), "changed").unwrap();
+    assert!(crate::backup::stage_restore(&dest.0, &full).is_err());
+    assert_eq!(
+        fs::read_to_string(dest.0.join("community_media/test.png")).unwrap(),
+        "image"
+    );
+}
+#[test]
+fn search_notes_original_name_and_only_private_annotations() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    app.db.execute_batch("INSERT INTO papers(id,title,notes,source_path,file_hash) VALUES(1,'Paper','中文笔记','X:/origin.pdf','sha');
+    INSERT INTO annotations(paper_id,note) VALUES(1,'旧批注');
+    INSERT INTO pdf_annotations(id,paper_sha256,group_id,page_index,kind,color,rects_json,comment,author_id,author_name,updated_at) VALUES('a','sha',NULL,0,'note','red','[]','新批注','u','u','now'),('b','sha','g',0,'note','red','[]','共享内容','u','u','now');").unwrap();
+    for term in ["中文笔记", "origin.pdf", "旧批注", "新批注", "共享内容"] {
+        app.search = term.into();
+        app.reload().unwrap();
+        assert_eq!(app.papers.len(), usize::from(term != "共享内容"), "{term}");
+    }
+}
+#[test]
+fn failed_import_cleans_copy_and_registry_failure_rolls_back() {
+    let profile = TestProfile::create();
+    let app = profile.open();
+    let file = profile.0.join("test.pdf");
+    fs::write(&file, b"%PDF-1.4").unwrap();
+    app.db
+        .execute_batch(
+            "CREATE TRIGGER reject_import BEFORE INSERT ON papers BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO doc_citations VALUES('doc',1,3);
+    CREATE TRIGGER reject_registry BEFORE INSERT ON doc_citations BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(PaperApp::import_one_pdf(&app.db, &profile.0, None, &file, None).is_err());
+    assert!(!profile.0.join("papers/test.pdf").exists());
+    assert!(file.exists());
+    assert!(app
+        .save_doc_registry("doc", &HashMap::from([(2, 1)]), true)
+        .is_err());
+    assert_eq!(
+        app.db
+            .query_row(
+                "SELECT ref_number FROM doc_citations WHERE paper_id=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+}
+#[test]
+fn blog_text_media_reply_and_server_are_isolated_across_restart() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    let c = &mut app.community;
+    c.switch_blog("u", "a", 1);
+    c.new_comment_draft = "root".into();
+    c.reply_to_comment_id = Some("reply".into());
+    c.switch_blog("u", "a", 1);
+    assert!(c.new_comment_draft.is_empty());
+    c.new_comment_draft = "answer".into();
+    c.new_comment_media.push("image".into());
+    c.switch_blog("u", "b", 1);
+    assert!(
+        c.new_comment_media.is_empty()
+            && c.new_comment_draft.is_empty()
+            && c.reply_to_comment_id.is_none()
+    );
+    drop(app);
+    let mut app = profile.open();
+    let c = &mut app.community;
+    c.switch_blog("u", "a", 1);
+    assert_eq!(c.new_comment_draft, "root");
+    c.reply_to_comment_id = Some("reply".into());
+    c.switch_blog("u", "a", 1);
+    assert_eq!(c.new_comment_draft, "answer");
+    assert_eq!(c.new_comment_media, ["image"]);
+    c.draft_server = "another".into();
+    c.switch_blog("u", "a", 1);
+    assert!(c.new_comment_draft.is_empty());
+}
+#[test]
+fn identical_files_require_recheck_before_recycling() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    for id in 1..=2 {
+        let file = profile.0.join(format!("{id}.pdf"));
+        fs::write(&file, "same").unwrap();
+        app.db
+            .execute(
+                "INSERT INTO papers(id,title,pdf_path) VALUES(?1,?2,?3)",
+                params![id, format!("Paper {id}"), file.to_string_lossy()],
+            )
+            .unwrap();
+    }
+    app.scan_duplicates().unwrap();
+    assert_eq!(app.dedup_plan.as_ref().unwrap().groups[0].recycle.len(), 1);
+    fs::write(profile.0.join("1.pdf"), "changed").unwrap();
+    assert!(app.confirm_dedup().is_err());
+    app.reload().unwrap();
+    assert_eq!(app.papers.len(), 2);
+}
+
+#[test]
+fn trashed_import_is_restored_only_by_explicit_choice() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    let file = fixture();
+    assert!(PaperApp::import_one_pdf(&app.db, &profile.0, None, &file, None).unwrap());
+    app.db
+        .execute_batch("UPDATE papers SET deleted_at='old',notes='kept'")
+        .unwrap();
+    let ctx = egui::Context::default();
+    app.queue_import(vec![file]);
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.import_rx.is_some() {
+        app.poll_import(&ctx);
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.papers.is_empty());
+    let report = app.import_report.take().unwrap();
+    let (id, hash, _) = &report.trash[0];
+    app.restore_import_hit(*id, hash, report.collection)
+        .unwrap();
+    assert_eq!(app.papers[0].notes, "kept");
+}
+
+#[test]
+fn checked_context_targets_and_batch_trash_move_every_selected_paper() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    app.db
+        .execute_batch(
+            "INSERT INTO papers(id,title) VALUES(1,'One'),(2,'Two'),(3,'Three');",
+        )
+        .unwrap();
+    app.reload().unwrap();
+    app.selected_ids = HashSet::from([1, 2]);
+    let first = app.papers.iter().find(|paper| paper.id == 1).unwrap().clone();
+    let third = app.papers.iter().find(|paper| paper.id == 3).unwrap().clone();
+    let targets = app.action_targets(&first, true);
+    assert_eq!(
+        targets.iter().map(|paper| paper.id).collect::<HashSet<_>>(),
+        HashSet::from([1, 2])
+    );
+    assert_eq!(
+        app.action_targets(&third, false)
+            .iter()
+            .map(|paper| paper.id)
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+    app.batch_trash().unwrap();
+    assert!(app.selected_ids.is_empty());
+    assert_eq!(app.papers.len(), 1);
+    assert_eq!(app.papers[0].id, 3);
+    assert_eq!(
+        app.db
+            .query_row(
+                "SELECT COUNT(*) FROM papers WHERE id IN (1,2) AND deleted_at IS NOT NULL",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        app.db
+            .query_row(
+                "SELECT COUNT(*) FROM papers WHERE id=3 AND deleted_at IS NULL",
+                [],
+                |row| row.get::<_, usize>(0)
+            )
+            .unwrap(),
+        1
+    );
 }

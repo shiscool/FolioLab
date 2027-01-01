@@ -261,85 +261,58 @@ impl PaperApp {
             }
         }
     }
-    fn share_dialog(&mut self, one: Option<&Paper>) {
-        let Some(group) = self.groups.first() else {
-            self.set_notice(NoticeKind::Info, "请先从左侧创建或加入群组。");
-            return;
-        };
-        let papers = match one {
-            Some(p) => vec![p.clone()],
-            None => self
-                .papers
-                .iter()
-                .filter(|p| self.selected_ids.contains(&p.id) && !p.pdf_path.is_empty())
-                .cloned()
-                .collect(),
-        };
-        if papers.is_empty() {
-            self.set_notice(NoticeKind::Info, "当前选中的文献没有可共享的 PDF");
-            return;
-        }
-        self.lan.dialog = Some(lan::Dialog::Share {
-            papers,
-            group: group.id.clone(),
-            folder: None,
-        });
-    }
     pub(super) fn selection_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool) {
+        use crate::theme::{ctx_menu_danger, ctx_menu_item, ctx_menu_sep};
         let label = format!(
             "{} {}",
             self.selected_ids.len(),
             tr(self.language, "selected")
         );
         ui.menu_button(egui::RichText::new(label).color(p.primary).strong(), |ui| {
-            ui.set_min_width(132.);
-            if ui
-                .button(if is_zh {
-                    "取消选择"
-                } else {
-                    "Clear selection"
-                })
-                .clicked()
+            crate::theme::apply_context_menu_style(ui, p);
+            let targets = self.papers_for_action();
+            let ids: Vec<i64> = targets.iter().map(|paper| paper.id).collect();
+            let source = self.selection_group.or(self.selected_collection);
+            if ctx_menu_item(
+                ui,
+                p,
+                if is_zh { "取消选择" } else { "Clear selection" },
+                None,
+                true,
+            )
+            .clicked()
             {
                 self.selection_anchor = None;
                 self.selected_ids.clear();
                 ui.close_menu();
             }
-            ui.separator();
+            ctx_menu_sep(ui, p);
             if self.show_trash {
-                if ui.button(tr(self.language, "restore_item")).clicked() {
+                if ctx_menu_item(ui, p, tr(self.language, "restore_item"), None, true).clicked() {
                     ui.close_menu();
-                    for id in self.selected_ids.clone() {
+                    for id in ids {
                         if let Err(error) = self.restore_from_trash(id) {
                             self.set_notice(NoticeKind::Error, error);
                         }
                     }
                     self.selected_ids.clear();
                 }
-                if ui.button(tr(self.language, "delete_forever")).clicked() {
+                if ctx_menu_danger(ui, p, tr(self.language, "delete_forever"), None).clicked() {
                     ui.close_menu();
                     if let Err(error) = self.request_delete(None) {
                         self.set_notice(NoticeKind::Error, error);
                     }
                 }
             } else {
-                if ui
-                    .button(if is_zh {
-                        "共享到群组…"
-                    } else {
-                        "Share to group…"
-                    })
-                    .clicked()
-                {
-                    self.share_dialog(None);
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        self.batch_enrich.is_none() && !self.searching_online,
-                        egui::Button::new(if is_zh { "联网补全" } else { "Enrich" }),
-                    )
-                    .clicked()
+                self.pool_menu(ui, p, &targets);
+                if ctx_menu_item(
+                    ui,
+                    p,
+                    if is_zh { "联网补全" } else { "Enrich" },
+                    None,
+                    self.batch_enrich.is_none() && !self.searching_online,
+                )
+                .clicked()
                 {
                     ui.close_menu();
                     self.batch_enrich_skip_complete = true;
@@ -355,7 +328,7 @@ impl PaperApp {
                             ("Reading", "status_reading"),
                             ("Read", "status_read"),
                         ] {
-                            if ui.button(tr(self.language, key)).clicked() {
+                            if ctx_menu_item(ui, p, tr(self.language, key), None, true).clicked() {
                                 if let Err(error) = self.batch_set_status(status) {
                                     self.set_notice(NoticeKind::Error, error);
                                 }
@@ -369,63 +342,96 @@ impl PaperApp {
                         .size(TEXT_SM)
                         .color(p.ink),
                     |ui| {
-                        if ui
-                            .button(if is_zh {
+                        crate::theme::apply_context_menu_style(ui, p);
+                        if ctx_menu_item(
+                            ui,
+                            p,
+                            if is_zh {
                                 "插入 WordCraft (.docx)"
                             } else {
                                 "WordCraft (.docx)"
-                            })
-                            .clicked()
+                            },
+                            None,
+                            !targets.is_empty(),
+                        )
+                        .clicked()
                         {
-                            let targets = self.papers_for_action();
                             self.cite_in_wordcraft(&targets);
                             ui.close_menu();
                         }
-                        if ui
-                            .button(if is_zh {
+                        if ctx_menu_item(
+                            ui,
+                            p,
+                            if is_zh {
                                 "插入 Microsoft Word"
                             } else {
                                 "Microsoft Word"
-                            })
-                            .clicked()
+                            },
+                            None,
+                            !targets.is_empty(),
+                        )
+                        .clicked()
                         {
-                            let targets = self.papers_for_action();
                             self.cite_in_ms_word(&targets);
                             ui.close_menu();
                         }
                     },
                 );
+                for moving in [true, false] {
+                    if let Some((drag, target)) = self.collection_transfer_menu(
+                        ui,
+                        p,
+                        &targets,
+                        &ids,
+                        source,
+                        moving,
+                        is_zh,
+                    ) {
+                        if let Some(cid) = target {
+                            self.transfer_papers(&drag, cid, false);
+                        } else if let Err(error) = self.remove_membership(&drag) {
+                            self.set_notice(NoticeKind::Error, error);
+                        }
+                    }
+                }
                 ui.menu_button(
                     egui::RichText::new(if is_zh { "导出" } else { "Export" })
                         .size(TEXT_SM)
                         .color(p.ink),
                     |ui| {
-                        if ui
-                            .button(if is_zh {
+                        crate::theme::apply_context_menu_style(ui, p);
+                        if ctx_menu_item(
+                            ui,
+                            p,
+                            if is_zh {
                                 "导出 EndNote (.enw)"
                             } else {
                                 "Export .enw"
-                            })
-                            .clicked()
+                            },
+                            None,
+                            !targets.is_empty(),
+                        )
+                        .clicked()
                         {
-                            let targets = self.papers_for_action();
                             self.export_endnote_enw(&targets);
                             ui.close_menu();
                         }
-                        if ui
-                            .button(if is_zh { "导出 CSV" } else { "Export CSV" })
-                            .clicked()
+                        if ctx_menu_item(
+                            ui,
+                            p,
+                            if is_zh { "导出 CSV" } else { "Export CSV" },
+                            None,
+                            !ids.is_empty(),
+                        )
+                        .clicked()
                         {
                             self.export_selected_csv();
                             ui.close_menu();
                         }
                     },
                 );
-                ui.separator();
-                if ui
-                    .button(egui::RichText::new(tr(self.language, "move_trash")).color(p.error))
-                    .clicked()
-                {
+                ctx_menu_sep(ui, p);
+                if ctx_menu_danger(ui, p, tr(self.language, "move_trash"), Some("Del")).clicked() {
                     ui.close_menu();
                     if let Err(error) = self.batch_trash() {
                         self.set_notice(NoticeKind::Error, error);
@@ -440,13 +446,123 @@ impl PaperApp {
             "Batch actions"
         });
     }
-    pub(super) fn pool_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, paper: &Paper) {
+    pub(crate) fn action_targets(&self, paper: &Paper, checked: bool) -> Vec<Paper> {
+        if !checked || self.selected_ids.is_empty() {
+            return vec![paper.clone()];
+        }
+        let mut targets: Vec<Paper> = self
+            .papers
+            .iter()
+            .filter(|item| self.selected_ids.contains(&item.id))
+            .cloned()
+            .collect();
+        if !targets.iter().any(|item| item.id == paper.id) {
+            targets.push(paper.clone());
+        }
+        targets
+    }
+
+    fn collection_transfer_menu(
+        &self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        papers: &[Paper],
+        ids: &[i64],
+        source: Option<i64>,
+        moving: bool,
+        is_zh: bool,
+    ) -> Option<(DragPapers, Option<i64>)> {
+        let mut action = None;
+        let label = match (moving, is_zh) {
+            (true, true) => "移动到合集",
+            (true, false) => "Move to collection",
+            (false, true) => "复制到合集",
+            (false, false) => "Copy to collection",
+        };
+        ui.menu_button(label, |ui| {
+            crate::theme::apply_context_menu_style(ui, p);
+            if moving
+                && source.is_some()
+                && crate::theme::ctx_menu_item(
+                    ui,
+                    p,
+                    if is_zh {
+                        "移回根目录（移出当前合集）"
+                    } else {
+                        "Move to root (remove from collection)"
+                    },
+                    None,
+                    true,
+                )
+                .clicked()
+            {
+                action = Some((
+                    DragPapers {
+                        paper_ids: ids.to_vec(),
+                        source_collection: source,
+                    },
+                    None,
+                ));
+                ui.close_menu();
+            }
+            if self.collections.is_empty() {
+                ui.weak(if is_zh { "暂无合集" } else { "No collections yet" });
+            }
+            for (cid, path) in self
+                .collection_tree(None)
+                .into_iter()
+                .map(|(_, collection)| (collection.id, self.collection_full_path(collection.id)))
+            {
+                let all_in = !papers.is_empty()
+                    && papers
+                        .iter()
+                        .all(|paper| paper.collection_ids.contains(&cid));
+                if ui.selectable_label(all_in, path).clicked() {
+                    action = Some((
+                        DragPapers {
+                            paper_ids: ids.to_vec(),
+                            source_collection: if moving { source } else { None },
+                        },
+                        Some(cid),
+                    ));
+                    ui.close_menu();
+                }
+            }
+        });
+        action
+    }
+
+    pub(super) fn pool_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        papers: &[Paper],
+    ) {
         let zh = self.language == Language::Chinese;
-        ui.menu_button(if zh { "上传到公开文库…" } else { "Share to public pool…" }, |ui| {
+        if papers.is_empty() {
+            return;
+        }
+        let label = if papers.len() > 1 {
+            if zh {
+                format!("上传 {} 篇到公开文库…", papers.len())
+            } else {
+                format!("Share {} to public pool…", papers.len())
+            }
+        } else if zh {
+            "上传到公开文库…".to_owned()
+        } else {
+            "Share to public pool…".to_owned()
+        };
+        ui.menu_button(label, |ui| {
             crate::theme::apply_context_menu_style(ui, p);
             let mut chosen = None;
             let mut empty = true;
-            for pool in self.community.pools.iter().filter(|pool| self.community.can_access_pool(pool)) {
+            for pool in self
+                .community
+                .pools
+                .iter()
+                .filter(|pool| self.community.can_access_pool(pool))
+            {
                 empty = false;
                 if ui.button(&pool.title).clicked() {
                     chosen = Some((pool.id.clone(), pool.title.clone()));
@@ -456,11 +572,29 @@ impl PaperApp {
                 ui.weak(if zh { "暂无可用文库" } else { "No accessible pools" });
             }
             if let Some((id, title)) = chosen {
-                self.community.contribute_paper_to_pool(&id, paper, &self.identity.user_id, &self.identity.user_name);
-                if let Some((false, reason)) = &self.community.feedback {
-                    self.set_notice(NoticeKind::Error, reason.clone());
-                } else {
-                    self.set_notice(NoticeKind::Success, if zh { format!("已分享到「{title}」") } else { format!("Shared to {title}") });
+                self.community.contribute_papers_to_pool(
+                    &id,
+                    papers,
+                    &self.identity.user_id,
+                    &self.identity.user_name,
+                );
+                match &self.community.feedback {
+                    Some((true, message)) => {
+                        self.set_notice(NoticeKind::Success, message.clone());
+                    }
+                    Some((false, reason)) => {
+                        self.set_notice(NoticeKind::Error, reason.clone());
+                    }
+                    None => {
+                        self.set_notice(
+                            NoticeKind::Info,
+                            if zh {
+                                format!("已处理「{title}」上传请求")
+                            } else {
+                                format!("Processed upload to {title}")
+                            },
+                        );
+                    }
                 }
                 ui.close_menu();
             }
@@ -1166,7 +1300,7 @@ impl PaperApp {
                             let source = group.filter(|&id| id > 0).or(self.selected_collection);
                             let is_selected =
                                 self.selected.as_ref().is_some_and(|sel| sel.id == paper.id);
-                            let checked = self.selected_ids.contains(&paper.id) && self.selection_group==source;
+                            let checked = self.selected_ids.contains(&paper.id);
                             let pending_cid = active_cid.filter(|&cid| {
                                 self.ai.pending_ai_links.contains(&(paper.id, cid))
                             });
@@ -1694,7 +1828,6 @@ impl PaperApp {
                             selection_area.row(row_rect,paper.id,source);
                             selection_area.exclude(title_rect);
                             let from_title=ui.input(|i|i.pointer.press_origin()).is_some_and(|pos|title_rect.contains(pos));
-                            let chosen=|app:&Self|if checked {app.selected_ids.iter().copied().collect::<Vec<_>>()}else{vec![paper.id]};
                             if response.drag_started() && from_title && !self.show_trash {
                                 let paper_ids = if checked {
                                     self.selected_ids.iter().copied().collect()
@@ -1702,52 +1835,60 @@ impl PaperApp {
                                 response.dnd_set_drag_payload(DragPapers {paper_ids,source_collection:source});
                             }
                             response.context_menu(|ui| {
+                                use crate::theme::{ctx_menu_danger, ctx_menu_item, ctx_menu_sep};
                                 crate::theme::apply_context_menu_style(ui, &p);
+                                let targets = self.action_targets(&paper, checked);
+                                let target_ids: Vec<i64> =
+                                    targets.iter().map(|item| item.id).collect();
+                                let multi = targets.len() > 1;
+                                let pdf_ready = !paper.pdf_path.trim().is_empty()
+                                    && std::path::Path::new(paper.pdf_path.trim()).is_file();
+                                let reveal_ready = [paper.source_path.trim(), paper.pdf_path.trim()]
+                                    .iter()
+                                    .any(|raw| {
+                                        if raw.is_empty() {
+                                            return false;
+                                        }
+                                        let path = std::path::Path::new(raw);
+                                        path.exists()
+                                            || path
+                                                .parent()
+                                                .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.exists())
+                                    });
+                                let multi_hint = if is_zh {
+                                    "多选时不可用，请只选择一篇文献"
+                                } else {
+                                    "Select a single paper to use this action"
+                                };
+                                let pdf_hint = if is_zh {
+                                    "该文献没有可用的本地 PDF"
+                                } else {
+                                    "No local PDF is available"
+                                };
                                 if !self.show_trash {
-                                    self.pool_menu(ui, &p, &paper);
+                                    self.pool_menu(ui, &p, &targets);
                                 }
-                                if !self.show_trash
-                                    && !paper.pdf_path.is_empty()
-                                    && crate::theme::ctx_menu_item(
-                                        ui,
-                                        &p,
-                                        if is_zh {
-                                            "分享到群组…"
-                                        } else {
-                                            "Share to group…"
-                                        },
-                                        None,
-                                        true,
-                                    )
-                                    .clicked()
-                                {
-                                    self.share_dialog((!checked).then_some(&paper));
-                                    ui.close_menu();
-                                }
-                                if crate::theme::ctx_menu_item(
+                                let open_enabled = !multi && pdf_ready;
+                                let open = ctx_menu_item(
                                     ui,
                                     &p,
                                     tr(self.language, "open_pdf"),
                                     Some("Enter"),
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    if paper.pdf_path.trim().is_empty() {
-                                        self.set_notice(
-                                            NoticeKind::Error,
-                                            if is_zh {
-                                                "该文献尚未关联 PDF 附件。"
-                                            } else {
-                                                "No PDF attached to this paper."
-                                            },
-                                        );
-                                    } else if let Err(error) = self.open_paper(&paper) {
+                                    open_enabled,
+                                );
+                                let open = if open_enabled {
+                                    open
+                                } else {
+                                    open.on_hover_text(if multi { multi_hint } else { pdf_hint })
+                                };
+                                if open.clicked() {
+                                    if let Err(error) = self.open_paper_detached(&paper) {
                                         self.set_notice(NoticeKind::Error, error);
                                     }
                                     ui.close_menu();
                                 }
-                                if crate::theme::ctx_menu_item(
+                                let external_enabled = !multi && pdf_ready;
+                                let external = ctx_menu_item(
                                     ui,
                                     &p,
                                     if is_zh {
@@ -1756,16 +1897,21 @@ impl PaperApp {
                                         "Open externally"
                                     },
                                     None,
-                                    !paper.pdf_path.trim().is_empty(),
-                                )
-                                .clicked()
-                                {
+                                    external_enabled,
+                                );
+                                let external = if external_enabled {
+                                    external
+                                } else {
+                                    external.on_hover_text(if multi { multi_hint } else { pdf_hint })
+                                };
+                                if external.clicked() {
                                     if let Err(err) = self.open_external(&paper) {
                                         self.set_notice(NoticeKind::Error, err);
                                     }
                                     ui.close_menu();
                                 }
-                                if crate::theme::ctx_menu_item(
+                                let reveal_enabled = !multi && reveal_ready;
+                                let reveal = ctx_menu_item(
                                     ui,
                                     &p,
                                     if is_zh {
@@ -1774,43 +1920,60 @@ impl PaperApp {
                                         "Reveal in folder"
                                     },
                                     None,
-                                    !paper.pdf_path.trim().is_empty()
-                                        || !paper.source_path.trim().is_empty(),
-                                )
-                                .clicked()
-                                {
+                                    reveal_enabled,
+                                );
+                                let reveal = if reveal_enabled {
+                                    reveal
+                                } else {
+                                    reveal.on_hover_text(if multi {
+                                        multi_hint
+                                    } else if is_zh {
+                                        "找不到原始文件或其所在文件夹"
+                                    } else {
+                                        "Original file and folder are unavailable"
+                                    })
+                                };
+                                if reveal.clicked() {
                                     Self::reveal_paper_location(&paper);
                                     ui.close_menu();
                                 }
-                                crate::theme::ctx_menu_sep(ui, &p);
+                                ctx_menu_sep(ui, &p);
                                 if !self.show_trash {
-                                    if crate::theme::ctx_menu_item(
+                                    if ctx_menu_item(
                                         ui,
                                         &p,
                                         if is_zh { "剪切" } else { "Cut" },
                                         Some("Ctrl+X"),
-                                        source.is_some(),
+                                        source.is_some() && !target_ids.is_empty(),
                                     )
                                     .clicked()
                                     {
-                                        self.copy_papers_to_clipboard(ctx, chosen(self), source);
+                                        self.copy_papers_to_clipboard(
+                                            ctx,
+                                            target_ids.clone(),
+                                            source,
+                                        );
                                         ui.close_menu();
                                     }
-                                    if crate::theme::ctx_menu_item(
+                                    if ctx_menu_item(
                                         ui,
                                         &p,
                                         if is_zh { "复制" } else { "Copy" },
                                         Some("Ctrl+C"),
-                                        true,
+                                        !target_ids.is_empty(),
                                     )
                                     .clicked()
                                     {
-                                        self.copy_papers_to_clipboard(ctx, chosen(self), None);
+                                        self.copy_papers_to_clipboard(
+                                            ctx,
+                                            target_ids.clone(),
+                                            None,
+                                        );
                                         ui.close_menu();
                                     }
                                     if let Some(target_col) = self.selected_collection {
                                         if !self.clipboard_paper_ids.is_empty()
-                                            && crate::theme::ctx_menu_item(
+                                            && ctx_menu_item(
                                                 ui,
                                                 &p,
                                                 if is_zh {
@@ -1828,149 +1991,193 @@ impl PaperApp {
                                         }
                                     }
                                 }
-                                if crate::theme::ctx_menu_item(
+                                let rename_enabled = !multi;
+                                let rename = ctx_menu_item(
                                     ui,
                                     &p,
                                     if is_zh { "重命名…" } else { "Rename…" },
                                     Some("F2"),
-                                    true,
-                                )
-                                .clicked()
-                                {
+                                    rename_enabled,
+                                );
+                                let rename = if rename_enabled {
+                                    rename
+                                } else {
+                                    rename.on_hover_text(multi_hint)
+                                };
+                                if rename.clicked() {
                                     self.rename_paper_id = Some(paper.id);
                                     self.rename_paper_title = paper.title.clone();
                                     self.rename_paper_focus_pending = true;
                                     ui.close_menu();
                                 }
                                 if !self.show_trash {
-                                    for (moving, label) in [
-                                        (true, if is_zh {"移动到合集"} else {"Move to collection"}),
-                                        (false, if is_zh {"复制到合集"} else {"Copy to collection"}),
-                                    ] {
-                                        ui.menu_button(label, |ui| {
-                                            crate::theme::apply_context_menu_style(ui, &p);
-                                            if moving
-                                                && source.is_some()
-                                                && crate::theme::ctx_menu_item(
-                                                    ui,
-                                                    &p,
-                                                    if is_zh {
-                                                        "移回根目录（移出当前合集）"
-                                                    } else {
-                                                        "Move to root (remove from collection)"
-                                                    },
-                                                    None,
-                                                    true,
-                                                )
-                                                .clicked()
-                                            {
-                                                transfer_action=Some((DragPapers{paper_ids:chosen(self),source_collection:source},None));
-                                                ui.close_menu();
-                                            }
-                                            if self.collections.is_empty() {
-                                                ui.weak(if is_zh {"暂无合集"} else {"No collections yet"});
-                                            }
-                                            for col in &self.collections {
-                                                if ui.selectable_label(paper.collection_ids.contains(&col.id), self.collection_full_path(col.id)).clicked() {
-                                                    transfer_action = Some((DragPapers {
-                                                        paper_ids: chosen(self),
-                                                        source_collection: if moving {source} else {None},
-                                                    },Some(col.id)));
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        });
+                                    for moving in [true, false] {
+                                        if let Some(action) = self.collection_transfer_menu(
+                                            ui,
+                                            &p,
+                                            &targets,
+                                            &target_ids,
+                                            source,
+                                            moving,
+                                            is_zh,
+                                        ) {
+                                            transfer_action = Some(action);
+                                        }
                                     }
                                 }
-                                crate::theme::ctx_menu_sep(ui, &p);
-                                if ui
-                                    .button(if is_zh {
-                                        "插入到 WordCraft (.docx)"
-                                    } else {
-                                        "Insert into WordCraft (.docx)"
-                                    })
-                                    .clicked()
-                                {
-                                    self.cite_in_wordcraft(std::slice::from_ref(&paper));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .button(if is_zh {
-                                        "插入到当前 Microsoft Word"
-                                    } else {
-                                        "Insert into active Microsoft Word"
-                                    })
-                                    .clicked()
-                                {
-                                    self.cite_in_ms_word(std::slice::from_ref(&paper));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .button(if is_zh {
-                                        "复制 EndNote 临时标记"
-                                    } else {
-                                        "Copy EndNote temporary tag"
-                                    })
-                                    .clicked()
-                                {
-                                    let txt = endnote_temp_citation(&paper);
-                                    ctx.copy_text(txt.clone());
-                                    self.set_notice(
-                                        NoticeKind::Success,
+                                if !self.show_trash {
+                                    ctx_menu_sep(ui, &p);
+                                    if ctx_menu_item(
+                                        ui,
+                                        &p,
                                         if is_zh {
-                                            format!("已复制 EndNote 临时标记：{txt}")
+                                            "插入到 WordCraft (.docx)"
                                         } else {
-                                            format!("Copied EndNote tag: {txt}")
+                                            "Insert into WordCraft (.docx)"
                                         },
-                                    );
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .button(if is_zh {
-                                        "复制格式化参考文献"
-                                    } else {
-                                        "Copy formatted reference"
-                                    })
+                                        None,
+                                        !targets.is_empty(),
+                                    )
                                     .clicked()
-                                {
-                                    let txt = format_reference(&paper, self.citation_style);
-                                    ctx.copy_text(txt);
-                                    self.set_notice(
-                                        NoticeKind::Success,
+                                    {
+                                        self.cite_in_wordcraft(&targets);
+                                        ui.close_menu();
+                                    }
+                                    if ctx_menu_item(
+                                        ui,
+                                        &p,
                                         if is_zh {
-                                            "已复制格式化参考文献文本。"
+                                            "插入到当前 Microsoft Word"
                                         } else {
-                                            "Copied formatted reference."
+                                            "Insert into active Microsoft Word"
                                         },
-                                    );
-                                    ui.close_menu();
+                                        None,
+                                        !targets.is_empty(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.cite_in_ms_word(&targets);
+                                        ui.close_menu();
+                                    }
+                                    if ctx_menu_item(
+                                        ui,
+                                        &p,
+                                        if is_zh {
+                                            "复制 EndNote 临时标记"
+                                        } else {
+                                            "Copy EndNote temporary tag"
+                                        },
+                                        None,
+                                        !targets.is_empty(),
+                                    )
+                                    .clicked()
+                                    {
+                                        let txt = targets
+                                            .iter()
+                                            .map(endnote_temp_citation)
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ctx.copy_text(txt.clone());
+                                        self.set_notice(
+                                            NoticeKind::Success,
+                                            if is_zh {
+                                                if targets.len() > 1 {
+                                                    format!("已复制 {} 条 EndNote 临时标记", targets.len())
+                                                } else {
+                                                    format!("已复制 EndNote 临时标记：{txt}")
+                                                }
+                                            } else if targets.len() > 1 {
+                                                format!("Copied {} EndNote tags", targets.len())
+                                            } else {
+                                                format!("Copied EndNote tag: {txt}")
+                                            },
+                                        );
+                                        ui.close_menu();
+                                    }
+                                    if ctx_menu_item(
+                                        ui,
+                                        &p,
+                                        if is_zh {
+                                            "复制格式化参考文献"
+                                        } else {
+                                            "Copy formatted reference"
+                                        },
+                                        None,
+                                        !targets.is_empty(),
+                                    )
+                                    .clicked()
+                                    {
+                                        let txt = targets
+                                            .iter()
+                                            .map(|item| format_reference(item, self.citation_style))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ctx.copy_text(txt);
+                                        self.set_notice(
+                                            NoticeKind::Success,
+                                            if is_zh {
+                                                if targets.len() > 1 {
+                                                    format!("已复制 {} 条格式化参考文献", targets.len())
+                                                } else {
+                                                    "已复制格式化参考文献文本。".to_owned()
+                                                }
+                                            } else if targets.len() > 1 {
+                                                format!("Copied {} formatted references", targets.len())
+                                            } else {
+                                                "Copied formatted reference.".to_owned()
+                                            },
+                                        );
+                                        ui.close_menu();
+                                    }
                                 }
-                                ui.separator();
+                                ctx_menu_sep(ui, &p);
                                 if self.show_trash {
-                                    if ui.button(tr(self.language, "restore_item")).clicked() {
-                                        if let Err(error) = self.restore_from_trash(paper.id) {
+                                    if ctx_menu_item(
+                                        ui,
+                                        &p,
+                                        tr(self.language, "restore_item"),
+                                        None,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        for id in &target_ids {
+                                            if let Err(error) = self.restore_from_trash(*id) {
+                                                self.set_notice(NoticeKind::Error, error);
+                                            }
+                                        }
+                                        self.selected_ids.retain(|id| !target_ids.contains(id));
+                                        ui.close_menu();
+                                    }
+                                    if ctx_menu_danger(
+                                        ui,
+                                        &p,
+                                        tr(self.language, "delete_forever"),
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        let single = if checked { None } else { Some(paper.id) };
+                                        if let Err(error) = self.request_delete(single) {
                                             self.set_notice(NoticeKind::Error, error);
                                         }
                                         ui.close_menu();
                                     }
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(tr(
-                                                self.language,
-                                                "delete_forever",
-                                            ))
-                                            .color(p.error),
-                                        )
-                                        .clicked()
-                                    {
-                                        if let Err(error) = self.request_delete(Some(paper.id)) {
-                                                    self.set_notice(NoticeKind::Error, error);
-                                                }
-                                        ui.close_menu();
-                                    }
                                 } else {
-                                    if ui.button(tr(self.language, "move_trash")).clicked() {
-                                        if let Err(error) = self.remove_to_trash(paper.id) {
+                                    if ctx_menu_danger(
+                                        ui,
+                                        &p,
+                                        tr(self.language, "move_trash"),
+                                        Some("Del"),
+                                    )
+                                    .clicked()
+                                    {
+                                        let result = if checked {
+                                            self.batch_trash()
+                                        } else {
+                                            self.remove_to_trash(paper.id)
+                                        };
+                                        if let Err(error) = result {
                                             self.set_notice(NoticeKind::Error, error);
                                         }
                                         ui.close_menu();
@@ -2013,7 +2220,7 @@ impl PaperApp {
                                             "No PDF attached to this paper."
                                         },
                                     );
-                                } else if let Err(error) = self.open_paper(&paper) {
+                                } else if let Err(error) = self.open_paper_detached(&paper) {
                                     self.set_notice(NoticeKind::Error, error);
                                 }
                             }

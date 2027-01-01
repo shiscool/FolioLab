@@ -169,27 +169,42 @@ impl PaperApp {
                     },
                 );
             }
-            Download::Read | Download::JoinRoom => {
-                let existing = self
-                    .reader_tabs_left
-                    .iter()
-                    .chain(self.reader.iter())
-                    .chain(&self.reader_tabs_right)
-                    .position(|r| {
-                        r.view.group_id.as_ref() == Some(&p.group_id)
-                            && r.view.room_id.as_ref() == Some(&p.id)
-                            && r.view.paper_sha256 == p.sha256
-                    });
-                if let Some(index) = existing {
-                    self.switch_reader_tab(index);
-                    self.select_group(&p.group_id, p.folder_id, false);
-                    if mode == Download::JoinRoom {
-                        if let Some(reader) = self.reader.as_mut() {
-                            reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
-                        }
+            Download::Read | Download::ReadDetached | Download::JoinRoom => {
+                let detached = mode == Download::ReadDetached;
+                let matches = |r: &Reading| {
+                    r.view.group_id.as_ref() == Some(&p.group_id)
+                        && r.view.room_id.as_ref() == Some(&p.id)
+                        && r.view.paper_sha256 == p.sha256
+                };
+                if detached {
+                    if let Some((id, _, _)) = self
+                        .detached
+                        .iter()
+                        .find(|(_, reader, _)| matches(reader))
+                    {
+                        self.focus_viewport = Some(*id);
+                        self.select_group(&p.group_id, p.folder_id, false);
+                        self.notice.clear();
+                        return Ok(());
                     }
-                    self.notice.clear();
-                    return Ok(());
+                } else {
+                    let existing = self
+                        .reader_tabs_left
+                        .iter()
+                        .chain(self.reader.iter())
+                        .chain(&self.reader_tabs_right)
+                        .position(matches);
+                    if let Some(index) = existing {
+                        self.switch_reader_tab(index);
+                        self.select_group(&p.group_id, p.folder_id, false);
+                        if mode == Download::JoinRoom {
+                            if let Some(reader) = self.reader.as_mut() {
+                                reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
+                            }
+                        }
+                        self.notice.clear();
+                        return Ok(());
+                    }
                 }
                 let previous_group = self.current_group_tab();
                 let messages = shared::messages(&self.db, &p.group_id, &p.id)?;
@@ -216,11 +231,15 @@ impl PaperApp {
                 if mode == Download::JoinRoom {
                     reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
                 }
-                if let Some(previous) = self.reader.replace(reader) {
-                    self.reader_tabs_left.push(previous);
+                if detached {
+                    self.push_detached_reader(reader);
+                } else {
+                    if let Some(previous) = self.reader.replace(reader) {
+                        self.reader_tabs_left.push(previous);
+                    }
+                    self.reader_hidden = false;
+                    self.update_tab_presence(previous_group);
                 }
-                self.reader_hidden = false;
-                self.update_tab_presence(previous_group);
                 self.notice.clear();
             }
         }

@@ -10,9 +10,9 @@ use super::community_overlays::has_community_overlay;
 use super::*;
 use crate::collab::community_proto::BlogPost;
 use crate::community::{
-    attachment_input_with_ctrl_enter, attachment_previews, format_short_time, paint_emoji_picker,
-    remaining_time_label, search_cn_schools, BlogCategoryFilter, BlogSubTab, CommunitySettingsTab,
-    CommunityTab, FilePickTarget, MessageCategory, ProfileTab,
+    attachment_input_with_ctrl_enter, attachment_previews, format_short_time, remaining_time_label,
+    search_cn_schools, BlogCategoryFilter, BlogSubTab, CommunitySettingsTab, CommunityTab,
+    FilePickTarget, MessageCategory, ProfileTab,
 };
 use crate::wallpaper::WallpaperRegion;
 
@@ -87,6 +87,7 @@ impl PaperApp {
         is_zh: bool,
     ) {
         self.community.sync_verification(ctx,&self.cloud_server_addr,&self.cloud_auth_token,&self.identity.user_id);
+        self.community.poll_community_presence();
         self.draw_detached_blog_windows(ctx, is_zh);
         self.draw_detached_profile_windows(ctx, is_zh);
         self.draw_pool_comments_viewport(ctx, is_zh);
@@ -134,8 +135,11 @@ impl PaperApp {
         let _ = p;
 
         ctx.show_viewport_immediate(vp_id, builder, |child, _| {
-            let cp = if self.community.applied_theme != Some((dark, accent)) {
-                self.community.applied_theme = Some((dark, accent));
+            let theme_key = egui::Id::new("community_window_applied_theme");
+            let prev_theme = child
+                .data(|d| d.get_temp::<(bool, crate::theme::AccentPreset)>(theme_key));
+            let cp = if prev_theme != Some((dark, accent)) {
+                child.data_mut(|d| d.insert_temp(theme_key, (dark, accent)));
                 apply_theme_with_accent(child, dark, accent)
             } else {
                 ThemePalette::for_mode_with_accent(dark, accent)
@@ -1019,17 +1023,35 @@ impl PaperApp {
         let modal_w = (screen.width() - 80.0).clamp(720.0, 920.0);
         let modal_h = (screen.height() - 72.0).clamp(480.0, 650.0);
         let rail_w = 212.0;
-        let modal_pos = egui::pos2(
+        let pos_key = egui::Id::new("comm_settings_modal_pos");
+        let default_pos = egui::pos2(
             screen.center().x - modal_w * 0.5,
             screen.center().y - modal_h * 0.5,
+        );
+        let clamp_pos = |pos: egui::Pos2| {
+            egui::pos2(
+                pos.x.clamp(screen.left() - modal_w + 100.0, screen.right() - 100.0),
+                pos.y.clamp(screen.top(), screen.bottom() - 90.0),
+            )
+        };
+        let modal_pos = clamp_pos(
+            ctx.data(|d| d.get_temp::<egui::Pos2>(pos_key))
+                .unwrap_or(default_pos),
         );
 
         egui::Area::new(egui::Id::new("comm_settings_modal_card"))
             .order(egui::Order::Foreground)
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
-                let (card_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(modal_w, modal_h), egui::Sense::click());
+                let (card_rect, card_resp) = ui.allocate_exact_size(
+                    egui::vec2(modal_w, modal_h),
+                    egui::Sense::click_and_drag(),
+                );
+                if card_resp.dragged() {
+                    let next = clamp_pos(card_rect.min + card_resp.drag_delta());
+                    ui.ctx().data_mut(|d| d.insert_temp(pos_key, next));
+                    ui.ctx().request_repaint();
+                }
                 let rounding = egui::CornerRadius::same(16);
 
                 let shadow = egui::epaint::Shadow {
@@ -1098,7 +1120,7 @@ impl PaperApp {
                                 CommunitySettingsTab::Preferences,
                                 Icon::Settings,
                                 if is_zh { "社区偏好" } else { "Preferences" },
-                                "偏好 默认 学科 标签 隐私 主页 preferences discipline",
+                                "偏好 默认 学科 标签 隐私 隐身 潜水 在线 主页 preferences discipline stealth",
                             ),
                             (
                                 CommunitySettingsTab::Verification,
@@ -1456,7 +1478,7 @@ impl PaperApp {
             });
 
         ui.add_space(12.0);
-        // Card 3: Profile privacy switches (all toggle_switch)
+        // Card 3: Profile & online presence privacy switches (all toggle_switch)
         egui::Frame::NONE
             .fill(p.surface_input)
             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
@@ -1465,9 +1487,32 @@ impl PaperApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
-                    section_header(ui, p, "主页隐私");
+                    section_header(ui, p, "主页与隐身隐私");
                     ui.add_space(8.0);
                     let mut changed = false;
+                    crate::theme::row_centered(ui, 30.0, |ui| {
+                        ui.label(
+                            egui::RichText::new("公开文库隐身模式（潜水）")
+                                .size(TEXT_SM)
+                                .color(p.body),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            changed |= crate::theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut self.community.pref_stealth_mode,
+                            )
+                            .changed();
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "开启后不会出现在公开文库成员列表中，但仍计入总人数与在线人数；本地文库登录不算在线，仅打开公开文库窗口时在线。",
+                        )
+                        .size(TEXT_XS)
+                        .color(p.muted),
+                    );
+                    ui.add_space(6.0);
                     crate::theme::row_centered(ui, 30.0, |ui| {
                         ui.label(egui::RichText::new("在个人主页公开展示「收藏」").size(TEXT_SM).color(p.body));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1548,7 +1593,18 @@ impl PaperApp {
                 }
                 crate::win_hooks::sync_window_and_flush_emojis(child);
                 crate::theme::handle_window_resize_edges(child);
-                let cp = ThemePalette::for_mode_with_accent(dark, accent);
+                let theme_key = egui::Id::new(("detached_blog_theme", &post.id));
+                let prev_theme = child
+                    .data(|d| d.get_temp::<(bool, crate::theme::AccentPreset)>(theme_key));
+                let cp = if prev_theme != Some((dark, accent)) {
+                    child.data_mut(|d| d.insert_temp(theme_key, (dark, accent)));
+                    apply_theme_with_accent(child, dark, accent)
+                } else {
+                    ThemePalette::for_mode_with_accent(dark, accent)
+                };
+                child
+                    .layer_painter(egui::LayerId::background())
+                    .rect_filled(child.screen_rect(), 0.0, cp.canvas);
                 egui::TopBottomPanel::top(egui::Id::new(("detached_blog_tb", &post.id)))
                     .exact_height(40.0)
                     .show_separator_line(false)
@@ -1719,11 +1775,18 @@ impl PaperApp {
                 }
                 crate::win_hooks::sync_window_and_flush_emojis(child);
                 crate::theme::handle_window_resize_edges(child);
-                let cp = if target.open_frames == 0 {
+                let theme_key = egui::Id::new(("detached_profile_theme", &target.display_name));
+                let prev_theme = child
+                    .data(|d| d.get_temp::<(bool, crate::theme::AccentPreset)>(theme_key));
+                let cp = if prev_theme != Some((dark, accent)) {
+                    child.data_mut(|d| d.insert_temp(theme_key, (dark, accent)));
                     apply_theme_with_accent(child, dark, accent)
                 } else {
                     ThemePalette::for_mode_with_accent(dark, accent)
                 };
+                child
+                    .layer_painter(egui::LayerId::background())
+                    .rect_filled(child.screen_rect(), 0.0, cp.canvas);
                 target.open_frames = target.open_frames.saturating_add(1);
 
                 let top_wp = self.wallpaper.is_active_on(WallpaperRegion::Top);
@@ -2375,7 +2438,10 @@ impl PaperApp {
                                     &mut self.community.new_post_body,
                                     &mut self.community.blog_editor_state,
                                     &media_dir,
+                                    "community_media",
                                     true,
+                                    is_zh,
+                                    &[],
                                     body_h,
                                 );
                             });
@@ -2446,7 +2512,10 @@ impl PaperApp {
                         &mut self.community.new_post_body,
                         &mut self.community.blog_editor_state,
                         &media_dir,
+                        "community_media",
                         self.community.new_post_is_markdown,
+                        is_zh,
+                        &[],
                         body_h,
                     );
                 }
@@ -2693,6 +2762,7 @@ impl PaperApp {
                         });
                         return;
                     };
+                    self.community.switch_blog(&self.identity.user_id,&post.id,post.version);
                     let is_author = post.author_id == self.identity.user_id;
 
                     egui::ScrollArea::vertical()
@@ -2717,6 +2787,7 @@ impl PaperApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            if let Err(e)=crate::markdown_editor::export_button(ui,p,&self.data_dir,&post.content_md,true){self.community.set_feedback(false,e);}
                                             if compact_button(ui, p, if is_zh { "独立窗口" } else { "Pop out" }).clicked()
                                                 && !self
                                                     .community
@@ -3305,6 +3376,7 @@ impl PaperApp {
                                         }
                                     });
                                 }
+                                self.community.switch_blog(&self.identity.user_id,&post.id,post.version);
                                 attachment_previews(
                                     ui,
                                     &mut self.community.media_cache,
@@ -3325,7 +3397,7 @@ impl PaperApp {
                                                     .margin(egui::Margin::symmetric(10, 6))
                                                     .desired_rows(2)
                                                     .desired_width(input_w - 4.0),
-                                                ("blog_comment_input", &post.id),
+                                                ("blog_comment_input", &self.community.blog_key),
                                                 &media_dir,
                                                 &mut self.community.new_comment_media,
                                             )
@@ -3371,7 +3443,7 @@ impl PaperApp {
                                             {
                                                 let uid = self.identity.user_id.clone();
                                                 self.community
-                                                    .start_file_pick(&uid, FilePickTarget::BlogCommentMedia);
+                                                    .start_file_pick(&uid, FilePickTarget::BlogCommentMedia(self.community.blog_key.clone()));
                                             }
                                         },
                                     );
@@ -3515,6 +3587,22 @@ impl PaperApp {
                                     }
                                 });
                             }
+                            if is_dev_admin {
+                                ui.add_space(6.0);
+                                crate::theme::row_centered(ui, 28.0, |ui| {
+                                    crate::theme::field_label(ui, p, "绑定高校", false);
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.community.dev_bind_uni_draft,
+                                        )
+                                        .desired_width((ui.available_width() - 180.0).max(140.0)),
+                                    );
+                                    let enter = crate::theme::form_enter(ui, &r);
+                                    if primary_button(ui, p, "加入并认证").clicked() || enter {
+                                        self.community.request_verification("dev_bind");
+                                    }
+                                });
+                            }
                         });
                     });
                 ui.add_space(10.0);
@@ -3541,10 +3629,24 @@ impl PaperApp {
                         ui.set_width(ui.available_width());
                         ui.vertical(|ui| {
                             crate::theme::row_centered(ui, 26.0, |ui| {
+                                let verified_uni = if self.community.profile.edu_verified
+                                    && !self.community.profile.edu_university.is_empty()
+                                {
+                                    self.community.profile.edu_university.as_str()
+                                } else if self.community.profile.endorsed
+                                    && !self.community.profile.endorsed_university.is_empty()
+                                {
+                                    self.community.profile.endorsed_university.as_str()
+                                } else {
+                                    ""
+                                };
                                 ui.label(
                                     egui::RichText::new(if is_dev_admin {
-                                        // 开发者权限：显示管理员认证，不展示借用的学生学号邮箱
-                                        "当前已认证：管理员认证（开发者权限）".to_owned()
+                                        if verified_uni.is_empty() {
+                                            "当前已认证：管理员认证（开发者权限）".to_owned()
+                                        } else {
+                                            format!("当前已认证：{verified_uni}（开发者权限）")
+                                        }
                                     } else if self.community.profile.edu_verified {
                                         format!(
                                             "当前已认证：{}（.edu.cn 教育邮箱）",

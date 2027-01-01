@@ -42,7 +42,16 @@ impl eframe::App for PaperApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_font_updates(ctx);
+        if self.community.draft_server != self.cloud_server_addr {
+            self.community.save_comments();
+            self.community.draft_server = self.cloud_server_addr.clone();
+            if let Some((_, pool)) = self.community.active_pool_comment_draft_key.clone() {
+                self.community
+                    .switch_pool_comment_draft(&self.identity.user_id, &pool);
+            }
+        }
         self.draw_frame(ctx);
+        self.community.save_comments();
         self.checkpoint_frame(ctx);
         self.workspace_frame(ctx);
     }
@@ -312,7 +321,7 @@ impl PaperApp {
                 self.insert_rx = None;
                 match result {
                     Ok(res) => {
-                        self.save_doc_registry(
+                        let registered = self.save_doc_registry(
                             &res.doc_key,
                             &res.updated_registry,
                             res.reset_registry,
@@ -322,7 +331,13 @@ impl PaperApp {
                             let path_str = self.wordcraft_target_docx.clone();
                             self.remember_recent_doc(&path_str);
                         }
-                        self.set_notice(NoticeKind::Success, res.message);
+                        match registered {
+                            Ok(()) => self.set_notice(NoticeKind::Success, res.message),
+                            Err(e) => self.set_notice(
+                                NoticeKind::Error,
+                                format!("文档已写入，但引文编号登记失败，请勿重复插入：{e}"),
+                            ),
+                        }
                     }
                     Err(err) => {
                         self.set_notice(NoticeKind::Error, err);
