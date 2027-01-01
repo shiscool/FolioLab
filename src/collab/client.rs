@@ -271,6 +271,20 @@ pub(crate) fn verification_call(addr:&str,token:&str,path:&str,body:&serde_json:
     transport::run(json_response(&ep.host_port,request))
 }
 
+pub(crate) fn get_json(
+    addr: &str,
+    token: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let ep = parse_endpoint(addr)?;
+    let request = Request::get(path)
+        .header(header::HOST, &ep.host_port)
+        .header("X-Auth-Token", token)
+        .body(Body::empty())
+        .map_err(|e| e.to_string())?;
+    transport::run(json_response(&ep.host_port, request))
+}
+
 pub(crate) fn auth_groups(
     server_addr: &str,
     auth_token: &str,

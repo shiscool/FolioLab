@@ -843,3 +843,52 @@ pub(crate) fn icon_button(
     }
     response
 }
+
+/// Unified icon toggle button state:
+/// - inactive: transparent background, muted icon
+/// - hover: card background, ink icon
+/// - selected: white/card background, primary icon + 1px primary outline
+pub(crate) fn icon_button_state(
+    ui: &mut egui::Ui,
+    p: &crate::theme::ThemePalette,
+    icon: Icon,
+    selected: bool,
+    size: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            p.surface_card
+        } else if response.hovered() {
+            p.surface_card
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(7), bg);
+        }
+        if selected {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, p.primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.62));
+        paint_icon(
+            ui.painter(),
+            icon_rect,
+            icon,
+            if selected {
+                p.primary
+            } else if response.hovered() {
+                p.ink
+            } else {
+                p.muted
+            },
+        );
+    }
+    response
+}

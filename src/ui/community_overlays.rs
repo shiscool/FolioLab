@@ -123,6 +123,135 @@ impl PaperApp {
         self.draw_community_lightbox(ctx, p);
     }
 
+    pub(super) fn community_export_modal(
+        &mut self,
+        ctx: &egui::Context,
+        p: &ThemePalette,
+        is_zh: bool,
+    ) {
+        if !self.community.export_dialog.open {
+            return;
+        }
+        let mut open = !dialog_escape(ctx);
+        let mut export_now = false;
+        modal_window(ctx, p, if is_zh { "导出评论" } else { "Export comments" })
+            .default_width(440.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(400.0);
+                ui.vertical(|ui| {
+                    let scope_label = match self.community.export_dialog.scope {
+                        crate::community_export::ExportScope::BlogComments => {
+                            if is_zh { "当前博客评论 / 回复" } else { "Current blog comments / replies" }
+                        }
+                        crate::community_export::ExportScope::PoolComments => {
+                            if is_zh { "当前文库留言" } else { "Current library comments" }
+                        }
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}：{}",
+                            scope_label,
+                            self.community.export_dialog.target_title
+                        ))
+                        .strong()
+                        .color(p.ink),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(crate::community_export::export_privacy_notice())
+                            .size(TEXT_XS)
+                            .color(p.muted),
+                    );
+                    ui.add_space(10.0);
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        crate::theme::field_label(ui, p, if is_zh { "开始日期" } else { "From" }, false);
+                        ui.add(
+                            egui::TextEdit::singleline(
+                                &mut self.community.export_dialog.start_date,
+                            )
+                            .hint_text("YYYY-MM-DD")
+                            .desired_width(120.0),
+                        );
+                        crate::theme::field_label(ui, p, if is_zh { "结束日期" } else { "To" }, false);
+                        ui.add(
+                            egui::TextEdit::singleline(
+                                &mut self.community.export_dialog.end_date,
+                            )
+                            .hint_text("YYYY-MM-DD")
+                            .desired_width(120.0),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    if self.community.export_dialog.scope
+                        == crate::community_export::ExportScope::BlogComments
+                    {
+                        ui.checkbox(
+                            &mut self.community.export_dialog.include_replies,
+                            if is_zh { "包含楼中楼回复" } else { "Include nested replies" },
+                        );
+                        ui.checkbox(
+                            &mut self.community.export_dialog.pull_from_server,
+                            if is_zh {
+                                "从服务器拉取最新公开评论（服务器返回内容已脱敏）"
+                            } else {
+                                "Pull latest public comments from server (content-only)"
+                            },
+                        );
+                        ui.add_space(4.0);
+                    }
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        crate::theme::field_label(ui, p, if is_zh { "导出格式" } else { "Format" }, true);
+                        for fmt in [
+                            crate::community_export::ExportFormat::Csv,
+                            crate::community_export::ExportFormat::Txt,
+                            crate::community_export::ExportFormat::Json,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.community.export_dialog.format,
+                                fmt,
+                                fmt.label(),
+                            );
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if let Some((ok, msg)) = &self.community.export_dialog.status {
+                        ui.colored_label(if *ok { p.success } else { p.error }, msg);
+                        ui.add_space(4.0);
+                    }
+                    ui.separator();
+                    ui.add_space(6.0);
+                    crate::theme::row_centered(ui, 30.0, |ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if primary_button(ui, p, if is_zh { "导出" } else { "Export" }).clicked() {
+                                    export_now = true;
+                                }
+                                if secondary_button(ui, p, if is_zh { "取消" } else { "Cancel" }).clicked() {
+                                    self.community.export_dialog.open = false;
+                                }
+                            },
+                        );
+                    });
+                });
+            });
+        if export_now {
+            match self.community.export_comments_now() {
+                Ok(msg) => {
+                    self.community.set_feedback(true, msg);
+                    self.community.export_dialog.open = false;
+                    self.community.export_dialog.status = None;
+                }
+                Err(err) => {
+                    self.community.export_dialog.status = Some((false, err));
+                }
+            }
+        } else if !open {
+            self.community.export_dialog.open = false;
+        }
+    }
+
     fn draw_community_preview(&mut self, ctx: &egui::Context, p: &ThemePalette, allow_escape: bool) {
         let id = overlay_id(ctx, "community_preview");
         let Some(mut preview) = ctx.data(|data| data.get_temp::<CommunityPreview>(id)) else {
@@ -135,7 +264,10 @@ impl PaperApp {
         if let Some(added) = self.community.preview_media_pending.remove(&preview.key) {
             preview.media.extend(added);
         }
-        let mut open = !allow_escape || !dialog_escape(ctx);
+        let esc_pressed = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        let mut open = !allow_escape || !esc_pressed;
         let pool = match &preview.target {
             PreviewTarget::Pool(id) => self.community.pools.iter().find(|pool| pool.id == *id).cloned(),
             PreviewTarget::Post(_) => None,
@@ -147,8 +279,9 @@ impl PaperApp {
         };
         let uid = self.identity.user_id.clone();
         let uname = self.identity.user_name.clone();
-        let width = (ctx.screen_rect().width() - 66.).clamp(220., 544.);
         let is_pool_preview = matches!(preview.target, PreviewTarget::Pool(_));
+        let width = (ctx.screen_rect().width() - 80.)
+            .clamp(220., if is_pool_preview { 380.0 } else { 460.0 });
         let comment_preview_body = preview.context.strip_prefix("__COMMENT__:").map(str::to_owned);
         let is_comment_preview = comment_preview_body.is_some();
         let can_write = !is_pool_preview && !is_comment_preview && post.is_some();
@@ -177,8 +310,11 @@ impl PaperApp {
             }
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(&target_key)
-                .auto_shrink([false, false])
-                .max_height((ctx.screen_rect().height() - if can_write { 290. } else { 170. }).max(120.));
+                .auto_shrink([false, true])
+                .max_height(
+                    (ctx.screen_rect().height() - if can_write { 290. } else { 210. })
+                        .clamp(120., if is_pool_preview { 260.0 } else { 480.0 }),
+                );
             if is_newly_opened {
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
@@ -322,6 +458,15 @@ impl PaperApp {
                 });
             } else if can_write {
                 ui.add_space(8.0);
+                let mention_users = self.community.followed_users();
+                let _ = super::mention_suggestions(
+                    ui,
+                    &mention_users,
+                    &mut preview.draft,
+                    p,
+                    self.language == Language::Chinese,
+                    ("preview_mention_picker", &preview.key),
+                );
                 attachment_previews(ui, &mut self.community.media_cache, &mut preview.media, "preview_attachments");
                 let directory = self.community.media_dir();
                 let hint = preview.reply_to.as_deref().map_or_else(

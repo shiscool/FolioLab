@@ -369,14 +369,10 @@ impl PaperApp {
                             )
                             .clicked()
                             {
-                                if let Err(err) =
-                                    self.create_cloud_group(server_addr, name, server_key)
-                                {
-                                    self.set_notice(NoticeKind::Error, err);
+                                if let Err(err) = self.create_cloud_group(server_addr, name, server_key) {
+                                    self.set_notice(NoticeKind::Error, err.clone());
+                                    self.lan.health_feedback = Some(Err(err));
                                 }
-                            }
-                            if self.notice_kind == NoticeKind::Error {
-                                ui.colored_label(p.error, &self.notice);
                             }
                         } else {
                             ui.add_space(10.);
@@ -436,11 +432,15 @@ impl PaperApp {
                             || (join_enter && !busy && !addr.trim().is_empty() && pin.len() == 6)
                         {
                             if let Err(e) = self.join_group(addr, pin, previous.as_deref()) {
-                                self.set_notice(NoticeKind::Error, e);
+                                self.set_notice(NoticeKind::Error, e.clone());
+                                self.lan.health_feedback = Some(Err(e));
                             }
                         }
-                        if self.notice_kind == NoticeKind::Error {
-                            ui.colored_label(p.error, &self.notice);
+                        if let Some(res) = &self.lan.health_feedback {
+                            match res {
+                                Ok(ok) => ui.colored_label(p.success, ok),
+                                Err(err) => ui.colored_label(p.error, err),
+                            };
                         }
                         ui.add_space(10.);
                         ui.collapsing("局域网自动发现（同路由器直连）", |ui| {
@@ -483,34 +483,82 @@ impl PaperApp {
                             let is_cloud = g.role == "cloud_host" || g.host_addr.contains("/g/");
                             let share_addr =
                                 crate::collab::client::display_server_addr(&g.host_addr);
-                            ui.label(egui::RichText::new(&g.name).color(p.ink).strong().size(18.));
-                            ui.add_space(8.);
-                            centered_row(ui, |ui| {
-                                ui.label(if is_cloud { "服务器" } else { "IP:Port" });
-                                ui.monospace(&share_addr);
-                                if compact_button(ui, p, "复制地址").clicked() {
-                                    ctx.copy_text(share_addr.clone());
-                                    self.set_notice(NoticeKind::Success, "已复制服务器地址。");
-                                }
+                            let label_w = 76.0;
+                            let label = |ui: &mut egui::Ui, text: &str| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(label_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .size(TEXT_SM)
+                                                .color(p.muted),
+                                        );
+                                    },
+                                );
+                            };
+                            ui.label(
+                                egui::RichText::new(&g.name)
+                                    .color(p.ink)
+                                    .strong()
+                                    .size(18.),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(if is_cloud {
+                                    "云端讨论组 · 数据保存在服务器"
+                                } else {
+                                    "局域网讨论组 · 本机托管"
+                                })
+                                .size(TEXT_XS)
+                                .color(p.muted),
+                            );
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            crate::theme::row_centered(ui, 32.0, |ui| {
+                                label(ui, if is_cloud { "服务器" } else { "IP:Port" });
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&share_addr)
+                                            .monospace()
+                                            .size(TEXT_SM)
+                                            .color(p.ink),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&share_addr);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if compact_button(ui, p, "复制地址").clicked() {
+                                            ctx.copy_text(share_addr.clone());
+                                            self.set_notice(NoticeKind::Success, "已复制服务器地址。");
+                                        }
+                                    },
+                                );
                             });
                             if is_owner && !g.pin.is_empty() {
-                                centered_row(ui, |ui| {
-                                    ui.label("邀请 PIN");
+                                crate::theme::row_centered(ui, 34.0, |ui| {
+                                    label(ui, "邀请 PIN");
                                     ui.label(
                                         egui::RichText::new(&g.pin)
-                                            .size(23.)
+                                            .size(22.0)
                                             .color(p.primary)
                                             .monospace(),
                                     );
-                                    if compact_button(ui, p, "复制 PIN").clicked() {
-                                        ctx.copy_text(g.pin.clone());
-                                        self.set_notice(NoticeKind::Success, "已复制邀请码。");
-                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if compact_button(ui, p, "复制 PIN").clicked() {
+                                                ctx.copy_text(g.pin.clone());
+                                                self.set_notice(NoticeKind::Success, "已复制邀请码。");
+                                            }
+                                        },
+                                    );
                                 });
-                                ui.add_space(4.);
-                                if primary_button(ui, p, "一键复制邀请信息")
-                                    .clicked()
-                                {
+                                ui.add_space(2.0);
+                                if primary_button(ui, p, "一键复制邀请信息").clicked() {
                                     let invite = format!(
                                         "FolioLab 共读群组「{}」\n服务器地址：{}\n邀请码：{}",
                                         g.name, share_addr, g.pin
@@ -521,55 +569,95 @@ impl PaperApp {
                                         "已复制邀请信息，可直接粘贴发送给同学。",
                                     );
                                 }
+                                ui.add_space(6.0);
                             }
+                            crate::theme::row_centered(ui, 30.0, |ui| {
+                                label(ui, "本群昵称");
+                                let cur_nick = self.identity_for_group(&g.id).user_name;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&cur_nick)
+                                            .size(TEXT_SM)
+                                            .color(p.ink),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if compact_button(ui, p, "修改…").clicked() {
+                                            let existing = self
+                                                .group_nicknames
+                                                .get(&g.id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            self.lan.dialog = Some(Dialog::GroupNickname {
+                                                group_id: g.id.clone(),
+                                                name: existing,
+                                            });
+                                            done = true;
+                                        }
+                                    },
+                                );
+                            });
+                            crate::theme::row_centered(ui, 26.0, |ui| {
+                                label(ui, "同步状态");
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("已同步至事件 #{}", g.last_seq))
+                                            .size(TEXT_XS)
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
                             if g.role == "host" {
                                 if let Ok(addr) = g.host_addr.parse::<std::net::SocketAddr>() {
-                                    ui.weak(format!("本机双开可使用 127.0.0.1:{}", addr.port()));
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "本机双开可使用 127.0.0.1:{}",
+                                            addr.port()
+                                        ))
+                                        .size(TEXT_XS)
+                                        .color(p.muted),
+                                    );
                                 }
-                                ui.label("退出软件后本机停止托管，下次启动将自动恢复。");
+                                ui.label(
+                                    egui::RichText::new("退出软件后本机停止托管，下次启动将自动恢复。")
+                                        .size(TEXT_XS)
+                                        .color(p.muted),
+                                );
                                 if !self.lan.connections.contains_key(id)
                                     && secondary_button(ui, p, "重启托管").clicked()
                                 {
                                     self.start_group(g.clone(), false);
                                 }
-                            } else {
-                                ui.add_space(4.);
-                                if secondary_button(ui, p, "更换服务器地址并重连").clicked() {
-                                    self.lan.join_dialog(Some(&g), &self.cloud_server_addr);
-                                    done = true;
-                                }
-                            }
-                            ui.weak(format!("已同步至事件 #{}", g.last_seq));
-                            ui.add_space(6.);
-                            let cur_nick = self.identity_for_group(&g.id).user_name;
-                            centered_row(ui, |ui| {
-                                ui.label(format!("本讨论组昵称：{cur_nick}"));
-                                if compact_button(ui, p, "修改…").clicked() {
-                                    let existing = self
-                                        .group_nicknames
-                                        .get(&g.id)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    self.lan.dialog = Some(Dialog::GroupNickname {
-                                        group_id: g.id.clone(),
-                                        name: existing,
-                                    });
-                                    done = true;
-                                }
-                            });
-                            ui.add_space(10.);
-                            let dissolve_label = if is_owner {
-                                "解散讨论组…"
-                            } else {
-                                "退出讨论组…"
-                            };
-                            if danger_button(ui, p, dissolve_label).clicked() {
-                                self.lan.dialog = Some(Dialog::Dissolve(g.id.clone()));
+                            } else if secondary_button(ui, p, "更换服务器地址并重连").clicked() {
+                                self.lan.join_dialog(Some(&g), &self.cloud_server_addr);
                                 done = true;
                             }
                             if let Some(reason) = self.lan.status.get(id) {
+                                ui.add_space(4.0);
                                 ui.colored_label(p.warning, reason);
                             }
+                            ui.add_space(10.0);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let dissolve_label = if is_owner {
+                                        "解散讨论组…"
+                                    } else {
+                                        "退出讨论组…"
+                                    };
+                                    if danger_button(ui, p, dissolve_label).clicked() {
+                                        self.lan.dialog = Some(Dialog::Dissolve(g.id.clone()));
+                                        done = true;
+                                    }
+                                },
+                            );
                         }
                     }
                     Dialog::Folder{group,id,parent,name}=>{

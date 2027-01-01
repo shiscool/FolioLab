@@ -53,6 +53,33 @@ impl HubState {
         self.inner.lock().unwrap().store.group.pin.clone()
     }
 
+    pub(super) fn group_id(&self) -> String {
+        self.inner.lock().unwrap().store.group.id.clone()
+    }
+
+    pub(super) fn group_name(&self) -> String {
+        self.inner.lock().unwrap().store.group.name.clone()
+    }
+
+    pub(super) fn owner_id(&self) -> String {
+        self.inner.lock().unwrap().store.owner.clone()
+    }
+
+    pub(super) fn member_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .store
+            .db
+            .query_row("SELECT COUNT(*) FROM hub_members", [], |r| r.get::<_, usize>(0))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn admit_approved(&self, user_id: &str) -> Result<String, String> {
+        let inner = self.inner.lock().unwrap();
+        inner.store.admit_approved(user_id)
+    }
+
     pub(super) fn is_owner_token(&self, token: &str) -> bool {
         let Ok(inner) = self.inner.lock() else {
             return false;

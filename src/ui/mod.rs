@@ -486,3 +486,71 @@ fn select_rename_text(response:&egui::Response,len:usize){
     }
     response.request_focus();
 }
+
+/// Autocomplete dropdown for `@` mentions using followed community users only.
+/// Shows when the draft ends with an active `@query` token; clicking inserts `@name `.
+pub(super) fn mention_suggestions(
+    ui: &mut egui::Ui,
+    followed_users: &[(String, String)],
+    draft: &mut String,
+    p: &crate::theme::ThemePalette,
+    is_zh: bool,
+    id_salt: impl std::hash::Hash,
+) -> bool {
+    let Some(at) = draft.rfind('@') else {
+        return false;
+    };
+    let before_ok = draft[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || c == '(' || c == '（' || c == '，' || c == ',');
+    if !before_ok {
+        return false;
+    }
+    let query = &draft[at + 1..];
+    if query.chars().any(|c| c.is_whitespace()) || query.chars().count() > 32 {
+        return false;
+    }
+    let q = query.to_lowercase();
+    let matches: Vec<(String, String)> = followed_users
+        .iter()
+        .cloned()
+        .filter(|(name, _)| q.is_empty() || name.to_lowercase().contains(&q))
+        .take(8)
+        .collect();
+    if matches.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        egui::Frame::NONE
+            .fill(p.opaque().surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(220.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "@ 关注的人（点击插入）"
+                        } else {
+                            "@ followed users"
+                        })
+                        .size(TEXT_XS)
+                        .color(p.muted),
+                    );
+                    for (name, _id) in matches {
+                        if compact_button(ui, p, &format!("@{name}")).clicked() {
+                            draft.truncate(at);
+                            draft.push('@');
+                            draft.push_str(&name);
+                            draft.push(' ');
+                            changed = true;
+                        }
+                    }
+                });
+            });
+    });
+    changed
+}

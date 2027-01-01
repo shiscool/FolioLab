@@ -497,6 +497,7 @@ fn action(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> bool {
     let clicked = ctx_menu_item(ui, p, label, None, true).clicked();
     if clicked {
         ui.close_menu();
+        ui.memory_mut(|m| m.close_popup());
     }
     clicked
 }
@@ -505,6 +506,7 @@ fn remove_action(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> bool {
     let clicked = ctx_menu_danger(ui, p, label, None).clicked();
     if clicked {
         ui.close_menu();
+        ui.memory_mut(|m| m.close_popup());
     }
     clicked
 }
@@ -928,7 +930,7 @@ impl PaperApp {
                 (PoolFilter::All, if is_zh { "全部" } else { "All" }),
                 (PoolFilter::UniversityOnly, if is_zh { "学校" } else { "Schools" }),
                 (PoolFilter::OtherOnly, if is_zh { "其他" } else { "Other" }),
-                (PoolFilter::MySchoolOnly, if is_zh { "本校" } else { "My School" }),
+                (PoolFilter::MySchoolOnly, if is_zh { "我的" } else { "Mine" }),
             ] {
                 ui.selectable_value(&mut c.pool_filter, filter, name);
             }
@@ -1134,7 +1136,7 @@ impl PaperApp {
                                 if is_uni {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if is_host {
-                                            status_pill(ui, "本校", p.primary, p.primary_tint, p.primary_tint);
+                                            status_pill(ui, "我的", p.primary, p.primary_tint, p.primary_tint);
                                         } else {
                                             status_pill(ui, "访客", p.muted, p.surface_input, p.hairline_soft);
                                         }
@@ -1625,32 +1627,78 @@ impl PaperApp {
                         {
                             self.bookmark_pool(pool);
                         }
+                        if self.community.pool_owner_is_current(pool, &uid, &uname) {
+                            status_pill(
+                                ui,
+                                if is_zh { "创建者" } else { "Owner" },
+                                p.warning,
+                                p.warning_tint,
+                                p.warning_tint,
+                            );
+                        } else {
+                            let joined = self.community.is_pool_member(&pool.id, &uid);
+                            let eligible = self.community.pool_join_eligible(pool);
+                            let block_reason = self.community.pool_join_block_reason(pool);
+                            if joined {
+                                let leave_btn = compact_button(
+                                    ui,
+                                    p,
+                                    if is_zh { "已加入 ✓" } else { "Joined ✓" },
+                                )
+                                .on_hover_text(if is_zh {
+                                    "点击退出文库（退出后仍可浏览和留言）"
+                                } else {
+                                    "Leave library (you can still browse and comment)"
+                                });
+                                if leave_btn.clicked() {
+                                    self.community.toggle_pool_member(&pool.id, &uid, &uname);
+                                }
+                            } else if eligible {
+                                if compact_button(ui, p, if is_zh { "加入文库" } else { "Join" })
+                                    .on_hover_text(if is_zh {
+                                        "加入文库后将显示在成员列表"
+                                    } else {
+                                        "Join this library to appear in the member list"
+                                    })
+                                    .clicked()
+                                {
+                                    self.community.toggle_pool_member(&pool.id, &uid, &uname);
+                                }
+                            } else {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(if is_zh {
+                                        "仅限本校师生/校友"
+                                    } else {
+                                        "School members only"
+                                    })
+                                    .small(),
+                                )
+                                .on_disabled_hover_text(block_reason);
+                            }
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.;
-                            // Toggle QQ-style Announcement & Members right sidebar
-                            if icon_button(
-                                ui,
-                                Icon::PanelRight {
-                                    open: self.community.pools_right_panel_open,
-                                },
-                                if self.community.pools_right_panel_open {
-                                    p.primary
+                            // Toggle lives in a fixed right-edge slot. When the sidebar is open
+                            // the same button is drawn at the top-right of that sidebar at the
+                            // identical screen coordinate, so toggling never shifts the button.
+                            if !show_right_panel
+                                && crate::icons::icon_button_state(
+                                    ui,
+                                    p,
+                                    Icon::PanelRight {
+                                        open: self.community.pools_right_panel_open,
+                                    },
+                                    self.community.pools_right_panel_open,
+                                    28.0,
+                                )
+                                .on_hover_text(if is_zh {
+                                    "展开 / 收起公告与成员"
                                 } else {
-                                    p.muted
-                                },
-                                p.surface_card,
-                                self.community
-                                    .pools_right_panel_open
-                                    .then_some(p.primary_tint),
-                                28.0,
-                            )
-                            .on_hover_text(if is_zh {
-                                "展开 / 收起公告与成员"
-                            } else {
-                                "Toggle announcement & members"
-                            })
-                            .clicked()
+                                    "Toggle announcement & members"
+                                })
+                                .clicked()
                             {
                                 self.community.pools_right_panel_open =
                                     !self.community.pools_right_panel_open;
@@ -2196,7 +2244,40 @@ impl PaperApp {
                     ui.vertical(|ui| {
                         ui.set_min_width(panel_w);
                         ui.set_height(full_h);
-                        self.pool_right_info_sidebar(ctx, ui, p, pool, is_zh, full_h);
+                        row_centered(ui, 32.0, |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::icons::icon_button_state(
+                                        ui,
+                                        p,
+                                        Icon::PanelRight {
+                                            open: self.community.pools_right_panel_open,
+                                        },
+                                        self.community.pools_right_panel_open,
+                                        28.0,
+                                    )
+                                    .on_hover_text(if is_zh {
+                                        "收起公告与成员"
+                                    } else {
+                                        "Collapse announcement & members"
+                                    })
+                                    .clicked()
+                                    {
+                                        self.community.pools_right_panel_open = false;
+                                        self.community.save_layout_prefs();
+                                    }
+                                },
+                            );
+                        });
+                        self.pool_right_info_sidebar(
+                            ctx,
+                            ui,
+                            p,
+                            pool,
+                            is_zh,
+                            (full_h - 32.0).max(1.0),
+                        );
                     });
                 });
             }
@@ -2286,82 +2367,44 @@ impl PaperApp {
                 });
                 ui.add_space(4.0);
                 let body_h = (ann_h - 34.0).max(48.0);
-                let ann_resp = ui
-                    .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-                        ui.set_min_height(body_h);
-                        ui.set_min_width(ui.available_width());
-                        egui::ScrollArea::vertical()
-                            .id_salt(("pool_ann_preview", &pool.id))
-                            .max_height(body_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    if pool.announcement.trim().is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(if can_edit_ann {
-                                                    if is_zh {
-                                                        "暂无公告，点击编辑发布…"
-                                                    } else {
-                                                        "No announcement yet. Click to add…"
-                                                    }
-                                                } else if is_zh {
-                                                    "暂无公告"
-                                                } else {
-                                                    "No announcement"
-                                                })
+                ui.scope(|ui| {
+                    ui.set_min_height(body_h);
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt(("pool_ann_preview", &pool.id))
+                        .max_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_min_width(ui.available_width());
+                                if pool.announcement.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(if is_zh {
+                                                "暂无公告"
+                                            } else {
+                                                "No announcement"
+                                            })
+                                            .size(TEXT_SM)
+                                            .color(p.muted_soft),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(pool.announcement.trim())
                                                 .size(TEXT_SM)
-                                                .color(p.muted_soft),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    } else {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(pool.announcement.trim())
-                                                    .size(TEXT_SM)
-                                                    .color(p.body),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
-                                    }
-                                });
+                                                .color(p.body),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
                             });
-                    })
-                    .response;
-                ann_resp.context_menu(|ui| {
-                    apply_context_menu_style(ui, p);
-                    if !pool.announcement.trim().is_empty()
-                        && action(
-                            ui,
-                            p,
-                            if is_zh { "复制公告" } else { "Copy announcement" },
-                        )
-                    {
-                        ctx.copy_text(pool.announcement.trim().to_owned());
-                        self.community
-                            .set_feedback(true, if is_zh { "已复制公告" } else { "Announcement copied" });
-                    }
-                    if action(
-                        ui,
-                        p,
-                        if can_edit_ann {
-                            if is_zh { "编辑公告" } else { "Edit announcement" }
-                        } else if is_zh {
-                            "查看完整公告"
-                        } else {
-                            "View full announcement"
-                        },
-                    ) {
-                        open_ann = true;
-                    }
+                        });
                 });
-                if ann_resp.clicked() {
-                    open_ann = true;
-                }
             });
         });
 
@@ -2670,11 +2713,99 @@ impl PaperApp {
 
         let card_key = egui::Id::new(("pool_member_hover_card", &pool.id));
         let timer_key = egui::Id::new(("pool_member_hover_timer", &pool.id));
+        let area_id = egui::Id::new(("pool_member_card_area", &pool.id));
+        if let Some(action) = self.show_member_hover_for(
+            ctx,
+            p,
+            is_zh,
+            area_id,
+            card_key,
+            timer_key,
+            hovered_member,
+            &filtered,
+            member_action.is_some(),
+            my_avatar_id,
+        ) {
+            member_action = Some(action);
+        }
+
+        if let Some(action) = member_action {
+            ctx.data_mut(|d| d.remove::<(String, egui::Rect, egui::Rect, egui::Pos2)>(card_key));
+            self.apply_member_action(ctx, action, &uid, &uname);
+        }
+    }
+
+    fn apply_member_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: MemberAction,
+        uid: &str,
+        uname: &str,
+    ) {
+            match action {
+                MemberAction::Message(name) => {
+                    self.community.tab = CommunityTab::Messages;
+                    self.community.msg_category = MessageCategory::DirectMessages;
+                    self.community.pin_dm_peer(&name);
+                }
+                MemberAction::Mention(name) => {
+                    ctx.copy_text(format!("@{name} "));
+                    self.community
+                        .set_feedback(true, format!("已复制 @{name}"));
+                }
+                MemberAction::Poke(name) => {
+                    let from = self.identity.user_name.clone();
+                    self.community.poke_user(&name, &from, &uid);
+                }
+                MemberAction::ToggleFollow(target_id, target_name) => {
+                    self.community
+                        .toggle_follow(&uid, &target_id, &target_name);
+                }
+                MemberAction::ViewProfile(target_uid, target_name) => {
+                    self.community.open_user_profile_window(
+                        Some(target_uid),
+                        &target_name,
+                        &uid,
+                        &uname,
+                    );
+                }
+                MemberAction::EditProfile => {
+                    self.community.nickname_draft = self.identity.user_name.clone();
+                    self.community.sync_profile_drafts_from_loaded();
+                    self.community
+                        .readme_editor_state
+                        .reset(&self.community.profile_readme_draft);
+                    self.community.viewing_user_name = None;
+                    self.community.profile_preview_mode = false;
+                    self.community.profile_tab = crate::community::ProfileTab::Edit;
+                    self.community.tab = CommunityTab::Profile;
+                }
+                MemberAction::CopyName(name) => {
+                    ctx.copy_text(name.clone());
+                    self.community
+                        .set_feedback(true, format!("已复制用户名：{name}"));
+                }
+            }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_member_hover_for(
+        &mut self,
+        ctx: &egui::Context,
+        p: &ThemePalette,
+        is_zh: bool,
+        area_id: egui::Id,
+        card_key: egui::Id,
+        timer_key: egui::Id,
+        hovered_member: Option<(PoolMemberInfo, egui::Rect)>,
+        lookup_members: &[PoolMemberInfo],
+        suppress_card: bool,
+        my_avatar_id: Option<egui::TextureId>,
+    ) -> Option<MemberAction> {
         type CardState = (String, egui::Rect, egui::Rect, egui::Pos2);
         type HoverTimer = (String, f64);
         let prev_card = ctx.data(|d| d.get_temp::<CardState>(card_key));
         let pointer = ctx.pointer_latest_pos();
-        let suppress_card = member_action.is_some();
         let now = ctx.input(|i| i.time);
         const HOVER_DELAY_SECS: f64 = 0.55;
         let pointer_on_prev = prev_card.as_ref().is_some_and(|(_, row_rect, card_rect, _)| {
@@ -2731,7 +2862,7 @@ impl PaperApp {
                 }
             } else if let Some((prev_uid, row_rect, _card_rect, pos)) = prev_card.clone() {
                 if pointer_on_prev {
-                    if let Some(member) = filtered.iter().find(|m| m.user_id == prev_uid) {
+                    if let Some(member) = lookup_members.iter().find(|m| m.user_id == prev_uid) {
                         active_card = Some((member.clone(), row_rect, Some(pos)));
                     }
                 } else {
@@ -2744,6 +2875,7 @@ impl PaperApp {
             ctx.data_mut(|d| d.remove::<HoverTimer>(timer_key));
         }
 
+        let mut card_action = None;
         if let Some((member, row_rect, prev_pos)) = active_card {
             let screen = ctx.screen_rect();
             let pos = prev_pos.unwrap_or_else(|| {
@@ -2755,7 +2887,7 @@ impl PaperApp {
                 let y = row_rect.top().clamp(screen.top() + 8.0, (screen.bottom() - 280.0).max(screen.top() + 8.0));
                 egui::pos2(x, y)
             });
-            let is_self = member.user_id == uid;
+            let is_self = member.user_id == self.identity.user_id;
             let profile = if is_self {
                 self.community.profile.clone()
             } else {
@@ -2773,8 +2905,7 @@ impl PaperApp {
                     },
                 )
             };
-            let mut card_action = None;
-            let area_resp = egui::Area::new(egui::Id::new(("pool_member_card_area", &pool.id)))
+            let area_resp = egui::Area::new(area_id)
                 .order(egui::Order::Tooltip)
                 .fixed_pos(pos)
                 .constrain(true)
@@ -2797,60 +2928,10 @@ impl PaperApp {
                     (member.user_id.clone(), row_rect, card_rect, pos),
                 )
             });
-            if let Some(action) = card_action {
-                member_action = Some(action);
-            }
         } else {
             ctx.data_mut(|d| d.remove::<CardState>(card_key));
         }
-
-        if let Some(action) = member_action {
-            ctx.data_mut(|d| d.remove::<CardState>(card_key));
-            match action {
-                MemberAction::Message(name) => {
-                    self.community.tab = CommunityTab::Messages;
-                    self.community.msg_category = MessageCategory::DirectMessages;
-                    self.community.pin_dm_peer(&name);
-                }
-                MemberAction::Mention(name) => {
-                    ctx.copy_text(format!("@{name} "));
-                    self.community
-                        .set_feedback(true, format!("已复制 @{name}"));
-                }
-                MemberAction::Poke(name) => {
-                    let from = self.identity.user_name.clone();
-                    self.community.poke_user(&name, &from, &uid);
-                }
-                MemberAction::ToggleFollow(target_id, target_name) => {
-                    self.community
-                        .toggle_follow(&uid, &target_id, &target_name);
-                }
-                MemberAction::ViewProfile(target_uid, target_name) => {
-                    self.community.open_user_profile_window(
-                        Some(target_uid),
-                        &target_name,
-                        &uid,
-                        &uname,
-                    );
-                }
-                MemberAction::EditProfile => {
-                    self.community.nickname_draft = self.identity.user_name.clone();
-                    self.community.sync_profile_drafts_from_loaded();
-                    self.community
-                        .readme_editor_state
-                        .reset(&self.community.profile_readme_draft);
-                    self.community.viewing_user_name = None;
-                    self.community.profile_preview_mode = false;
-                    self.community.profile_tab = crate::community::ProfileTab::Edit;
-                    self.community.tab = CommunityTab::Profile;
-                }
-                MemberAction::CopyName(name) => {
-                    ctx.copy_text(name.clone());
-                    self.community
-                        .set_feedback(true, format!("已复制用户名：{name}"));
-                }
-            }
-        }
+        card_action
     }
 
     /// Direct detachable, draggable, resizable independent OS viewport for Public Library Comments.
@@ -2927,7 +3008,11 @@ impl PaperApp {
 
             let close_via_shortcut = !child.wants_keyboard_input()
                 && crate::reader::prefs::shortcut_pressed(child, &self.reader_prefs.key_toggle_comments);
-            if child.input(|i| i.viewport().close_requested()) || close_via_shortcut {
+            let close_via_esc = !child.wants_keyboard_input()
+                && child.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                });
+            if child.input(|i| i.viewport().close_requested()) || close_via_shortcut || close_via_esc {
                 if let Some(pos) = self.community.comments_last_pos {
                     self.set_pref("comments_win_pos", &format!("{},{}", pos.x, pos.y));
                 }
@@ -3033,6 +3118,20 @@ impl PaperApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             crate::theme::window_controls(ui, child, &eff_p);
+                            if compact_button(ui, &eff_p, if is_zh { "导出" } else { "Export" })
+                                .on_hover_text(if is_zh {
+                                    "导出留言（仅内容，不包含用户信息）"
+                                } else {
+                                    "Export comments (content only, no user info)"
+                                })
+                                .clicked()
+                            {
+                                self.community.begin_pool_comment_export(
+                                    &pool.id,
+                                    &pool.title,
+                                    true,
+                                );
+                            }
                         });
                     });
                 });
@@ -3210,6 +3309,9 @@ impl PaperApp {
             // Render clicked images / avatars directly inside the comments viewport so Esc works immediately
             // and viewing works even when the main Public Library window is minimized or closed.
             self.draw_community_lightbox(child, &eff_p);
+            if self.community.export_dialog.from_comments_viewport {
+                self.community_export_modal(child, &eff_p, is_zh);
+            }
         });
     }
 
@@ -3331,6 +3433,21 @@ impl PaperApp {
         let is_zh = self.language == Language::Chinese;
         let selected = self.community.selected_pool_paper_id.as_ref() == Some(&paper.id);
         let read = false;
+        let uid = self.identity.user_id.clone();
+        let uname = self.identity.user_name.clone();
+        let author_member = PoolMemberInfo {
+            user_id: paper.contributor_id.clone(),
+            display_name: paper.contributor_name.clone(),
+            user_color: String::new(),
+            academic_role: paper.contributor_role.clone(),
+            is_owner: pool.owner_id == paper.contributor_id,
+            is_admin: paper.contributor_id == uid && self.community.is_dev_admin,
+            online: self.community.open && paper.contributor_id == uid,
+        };
+        let mut author_hovered: Option<(PoolMemberInfo, egui::Rect)> = None;
+        let mut author_action: Option<MemberAction> = None;
+        self.ensure_avatar_texture(ctx);
+        let my_avatar_id = self.avatar_texture.as_ref().map(|t| t.id());
         let resp = clickable_card(ui, p, selected, egui::Sense::click_and_drag(), |ui| {
             ui.set_min_width(ui.available_width());
             row_centered(ui, 28., |ui| {
@@ -3363,10 +3480,34 @@ impl PaperApp {
                 ui.add(egui::Label::new(egui::RichText::new(meta).small().color(p.body)).wrap());
             }
             row_centered(ui, 21., |ui| {
-                self.pool_author(ui, &paper.contributor_id, &paper.contributor_name);
+                let author_resp = ui.link(&paper.contributor_name);
+                if author_resp.hovered() || author_resp.contains_pointer() {
+                    author_hovered = Some((author_member.clone(), author_resp.rect));
+                }
+                author_resp.context_menu(|ui| {
+                    let is_self = paper.contributor_id == uid;
+                    let following =
+                        !is_self && self.community.is_following(&uid, &paper.contributor_id);
+                    member_context_menu(
+                        ui,
+                        p,
+                        is_zh,
+                        &author_member,
+                        is_self,
+                        following,
+                        &mut author_action,
+                    );
+                });
+                if author_resp.clicked() {
+                    self.community.open_user_profile_window(
+                        Some(paper.contributor_id.clone()),
+                        &paper.contributor_name,
+                        &uid,
+                        &uname,
+                    );
+                }
                 crate::theme::paint_role_badge(ui, p, &paper.contributor_role);
-                let solid_bg =
-                    ThemePalette::for_mode_with_accent(self.dark_mode, self.accent_preset).canvas;
+                let solid_bg = p.opaque().surface_input;
                 let (uni_count, holdings) = self.community.cross_pool_holdings_for_paper(paper);
                 if uni_count > 0 || holdings.len() > 1 {
                     let hold_label = if uni_count > 0 && holdings.len() > uni_count {
@@ -3859,6 +4000,28 @@ impl PaperApp {
                 self.community.delete_pool_papers(&ids, &uid);
             }
         });
+        let card_key = egui::Id::new(("pool_author_hover_card", &paper.id));
+        let timer_key = egui::Id::new(("pool_author_hover_timer", &paper.id));
+        let area_id = egui::Id::new(("pool_author_card_area", &paper.id));
+        let lookup = [author_member];
+        if let Some(action) = self.show_member_hover_for(
+            ctx,
+            p,
+            is_zh,
+            area_id,
+            card_key,
+            timer_key,
+            author_hovered,
+            &lookup,
+            author_action.is_some(),
+            my_avatar_id,
+        ) {
+            author_action = Some(action);
+        }
+        if let Some(action) = author_action {
+            ctx.data_mut(|d| d.remove::<(String, egui::Rect, egui::Rect, egui::Pos2)>(card_key));
+            self.apply_member_action(ctx, action, &uid, &uname);
+        }
     }
 
     fn pool_discussion_floating(
@@ -3951,11 +4114,20 @@ impl PaperApp {
                         });
                     }
                 });
-            });
+        });
         ui.add_space(6.0);
+        let mention_users = self.community.followed_users();
         let c = &mut self.community;
         let is_guest = c.is_guest_readonly();
         attachment_previews(ui, &mut c.media_cache, &mut c.pool_comment_media, ("pool_attachments", &pool.id));
+        let _ = super::mention_suggestions(
+            ui,
+            &mention_users,
+            &mut c.pool_comment_draft,
+            p,
+            is_zh,
+            ("pool_mention_picker", &pool.id),
+        );
         row_centered(ui, 36., |ui| {
             let directory = c.media_dir();
             let total_w = ui.available_width();

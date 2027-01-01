@@ -223,6 +223,24 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
              user_id TEXT NOT NULL,
              PRIMARY KEY (post_id, user_id),
              FOREIGN KEY(post_id) REFERENCES blog_posts(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS discussion_public (
+             group_id TEXT PRIMARY KEY,
+             group_name TEXT NOT NULL,
+             owner_id TEXT NOT NULL,
+             is_public INTEGER NOT NULL DEFAULT 0,
+             updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS discussion_join_requests (
+             group_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             user_name TEXT NOT NULL,
+             user_color TEXT NOT NULL DEFAULT '#4B575B',
+             status TEXT NOT NULL DEFAULT 'pending',
+             token TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             resolved_at TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY(group_id, user_id)
          );",
     )
     .map_err(|e| format!("初始化账号表失败：{e}"))?;
@@ -337,11 +355,17 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route("/api/community/presence", post(handle_community_presence))
         .route("/api/community/university-stats", post(handle_university_stats))
         .route("/api/community/profile", get(handle_community_profile))
+        .route("/api/discussion/public", get(handle_list_public_discussions))
+        .route("/api/discussion/visibility", post(handle_set_discussion_visibility))
+        .route("/api/discussion/apply", post(handle_apply_discussion))
+        .route("/api/discussion/requests", get(handle_list_discussion_requests))
+        .route("/api/discussion/request/resolve", post(handle_resolve_discussion_request))
         .route("/api/auth/edu/send-code", post(handle_edu_send_code))
         .route("/api/auth/edu/verify", post(handle_edu_verify))
         .route("/api/auth/endorse/create", post(handle_endorse_create))
         .route("/api/auth/endorse/redeem", post(handle_endorse_redeem))
         .route("/api/auth/endorse/list", get(handle_endorse_list))
+        .route("/api/auth/endorse/clear", post(handle_endorse_clear))
         .route("/api/auth/affiliation", post(handle_affiliation))
         .route("/api/public/pools", get(handle_list_pools).post(handle_create_pool))
         .route(
@@ -352,6 +376,10 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route(
             "/api/public/posts/{post_id}/comments",
             get(handle_list_comments).post(handle_create_comment),
+        )
+        .route(
+            "/api/public/export/comments",
+            get(handle_export_public_comments),
         )
         .route("/api/public/posts/{post_id}/like", post(handle_toggle_like))
         .route("/api/groups/create", post(handle_create_group))
@@ -1392,6 +1420,252 @@ async fn handle_community_profile(State(cloud): State<CloudState>, headers: Head
     Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
 }
 
+#[derive(Deserialize)]
+struct DiscussionVisibilityRequest {
+    group_id: String,
+    is_public: bool,
+}
+
+#[derive(Deserialize)]
+struct DiscussionApplyRequest {
+    group_id: String,
+}
+
+#[derive(Deserialize)]
+struct DiscussionResolveRequest {
+    group_id: String,
+    user_id: String,
+    approve: bool,
+}
+
+async fn handle_list_public_discussions(State(cloud): State<CloudState>) -> Response {
+    let rows: Vec<(String, String, String, String)> = {
+        let inner = cloud.inner.lock().unwrap();
+        inner
+            .accounts_db
+            .prepare(
+                "SELECT group_id, group_name, owner_id, updated_at FROM discussion_public
+                 WHERE is_public = 1 ORDER BY group_name COLLATE NOCASE",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default()
+    };
+    let list: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter_map(|(gid, name, owner_id, updated_at)| {
+            let hub = cloud.get_hub(&gid)?;
+            Some(serde_json::json!({
+                "group_id": gid,
+                "group_name": name,
+                "is_public": true,
+                "owner_id": owner_id,
+                "member_count": hub.member_count().max(1),
+                "updated_at": updated_at,
+            }))
+        })
+        .collect();
+    Json(list).into_response()
+}
+
+async fn handle_set_discussion_visibility(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<DiscussionVisibilityRequest>,
+) -> Response {
+    let Some((_, acc)) = ({
+        let inner = cloud.inner.lock().unwrap();
+        account_by_token(&inner.accounts_db, &headers)
+    }) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let Some(hub) = cloud.get_hub(&req.group_id) else {
+        return (StatusCode::NOT_FOUND, "讨论组不存在").into_response();
+    };
+    if hub.owner_id() != acc.user_id {
+        return (StatusCode::FORBIDDEN, "仅群主可设置公开状态").into_response();
+    }
+    let group_name = hub.group_name();
+    let inner = cloud.inner.lock().unwrap();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO discussion_public(group_id, group_name, owner_id, is_public, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(group_id) DO UPDATE SET
+           group_name = excluded.group_name,
+           owner_id = excluded.owner_id,
+           is_public = excluded.is_public,
+           updated_at = excluded.updated_at",
+        params![
+            req.group_id,
+            group_name,
+            acc.user_id,
+            if req.is_public { 1 } else { 0 },
+            now()
+        ],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn handle_apply_discussion(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<DiscussionApplyRequest>,
+) -> Response {
+    let Some((_, acc)) = ({
+        let inner = cloud.inner.lock().unwrap();
+        account_by_token(&inner.accounts_db, &headers)
+    }) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let Some(hub) = cloud.get_hub(&req.group_id) else {
+        return (StatusCode::NOT_FOUND, "讨论组不存在").into_response();
+    };
+    if hub.has_user(&acc.user_id) {
+        return (StatusCode::CONFLICT, "你已经是该讨论组成员").into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let is_public: bool = inner
+        .accounts_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM discussion_public WHERE group_id = ?1 AND is_public = 1)",
+            [&req.group_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !is_public {
+        return (StatusCode::FORBIDDEN, "该讨论组未公开，请使用邀请码或 PIN 加入").into_response();
+    }
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO discussion_join_requests(group_id, user_id, user_name, user_color, status, created_at)
+         VALUES(?1, ?2, ?3, ?4, 'pending', ?5)
+         ON CONFLICT(group_id, user_id) DO UPDATE SET
+           user_name = excluded.user_name,
+           user_color = excluded.user_color,
+           status = CASE WHEN discussion_join_requests.status = 'approved' THEN 'approved' ELSE 'pending' END,
+           created_at = excluded.created_at",
+        params![
+            req.group_id,
+            acc.user_id,
+            acc.display_name,
+            acc.user_color,
+            now()
+        ],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(serde_json::json!({ "ok": true, "message": "已提交加入申请，等待群主审核" })).into_response()
+}
+
+async fn handle_list_discussion_requests(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((_, acc)) = ({
+        let inner = cloud.inner.lock().unwrap();
+        account_by_token(&inner.accounts_db, &headers)
+    }) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let inner = cloud.inner.lock().unwrap();
+    let row_mapper = |r: &rusqlite::Row<'_>| {
+        Ok(serde_json::json!({
+            "group_id": r.get::<_, String>(0)?,
+            "group_name": r.get::<_, String>(1)?,
+            "user_id": r.get::<_, String>(2)?,
+            "user_name": r.get::<_, String>(3)?,
+            "status": r.get::<_, String>(4)?,
+            "created_at": r.get::<_, String>(5)?,
+        }))
+    };
+    let incoming: Vec<serde_json::Value> = inner
+        .accounts_db
+        .prepare(
+            "SELECT r.group_id, COALESCE(p.group_name,''), r.user_id, r.user_name, r.status, r.created_at
+             FROM discussion_join_requests r
+             JOIN discussion_public p ON p.group_id = r.group_id
+             WHERE p.owner_id = ?1 ORDER BY r.created_at DESC",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([&acc.user_id], row_mapper)
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let outgoing: Vec<serde_json::Value> = inner
+        .accounts_db
+        .prepare(
+            "SELECT r.group_id, COALESCE(p.group_name,''), r.user_id, r.user_name, r.status, r.created_at
+             FROM discussion_join_requests r
+             LEFT JOIN discussion_public p ON p.group_id = r.group_id
+             WHERE r.user_id = ?1 ORDER BY r.created_at DESC",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([&acc.user_id], row_mapper)
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    Json(serde_json::json!({ "incoming": incoming, "outgoing": outgoing })).into_response()
+}
+
+async fn handle_resolve_discussion_request(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<DiscussionResolveRequest>,
+) -> Response {
+    let Some((_, acc)) = ({
+        let inner = cloud.inner.lock().unwrap();
+        account_by_token(&inner.accounts_db, &headers)
+    }) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let Some(hub) = cloud.get_hub(&req.group_id) else {
+        return (StatusCode::NOT_FOUND, "讨论组不存在").into_response();
+    };
+    if hub.owner_id() != acc.user_id {
+        return (StatusCode::FORBIDDEN, "仅群主可处理加入申请").into_response();
+    }
+    let token = if req.approve {
+        match hub.admit_approved(&req.user_id) {
+            Ok(token) => token,
+            Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+        }
+    } else {
+        String::new()
+    };
+    let inner = cloud.inner.lock().unwrap();
+    let status = if req.approve { "approved" } else { "rejected" };
+    let _ = inner.accounts_db.execute(
+        "UPDATE discussion_join_requests
+         SET status = ?1, token = ?2, resolved_at = ?3
+         WHERE group_id = ?4 AND user_id = ?5",
+        params![status, token, now(), req.group_id, req.user_id],
+    );
+    Json(serde_json::json!({ "ok": true, "status": status })).into_response()
+}
+
+#[cfg(test)]
+mod export_privacy_tests {
+    use super::*;
+
+    #[test]
+    fn public_comment_export_sanitizes_mentions_only() {
+        assert_eq!(
+            sanitize_export_comment_content("@shiscool 测试 @alice，完成"),
+            "@*** 测试 @***，完成"
+        );
+    }
+}
+
 #[cfg(feature="server-only")]
 fn deliver_otp(to:&str,code:&str)->Result<(),Box<dyn std::error::Error>>{
     use lettre::{Message,SmtpTransport,Transport,transport::smtp::authentication::Credentials};
@@ -1543,14 +1817,16 @@ async fn handle_endorse_create(
         } else {
             req.university.trim().to_string()
         }
-    } else if prof.edu_verified && !prof.edu_university.is_empty() {
-        prof.edu_university
-    } else if prof.endorsed && !prof.endorsed_university.is_empty() {
-        prof.endorsed_university
+    } else if (prof.edu_verified && !prof.edu_university.is_empty())
+        || (prof.endorsed && !prof.endorsed_university.is_empty())
+    {
+        // Invite codes are no longer restricted to the creator's own university:
+        // the recipient chooses their school when redeeming.
+        "不限高校（受邀者自选）".to_string()
     } else {
         return (
             StatusCode::FORBIDDEN,
-            "请先完成本校高校认证后再生成校友邀请码",
+            "请先完成高校认证后再生成邀请码",
         )
             .into_response();
     };
@@ -1567,20 +1843,13 @@ async fn handle_endorse_create(
                 .map(|rows| rows.flatten().collect())
             })
             .unwrap_or_default();
-        if existing.iter().any(|(used, _, _, _)| *used > 0) {
-            return (
-                StatusCode::CONFLICT,
-                "您已使用过校友邀请码名额（每人永久限 1 次成功邀请）",
-            )
-                .into_response();
-        }
         if existing
             .iter()
             .any(|(_, rev, exp, created)| *rev == 0 && !is_endorse_code_expired(exp, created))
         {
             return (
                 StatusCode::CONFLICT,
-                "您当前已有 1 个有效校友邀请码，需等待 12 小时过期或提前收回后才能重新生成",
+                "您当前已有 1 个有效邀请码，需等待 12 小时过期、收回或清空后才能重新生成",
             )
                 .into_response();
         }
@@ -1617,7 +1886,7 @@ async fn handle_endorse_redeem(
 ) -> Response {
     let code = req.code.trim().to_ascii_uppercase();
     if code.is_empty() {
-        return (StatusCode::BAD_REQUEST, "请输入校友背书邀请码。").into_response();
+        return (StatusCode::BAD_REQUEST, "请输入邀请码。").into_response();
     }
     let inner = cloud.inner.lock().unwrap();
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
@@ -1698,6 +1967,20 @@ async fn handle_endorse_list(State(cloud): State<CloudState>, headers: HeaderMap
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
     Json(list).into_response()
+}
+
+async fn handle_endorse_clear(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    if let Err(err) = inner.accounts_db.execute(
+        "DELETE FROM endorse_codes WHERE creator_user_id = ?1",
+        [&acc.user_id],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 async fn handle_affiliation(
@@ -2304,6 +2587,170 @@ async fn handle_list_comments(
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
     Json(list).into_response()
+}
+
+#[derive(Deserialize)]
+struct ExportCommentsQuery {
+    post_id: String,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+}
+
+fn sanitize_export_comment_content(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '@' {
+            out.push('@');
+            i += 1;
+            let start = i;
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && !matches!(
+                    chars[i],
+                    ',' | '.' | '!' | '?' | ';' | ':' | '，' | '。' | '！' | '？'
+                        | '；' | '：' | '(' | ')' | '[' | ']' | '{' | '}' | '（' | '）'
+                        | '【' | '】' | '、' | '"' | '\''
+                )
+            {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("***");
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn export_date_ok(created_at: &str, start: Option<&str>, end: Option<&str>) -> bool {
+    let Some(day) = created_at.get(..10) else {
+        return start.is_none() && end.is_none();
+    };
+    let start_ok = start
+        .filter(|s| !s.trim().is_empty())
+        .is_none_or(|s| day >= s.trim());
+    let end_ok = end
+        .filter(|s| !s.trim().is_empty())
+        .is_none_or(|s| day <= s.trim());
+    start_ok && end_ok
+}
+
+/// Public privacy-safe export endpoint.
+/// Returns ONLY comment content (and nested reply structure). No user id,
+/// username, university, timestamp, likes or other metadata are returned.
+/// Every `@target` mention is replaced with `@***`.
+async fn handle_export_public_comments(
+    State(cloud): State<CloudState>,
+    Query(q): Query<ExportCommentsQuery>,
+) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let post_id = q.post_id.trim();
+    if post_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "缺少 post_id").into_response();
+    }
+    let visibility: Option<String> = inner
+        .accounts_db
+        .query_row(
+            "SELECT COALESCE(visibility, 'public') FROM blog_posts WHERE id = ?1",
+            [post_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some(visibility) = visibility else {
+        return (StatusCode::NOT_FOUND, "内容不存在").into_response();
+    };
+    // Only public blog posts can be exported anonymously; drafts/private/campus stay protected.
+    if visibility != "public" {
+        return (StatusCode::FORBIDDEN, "仅公开内容可匿名导出").into_response();
+    }
+    let mut stmt = match inner.accounts_db.prepare(
+        "SELECT id, parent_comment_id, content, created_at FROM blog_comments
+         WHERE post_id = ?1 ORDER BY created_at ASC",
+    ) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let rows: Vec<(String, Option<String>, String, String)> = stmt
+        .query_map([post_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, _, _, created)| {
+            export_date_ok(created, q.start.as_deref(), q.end.as_deref())
+        })
+        .collect();
+    // Build a content-only nested tree. Internal ids/parent ids never leave this function.
+    let ids: std::collections::HashSet<String> =
+        rows.iter().map(|(id, _, _, _)| id.clone()).collect();
+    let mut children: std::collections::HashMap<Option<String>, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, (_, parent, _, _)) in rows.iter().enumerate() {
+        let key = parent
+            .as_ref()
+            .filter(|p| ids.contains(*p))
+            .cloned();
+        children.entry(key).or_default().push(idx);
+    }
+    fn build_node(
+        idx: usize,
+        rows: &[(String, Option<String>, String, String)],
+        children: &std::collections::HashMap<Option<String>, Vec<usize>>,
+        seen: &mut std::collections::HashSet<usize>,
+    ) -> serde_json::Value {
+        if !seen.insert(idx) {
+            return serde_json::json!({ "content": "" });
+        }
+        let (id, _, content, _) = &rows[idx];
+        let replies: Vec<serde_json::Value> = children
+            .get(&Some(id.clone()))
+            .into_iter()
+            .flatten()
+            .map(|child| build_node(*child, rows, children, seen))
+            .collect();
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "content".into(),
+            serde_json::Value::String(sanitize_export_comment_content(content)),
+        );
+        if !replies.is_empty() {
+            obj.insert("replies".into(), serde_json::Value::Array(replies));
+        }
+        serde_json::Value::Object(obj)
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut comments = Vec::new();
+    for idx in children.get(&None).into_iter().flatten().copied() {
+        comments.push(build_node(idx, &rows, &children, &mut seen));
+    }
+    // Orphan replies (parent deleted/filtered) still included as top-level content.
+    for idx in 0..rows.len() {
+        if !seen.contains(&idx) {
+            comments.push(build_node(idx, &rows, &children, &mut seen));
+        }
+    }
+    Json(serde_json::json!({
+        "content_only": true,
+        "notice": "仅包含评论内容；不包含任何用户身份信息，@目标已替换为@***",
+        "comments": comments,
+    }))
+    .into_response()
 }
 
 async fn handle_create_comment(

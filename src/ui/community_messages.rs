@@ -628,6 +628,50 @@ impl PaperApp {
             })
             .cloned()
             .collect();
+        let uid = self.identity.user_id.clone();
+        let mut clear_current = false;
+        let mut mark_all_read = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} 条", items.len()))
+                    .size(TEXT_SM)
+                    .color(p.muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if !items.is_empty() {
+                    if compact_button(ui, p, if self.language == Language::Chinese { "清空本页" } else { "Clear" })
+                        .on_hover_text(if self.language == Language::Chinese {
+                            "清空当前分类的通知记录"
+                        } else {
+                            "Clear notifications in this category"
+                        })
+                        .clicked()
+                    {
+                        clear_current = true;
+                    }
+                    if compact_button(ui, p, if self.language == Language::Chinese { "全部已读" } else { "Read all" })
+                        .clicked()
+                    {
+                        mark_all_read = true;
+                    }
+                }
+            });
+        });
+        if mark_all_read {
+            match kind {
+                "system" => {
+                    self.community.mark_kind_notifications_read("system", &uid);
+                    self.community.mark_kind_notifications_read("urgent", &uid);
+                }
+                other => self.community.mark_kind_notifications_read(other, &uid),
+            }
+        }
+        if clear_current {
+            self.community.clear_notifications(kind, &uid);
+            return;
+        }
+        ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt(("msg_notif_list", kind))
             .auto_shrink([false, false])
@@ -654,10 +698,31 @@ impl PaperApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.vertical(|ui| {
+                                    let is_blog = item.ref_post_id.is_some();
+                                    let is_pool = item.ref_pool_id.is_some();
+                                    let target_title = if let Some(pid) = &item.ref_pool_id {
+                                        self.community
+                                            .pools
+                                            .iter()
+                                            .find(|pl| &pl.id == pid)
+                                            .map(|pl| pl.title.clone())
+                                    } else if let Some(pid) = &item.ref_post_id {
+                                        self.community
+                                            .posts
+                                            .iter()
+                                            .find(|po| &po.id == pid)
+                                            .map(|po| po.title.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let sender = item.from_user_name.trim();
+                                    let clean_title = item.title.trim();
+                                    let remainder = clean_title
+                                        .strip_prefix(sender)
+                                        .map(str::trim_start)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(clean_title);
                                     crate::theme::row_centered(ui, 22.0, |ui| {
-                                        let ctrl = ui.input(|i| i.modifiers.ctrl);
-                                        let is_blog = item.ref_post_id.is_some();
-                                        let is_pool = item.ref_pool_id.is_some();
                                         // Color-coded target type pill
                                         if is_blog {
                                             crate::theme::status_pill(ui, "博客", p.primary, p.primary_tint, p.primary_tint);
@@ -667,23 +732,28 @@ impl PaperApp {
                                             crate::theme::status_pill(ui, "系统", p.warning, p.warning_tint, p.warning_tint);
                                         }
                                         // Clickable sender link with profile hover info
-                                        if item.from_user_name != "系统" && !item.from_user_name.is_empty() {
+                                        if !sender.is_empty() && sender != "系统" {
+                                            ui.label(
+                                                egui::RichText::new(if self.language == Language::Chinese { "来自" } else { "From" })
+                                                    .size(TEXT_XS)
+                                                    .color(p.muted),
+                                            );
                                             let sender_info = self
                                                 .community
                                                 .known_community_users()
                                                 .into_iter()
-                                                .find(|(u, _, _)| u == &item.from_user_name)
+                                                .find(|(u, _, _)| u == sender)
                                                 .map(|(_, uni, _)| {
                                                     if uni.is_empty() {
-                                                        format!("点击查看 {} 的个人主页", item.from_user_name)
+                                                        format!("点击查看 {} 的个人主页", sender)
                                                     } else {
-                                                        format!("{} · {uni}（点击查看个人主页）", item.from_user_name)
+                                                        format!("{} · {uni}（点击查看个人主页）", sender)
                                                     }
                                                 })
-                                                .unwrap_or_else(|| format!("点击查看 {} 的个人主页", item.from_user_name));
+                                                .unwrap_or_else(|| format!("点击查看 {} 的个人主页", sender));
                                             if ui
                                                 .link(
-                                                    egui::RichText::new(&item.from_user_name)
+                                                    egui::RichText::new(sender)
                                                         .size(TEXT_SM)
                                                         .strong()
                                                         .color(p.ink),
@@ -695,73 +765,51 @@ impl PaperApp {
                                                 let my_name = self.identity.user_name.clone();
                                                 self.community.open_user_profile_window(
                                                     None,
-                                                    &item.from_user_name,
+                                                    sender,
                                                     &my_uid,
                                                     &my_name,
                                                 );
                                             }
-                                        }
-                                        // Action + clickable colored target title with rich hover tooltip
-                                        if let Some((prefix, target_raw)) = item.title.split_once('「') {
-                                            let verb = prefix
-                                                .strip_prefix(&item.from_user_name)
-                                                .unwrap_or(prefix)
-                                                .trim();
-                                            if !verb.is_empty() {
-                                                ui.label(egui::RichText::new(verb).size(TEXT_SM).color(p.muted));
-                                            }
-                                            let target_title = target_raw.trim_end_matches('」');
-                                            let target_color = if is_blog {
-                                                p.primary
-                                            } else if is_pool {
-                                                p.accent_teal
-                                            } else {
-                                                p.ink
-                                            };
-                                            let hover_tip = if let Some(pid) = &item.ref_post_id {
-                                                self.community
-                                                    .posts
-                                                    .iter()
-                                                    .find(|po| &po.id == pid)
-                                                    .map(|po| format!("博客《{}》· 作者：{}（单击速览 / Ctrl+左键跳转）", po.title, po.author_name))
-                                                    .unwrap_or_else(|| format!("博客《{target_title}》（单击速览 / Ctrl+左键跳转）"))
-                                            } else if let Some(plid) = &item.ref_pool_id {
-                                                self.community
-                                                    .pools
-                                                    .iter()
-                                                    .find(|pl| &pl.id == plid)
-                                                    .map(|pl| format!("公开文库《{}》· {} 篇文献（单击速览 / Ctrl+左键跳转）", pl.title, pl.paper_count))
-                                                    .unwrap_or_else(|| format!("公开文库《{target_title}》（单击速览 / Ctrl+左键跳转）"))
-                                            } else {
-                                                target_title.to_owned()
-                                            };
-                                            if ui
-                                                .link(
-                                                    egui::RichText::new(format!("「{target_title}」"))
-                                                        .size(TEXT_SM)
-                                                        .strong()
-                                                        .color(target_color),
-                                                )
-                                                .on_hover_text(hover_tip)
-                                                .clicked()
-                                            {
-                                                self.community.highlight_reply_match = Some((
-                                                    item.from_user_name.clone(),
-                                                    item.content.clone(),
-                                                    Instant::now(),
-                                                ));
-                                                if let Some(pid) = &item.ref_post_id {
-                                                    self.open_community_target(ctx, PreviewTarget::Post(pid.clone()), ctrl, &item.content, None);
-                                                } else if let Some(plid) = &item.ref_pool_id {
-                                                    self.open_community_target(ctx, PreviewTarget::Pool(plid.clone()), ctrl, &item.content, None);
-                                                }
-                                            }
                                         } else {
                                             ui.label(
-                                                egui::RichText::new(&item.title)
+                                                egui::RichText::new(if self.language == Language::Chinese { "系统通知" } else { "System" })
                                                     .size(TEXT_SM)
                                                     .strong()
                                                     .color(p.ink),
+                                            );
+                                        }
+                                        if item.kind == "mention" {
+                                            ui.label(egui::RichText::new(if self.language == Language::Chinese { "在" } else { "in" }).size(TEXT_SM).color(p.muted));
+                                            if let Some(title) = &target_title {
+                                                ui.label(
+                                                    egui::RichText::new(format!("「{title}」"))
+                                                        .size(TEXT_SM)
+                                                        .strong()
+                                                        .color(if is_blog { p.primary } else { p.accent_teal }),
+                                                )
+                                                .on_hover_text(title);
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(if is_pool {
+                                                    if self.language == Language::Chinese { "的留言中 @了你" } else { "'s comment mentioned you" }
+                                                } else if is_blog {
+                                                    if self.language == Language::Chinese { "的博客中 @了你" } else { "'s blog mentioned you" }
+                                                } else if self.language == Language::Chinese {
+                                                    " @了你"
+                                                } else {
+                                                    " mentioned you"
+                                                })
+                                                .size(TEXT_SM)
+                                                .color(p.muted),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(remainder)
+                                                        .size(TEXT_SM)
+                                                        .color(p.muted),
+                                                )
+                                                .truncate(),
                                             );
                                         }
                                         ui.with_layout(
@@ -806,6 +854,8 @@ impl PaperApp {
                                             if compact_button(ui, p, "就地投票")
                                                 .on_hover_text("单击弹窗投票 · Ctrl+左键跳转文库").clicked()
                                             {
+                                                let uid = self.identity.user_id.clone();
+                                                self.community.mark_notification_read(&item.id, &uid);
                                                 if ctrl {
                                                     if let Some(pool_id) = &item.ref_pool_id {
                                                         self.open_community_target(ctx, PreviewTarget::Pool(pool_id.clone()), true, "", None);
@@ -822,6 +872,8 @@ impl PaperApp {
                                             if compact_button(ui, p, "查看原文")
                                                 .on_hover_text("单击弹窗速览 · Ctrl+左键跳转").clicked()
                                             {
+                                                let uid = self.identity.user_id.clone();
+                                                self.community.mark_notification_read(&item.id, &uid);
                                                 self.community.highlight_reply_match = Some((
                                                     item.from_user_name.clone(),
                                                     item.content.clone(),
@@ -833,13 +885,17 @@ impl PaperApp {
                                             if matches!(kind, "reply" | "mention")
                                                 && compact_button(ui, p, "快捷回复").clicked()
                                             {
+                                                let uid = self.identity.user_id.clone();
+                                                self.community.mark_notification_read(&item.id, &uid);
                                                 self.open_community_target(ctx, PreviewTarget::Post(post_id.clone()),
                                                     false, &item.content, Some(item.from_user_name.clone()));
                                             }
                                         } else if let Some(pool_id) = &item.ref_pool_id {
-                                            if compact_button(ui, p, "查看文库")
+                                            if compact_button(ui, p, "查看")
                                                 .on_hover_text("单击弹窗速览 · Ctrl+左键跳转").clicked()
                                             {
+                                                let uid = self.identity.user_id.clone();
+                                                self.community.mark_notification_read(&item.id, &uid);
                                                 self.open_community_target(ctx, PreviewTarget::Pool(pool_id.clone()),
                                                     ctrl, &item.content, None);
                                             }
